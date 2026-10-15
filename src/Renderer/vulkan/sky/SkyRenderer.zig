@@ -364,7 +364,7 @@ pub fn createPipelines(self: *SkyRenderer, depth_format: vk.Format, samples: vk.
     defer self.dev.destroyShaderModule(frag_module, &self.vk_ctx.vkalloc);
 
     self.pipeline = try core.buildGraphicsPipeline(self.vk_ctx, .{
-        .vert_module = vert_module,
+        .geometry = .{ .vertex = vert_module },
         .frag_module = frag_module,
         .color_formats = &.{self.vk_ctx.swapchain_format},
         .blend_attachments = &.{core.opaque_blend_attachment},

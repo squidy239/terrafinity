@@ -10,7 +10,7 @@ const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
 const Chunk = @import("../../world/Chunk.zig");
 const World = @import("../../world/World.zig");
 const ChunkPos = World.ChunkPos;
-const Mesher = @import("../Mesher.zig");
+const meshlet = @import("../meshlet.zig");
 const ChunkRenderer = @import("chunk_renderer/ChunkRenderer.zig").ChunkRenderer;
 const core = @import("core.zig");
 const gpu = @import("gpu.zig");
@@ -19,25 +19,31 @@ const OitCompositor = @import("OitCompositor.zig").OitCompositor;
 const ShadowRenderer = @import("shadow/ShadowRenderer.zig").ShadowRenderer;
 const SkyRenderer = @import("sky/SkyRenderer.zig").SkyRenderer;
 
-/// Starting sizes of the indirect scene's candidate and draw-slot buffers; both grow on
-/// demand, so these only set how many chunks fit before the first reallocation.
-const initial_scene_candidates: u32 = 32768;
-const initial_draw_capacity: u32 = 32768;
+/// Starting sizes of the scene's instance slots and batch lists; both grow on demand,
+/// so these only set how much fits before the first reallocation.
+const initial_scene_instances: u32 = 32768;
+const initial_batch_capacity: u32 = 65536;
 const initial_face_buffer_bytes = 256 * 1024 * 1024;
-const uploader_face_quota = 64;
+/// Worst-case meshes the staging ring holds at once.
+const uploader_mesh_quota = 64;
 
 const FrameDebugStats = struct {
     frame_number: u64 = 0,
     total_meshes: u32 = 0,
-    opaque_drawn: u32 = 0,
-    opaque_late_drawn: u32 = 0,
-    transparent_drawn: u32 = 0,
-    hiz_occluded: u32 = 0,
+    /// Meshlets drawn by the early, late, and transparent passes.
+    opaque_meshlets: u32 = 0,
+    opaque_late_meshlets: u32 = 0,
+    transparent_meshlets: u32 = 0,
+    occluded_instances: u32 = 0,
+    occluded_meshlets: u32 = 0,
     frustum_culled: u32 = 0,
     opaque_faces: u32 = 0,
     transparent_faces: u32 = 0,
+    shadow_meshlets: u32 = 0,
     shadow_faces: u32 = 0,
-    shadow_cascade: ?u32 = null,
+    shadow_tiles: u32 = 0,
+    shadow_valid_tiles: u32 = 0,
+    batch_overflow: u32 = 0,
     player_pos: @Vector(3, f64) = .{ 0, 0, 0 },
     camera_front: @Vector(3, f32) = .{ 0, 0, 1 },
     elapsed_ns: u64 = 0,
@@ -53,11 +59,10 @@ const FrameDebugStats = struct {
             self.camera_front[2],
             @as(f64, @floatFromInt(self.elapsed_ns)) / 1_000_000.0,
         });
-        std.log.info("Meshes: {d} total, opaque drawn: {d} ({d} late), transparent: {d}, occluded: {d}, frustum culled: {d}", .{ self.total_meshes, self.opaque_drawn, self.opaque_late_drawn, self.transparent_drawn, self.hiz_occluded, self.frustum_culled });
-        std.log.info("Faces drawn - opaque: {d}  transparent: {d}  total: {d}", .{ self.opaque_faces, self.transparent_faces, self.opaque_faces + self.transparent_faces });
-        if (self.shadow_cascade) |cascade_index| {
-            std.log.info("Shadow - cascade {d}: {d} faces", .{ cascade_index, self.shadow_faces });
-        }
+        std.log.info("Meshes: {d} total, meshlets drawn: {d} opaque ({d} late), {d} transparent; occluded: {d} instances, {d} meshlets; frustum culled: {d}", .{ self.total_meshes, self.opaque_meshlets, self.opaque_late_meshlets, self.transparent_meshlets, self.occluded_instances, self.occluded_meshlets, self.frustum_culled });
+        std.log.info("Faces drawn - opaque: {d}  transparent: {d}  shadow: {d}", .{ self.opaque_faces, self.transparent_faces, self.shadow_faces });
+        std.log.info("Shadow tiles: {d} drawn, {d} valid", .{ self.shadow_tiles, self.shadow_valid_tiles });
+        if (self.batch_overflow > 0) std.log.warn("Batch lists overflowed {d} times; some meshlets were not drawn", .{self.batch_overflow});
     }
 };
 
@@ -84,7 +89,7 @@ depth_format: vk.Format = .undefined,
 memory: gpu.GpuMemory = undefined,
 single_time: core.SingleTime = undefined,
 uploader: gpu.MeshUploader = undefined,
-scene: gpu.IndirectScene = undefined,
+scene: gpu.MeshletScene = undefined,
 oit: OitCompositor = undefined,
 chunk: ChunkRenderer = undefined,
 sky: SkyRenderer = undefined,
@@ -126,16 +131,16 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     self.single_time = try .init(vk_ctx, io);
     errdefer self.single_time.deinit();
 
-    self.uploader = try gpu.MeshUploader.init(allocator, vk_ctx, &self.memory, &self.single_time, initial_face_buffer_bytes, Mesher.max_face_bytes * uploader_face_quota);
+    self.uploader = try gpu.MeshUploader.init(allocator, vk_ctx, &self.memory, &self.single_time, initial_face_buffer_bytes, meshlet.max_mesh_words * @sizeOf(u32) * uploader_mesh_quota);
     errdefer self.uploader.deinit();
 
-    try self.scene.init(allocator, vk_ctx, &self.memory, initial_scene_candidates, initial_draw_capacity);
+    try self.scene.init(allocator, vk_ctx, &self.memory, initial_scene_instances, initial_batch_capacity);
     errdefer self.scene.deinit();
 
-    self.pyramid = try DepthPyramid.init(allocator, vk_ctx, &self.memory, &self.single_time);
+    self.pyramid = try DepthPyramid.init(allocator, vk_ctx, &self.single_time);
     errdefer self.pyramid.deinit();
 
-    self.shadow = try ShadowRenderer.init(vk_ctx, &self.memory, &self.single_time, &self.scene);
+    self.shadow = try ShadowRenderer.init(vk_ctx, &self.memory, &self.single_time, &self.pyramid);
     errdefer self.shadow.deinit();
 
     self.render_options_lock.lockSharedUncancelable(io);
@@ -361,8 +366,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
         std.log.err("VulkanRenderer: shadow recreate failed: {any}", .{err});
     };
 
-    const total_candidates = self.scene.max_allocated_index;
-    try self.scene.ensureCapacity(total_candidates);
+    try self.scene.ensureBatchCapacity();
 
     try self.dev.resetCommandBuffer(frame_ctx.cmd_buffer, .{});
     try self.dev.beginCommandBuffer(frame_ctx.cmd_buffer, &.{ .flags = .{ .one_time_submit = true }, .p_inheritance_info = null });
@@ -371,12 +375,10 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
 
     const depth_aspect_mask = self.depthAspectMask();
     const frame_start_ns: u64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
-    const elapsed_sec = @as(f32, @floatFromInt(frame_start_ns -| self.init_time_ns)) / std.time.ns_per_s;
 
     const frame_sky = SkyRenderer.assembleParams(io, sky_config, view_front, aspect, fov, day_length_sec);
 
-    const scene_aabb = self.scene.getSceneAABB(current_frame);
-    self.shadow.prepareFrame(current_frame, shadow_config, view_pos, frame_sky.sun_dir, scene_aabb.min, scene_aabb.max);
+    self.shadow.prepareFrame(current_frame, shadow_config, view_pos, frame_sky.sun_dir);
 
     const msaa_enabled = self.msaa_sample_count > 1 and self.msaa_color.image != .null_handle;
     const msaa_color_image: ?vk.Image = if (msaa_enabled) self.msaa_color.image else null;
@@ -392,8 +394,6 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
         .view_pos = view_pos,
         .projview = vp.projview,
         .frustum = vp.frustum,
-        .total_candidates = total_candidates,
-        .elapsed_sec = elapsed_sec,
         .sun_dir = frame_sky.sun_dir,
         .inside_transparent = inside_transparent,
         .occlusion_culling = occlusion_culling,
@@ -409,7 +409,6 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
         .depth_aspect_mask = depth_aspect_mask,
         .frame_sequence = self.frame_sequence,
         .face = self.uploader.faceBinding(),
-        .shadow = &self.shadow,
         .msaa_color_view = msaa_color_view,
         .color_resolve_view = color_resolve_view,
         .msaa_depth_view = msaa_depth_view,
@@ -451,18 +450,23 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
 /// Copies the previous frame's GPU cull counters, which the compute pass wrote into the
 /// host-visible stats buffer, into the debug stats shown by the UI.
 fn readCullStats(self: *VulkanRenderer, current_frame: u32) void {
-    const stats = self.scene.frame_buffers[current_frame].slices.stats[0];
-    self.frame_stats.opaque_drawn = stats.opaque_count + stats.opaque_late_count;
-    self.frame_stats.opaque_late_drawn = stats.opaque_late_count;
-    self.frame_stats.transparent_drawn = stats.transparent_count;
-    self.frame_stats.hiz_occluded = stats.occluded_count;
-    self.frame_stats.frustum_culled = stats.frustum_culled_count;
-    self.frame_stats.opaque_faces = stats.opaque_face_count + stats.opaque_late_face_count;
-    self.frame_stats.transparent_faces = stats.transparent_face_count;
-    var shadow_faces: u32 = 0;
-    for (stats.shadow_face_count) |faces| shadow_faces +%= faces;
-    self.frame_stats.shadow_faces = shadow_faces;
-    self.frame_stats.shadow_cascade = self.shadow.frameInnermostCascade();
+    const stats = self.scene.readStats(current_frame);
+    const early = @backingInt(gpu.Phase.early);
+    const late = @backingInt(gpu.Phase.late);
+    const transparent = @backingInt(gpu.Phase.transparent);
+    self.frame_stats.opaque_meshlets = stats.main_meshlets[early] + stats.main_meshlets[late];
+    self.frame_stats.opaque_late_meshlets = stats.main_meshlets[late];
+    self.frame_stats.transparent_meshlets = stats.main_meshlets[transparent];
+    self.frame_stats.occluded_instances = stats.occluded_instances;
+    self.frame_stats.occluded_meshlets = stats.occluded_meshlets;
+    self.frame_stats.frustum_culled = stats.frustum_culled;
+    self.frame_stats.opaque_faces = stats.main_faces[early] + stats.main_faces[late];
+    self.frame_stats.transparent_faces = stats.main_faces[transparent];
+    self.frame_stats.shadow_meshlets = stats.shadow_meshlets;
+    self.frame_stats.shadow_faces = stats.shadow_faces;
+    self.frame_stats.batch_overflow = stats.batch_overflow;
+    self.frame_stats.shadow_tiles = @intCast(self.shadow.frameTiles().len);
+    self.frame_stats.shadow_valid_tiles = self.shadow.validTileCount();
 }
 
 fn publishFrameStats(self: *VulkanRenderer, io: std.Io, view_pos: @Vector(3, f64), view_front: @Vector(3, f32), frame_end_ns: u64, elapsed_ns: u64) void {

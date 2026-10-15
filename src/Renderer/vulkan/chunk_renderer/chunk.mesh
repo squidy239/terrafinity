@@ -1,0 +1,87 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "meshlet.glsl"
+
+// Expands one meshlet: four vertices and two triangles per face. Invocations stride
+// over the vertices and triangles, so the workgroup size (a specialization constant
+// picked from the device's preference) only changes how the work is spread.
+
+layout(local_size_x_id = 0) in;
+layout(triangles, max_vertices = 128, max_primitives = 64) out;
+
+// Shadow passes only need positions.
+layout(constant_id = 1) const bool depth_only = false;
+
+taskPayloadSharedEXT MeshletPayload payload;
+
+layout(location = 0) out vec3 out_frag_pos[];
+layout(location = 1) out vec2 out_uv[];
+layout(location = 2) perprimitiveEXT flat out uint out_material[];
+layout(location = 3) perprimitiveEXT flat out uint out_side[];
+
+// True when the in-plane basis is left-handed against the outward normal: the second
+// in-plane axis then leads so every quad keeps the same winding.
+// 0:+x swap, 1:-x keep, 2:+y keep, 3:-y swap, 4:+z swap, 5:-z keep
+const bool face_swap[6] = bool[](true, false, false, true, true, false);
+
+// Offset of the face plane from the block center along the normal.
+const float face_sign[6] = float[](0.5, -0.5, 0.5, -0.5, 0.5, -0.5);
+
+void main() {
+    View view = pc.globals.views[pc.view];
+    Instance instance = pc.globals.instances.items[payload.instance];
+    WordBuffer words = pc.globals.faces;
+    uint header_word = instance.data_word + payload.meshlets[gl_WorkGroupID.x] * meshlet_header_words;
+    uint data_word = instance.data_word + words.words[header_word];
+    uint info = words.words[header_word + 2u];
+    uint direction = headerDirection(info);
+    uint face_count = headerFaceCount(info);
+    uint first_face = data_word + (headerPaletteCount(info) + 1u) / 2u;
+
+    SetMeshOutputsEXT(face_count * 4u, face_count * 2u);
+
+    uvec3 face_axes = directionAxes(direction);
+    uint u_axis = face_swap[direction] ? face_axes.z : face_axes.y;
+    uint v_axis = face_swap[direction] ? face_axes.y : face_axes.z;
+    float scale = instance.origin_scale.w;
+    vec3 relative = instance.origin_scale.xyz - view.eye.xyz;
+
+    for (uint vertex = gl_LocalInvocationIndex; vertex < face_count * 4u; vertex += gl_WorkGroupSize.x) {
+        uint face = words.words[first_face + (vertex >> 2u)];
+        vec3 block = vec3(0.0);
+        block[face_axes.x] = float((face >> 10u) & 31u);
+        block[face_axes.y] = float(face & 31u);
+        block[face_axes.z] = float((face >> 5u) & 31u);
+        vec3 extent = vec3(0.0);
+        extent[face_axes.y] = float(((face >> 15u) & 31u) + 1u);
+        extent[face_axes.z] = float(((face >> 20u) & 31u) + 1u);
+
+        // Corners 0..3 are the strip order: origin, +u, +v, +u+v.
+        vec3 coords = vec3(-0.5);
+        coords[face_axes.x] = face_sign[direction];
+        uint corner = vertex & 3u;
+        if ((corner & 1u) != 0u) coords[u_axis] += extent[u_axis];
+        if ((corner & 2u) != 0u) coords[v_axis] += extent[v_axis];
+        coords *= scale;
+
+        vec3 position = block * scale + coords + relative;
+        gl_MeshVerticesEXT[vertex].gl_Position = view.projview * vec4(position, 1.0);
+        if (!depth_only) {
+            out_frag_pos[vertex] = position;
+            // Texture coordinates run in world blocks, so coarse voxels tile their texture.
+            out_uv[vertex] = vec2(coords[face_axes.y], coords[face_axes.z]) + 0.5;
+        }
+    }
+
+    for (uint triangle = gl_LocalInvocationIndex; triangle < face_count * 2u; triangle += gl_WorkGroupSize.x) {
+        uint base = (triangle >> 1u) * 4u;
+        gl_PrimitiveTriangleIndicesEXT[triangle] = (triangle & 1u) == 0u ? uvec3(base, base + 1u, base + 2u) : uvec3(base + 2u, base + 1u, base + 3u);
+        if (!depth_only) {
+            uint face = words.words[first_face + (triangle >> 1u)];
+            uint palette_index = (face >> 25u) & 31u;
+            out_material[triangle] = (words.words[data_word + palette_index / 2u] >> (16u * (palette_index & 1u))) & 0xFFFFu;
+            out_side[triangle] = direction;
+        }
+    }
+}

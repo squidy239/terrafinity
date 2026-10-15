@@ -1,18 +1,18 @@
 #version 460 core
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_mesh_shader : require
 
+#include "meshlet.glsl"
 #include "shadow.glsl"
 
 layout(location = 0) out vec4 out_accum;
 layout(location = 1) out vec4 out_reveal;
 layout(location = 2) out float out_volume;
 
-layout(location = 1) in vec3 in_coords;
-layout(location = 2) in vec3 frag_pos;
-layout(location = 3) flat in vec3 sun_dir_norm;
-layout(location = 4) flat in uint side;
-layout(location = 5) flat in uint block_array_layer;
-layout(location = 6) flat in float sun_day;
+layout(location = 0) in vec3 frag_pos;
+layout(location = 1) in vec2 in_uv;
+layout(location = 2) perprimitiveEXT flat in uint block_array_layer;
+layout(location = 3) perprimitiveEXT flat in uint side;
 layout(set = 0, binding = 0) uniform sampler2D textures[];
 layout(set = 2, binding = 0) uniform sampler2D opaque_depth_texture;
 
@@ -23,7 +23,7 @@ struct MaterialGpu {
     vec3 volume_color;
 };
 
-layout(set = 3, binding = 0, std430) readonly buffer Materials {
+layout(set = 1, binding = 0, std430) readonly buffer Materials {
     MaterialGpu materials[];
 };
 
@@ -34,15 +34,6 @@ const vec3 face_normals[6] = vec3[](
     vec3( 0.0,  1.0,  0.0),
     vec3( 0.0,  0.0, -1.0),
     vec3( 0.0,  0.0,  1.0)
-);
-
-const uvec2 tex_coord_axes[6] = uvec2[](
-    uvec2(1, 2),
-    uvec2(1, 2),
-    uvec2(0, 2),
-    uvec2(0, 2),
-    uvec2(0, 1),
-    uvec2(0, 1)
 );
 
 // WBOIT depth-heuristic bounds (tuned pair): max_weight scales the z^3 falloff
@@ -80,9 +71,10 @@ layout(constant_id = 0) const bool draw_surface = true;
 
 void main() {
     vec3 normal = face_normals[side];
-    vec2 tex_coords = vec2(in_coords[tex_coord_axes[side][0]], in_coords[tex_coord_axes[side][1]]) * 2.0;
+    vec3 sun_dir_norm = pc.sun.xyz;
+    float sun_day = pc.sun.w;
 
-    vec4 unlit_color = texture(textures[nonuniformEXT(block_array_layer)], (tex_coords + 1.0) / 2.0);
+    vec4 unlit_color = texture(textures[nonuniformEXT(block_array_layer)], in_uv);
     // face_normals are inward (see fragshader.frag), so Lambert uses -sun_dir.
     float ndl = max(dot(normal, -sun_dir_norm), 0.0);
     float light = mix(ambient_min, ambient_max, sun_day) + ndl * sun_day;

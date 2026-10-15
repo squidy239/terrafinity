@@ -13,7 +13,8 @@ const Item = @import("entity/Item.zig");
 const Game = @import("Game.zig");
 const Key = @import("Key.zig");
 const utils = @import("libs/utils.zig");
-const ShadowConfig = @import("Renderer/vulkan/shadow/Csm.zig").ShadowConfig;
+const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
+const ShadowConfig = Csm.ShadowConfig;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const generator_loader = @import("world/generator_loader.zig");
@@ -433,12 +434,11 @@ fn debugInfo(self: *Ui) !void {
         &fmt_buffer,
         \\FPS: {d}
         \\meshes loaded: {d}
-        \\opaque drawn: {d}
-        \\transparent drawn: {d}
-        \\occluded: {d}
+        \\meshlets drawn: {d} opaque ({d} late), {d} transparent
+        \\occluded: {d} instances, {d} meshlets
         \\frustum culled: {d}
-        \\opaque faces: {d}
-        \\transparent faces: {d}
+        \\faces: {d} opaque, {d} transparent, {d} shadow
+        \\shadow tiles: {d} drawn, {d} valid
         \\pos: {d}, {d}, {d}
         \\spawn: {d}, {d}, {d}
         \\chunks cached: {d}
@@ -449,12 +449,17 @@ fn debugInfo(self: *Ui) !void {
         .{
             @trunc(self.game.debug_menu.fps),
             self.game.debug_menu.meshes.load(.unordered),
-            stats.opaque_drawn,
-            stats.transparent_drawn,
-            stats.hiz_occluded,
+            stats.opaque_meshlets,
+            stats.opaque_late_meshlets,
+            stats.transparent_meshlets,
+            stats.occluded_instances,
+            stats.occluded_meshlets,
             stats.frustum_culled,
             stats.opaque_faces,
             stats.transparent_faces,
+            stats.shadow_faces,
+            stats.shadow_tiles,
+            stats.shadow_valid_tiles,
             pos[0],
             pos[1],
             pos[2],
@@ -687,14 +692,19 @@ fn drawAdvancedShadowSettings(shadow: *ShadowConfig, root_id: u64) void {
         .{ "Depth Format", "depth_format" },
         .{ "Distribution Balance", "pssm_lambda", 0, 1 },
         .{ "Nearest Cascade Radius", "min_split_radius", 1, 1000 },
-        .{ "Cascades Per Frame", "cascades_per_frame", 1, 16 },
     });
 
-    settingsSubheading("Refresh Schedule", configId(root_id, "refresh"));
+    settingsSubheading("Tile Cache", configId(root_id, "tiles"));
     drawFields(shadow, root_id, "", .{
-        .{ "Refresh Distribution", "refresh_lambda", 0, 1 },
-        .{ "Nearest Refresh (frames)", "min_refresh_frames", 1, 4096 },
-        .{ "Farthest Refresh (frames)", "max_refresh_frames", 1, 16384 },
+        .{ "Tile Size (texels)", "shadow_tile_size", 64, 2048 },
+        .{ "Redraw Budget (ms)", "shadow_budget_ms", 0.1, 16 },
+    });
+
+    settingsSubheading("Sun Tracking", configId(root_id, "relatch"));
+    drawFields(shadow, root_id, "", .{
+        .{ "Relatch Distribution", "relatch_lambda", 0, 1 },
+        .{ "Nearest Relatch (frames)", "relatch_min_frames", 1, 4096 },
+        .{ "Farthest Relatch (frames)", "relatch_max_frames", 1, 16384 },
     });
 
     settingsSubheading("Shadow Filtering", configId(root_id, "filtering"));
@@ -1002,7 +1012,7 @@ fn drawRenderSettings(self: *Ui, allocator: std.mem.Allocator, options: *Game.Op
         defer section.deinit();
         drawFields(&render_options.shadow, settings_root_id, "shadows.", .{
             .{ "Enabled", "enabled" },
-            .{ "Cascade Count", "cascade_count", 1, 16 },
+            .{ "Cascade Count", "cascade_count", 1, Csm.max_cascades },
             .{ "Lowest Shadow Level", "lowest_shadow_level", -4, 24 },
             .{ "Shadow Map Resolution", "shadow_map_size", 512, 8192 },
             .{ "Shadow Distance", "max_shadow_distance", 1000, 250000 },
@@ -1023,12 +1033,23 @@ fn drawRenderSettings(self: *Ui, allocator: std.mem.Allocator, options: *Game.Op
     }
 }
 
+const min_shadow_tile_size = 16;
+/// Keeps the redraw budget positive; the renderer always draws one due tile anyway.
+const min_shadow_budget_ms = 0.01;
+
 fn normalizeSettings(options: *Game.Options) void {
     const render_options = &options.render_options;
     options.lowest_level = std.math.clamp(options.lowest_level, -8, 24);
     options.highest_level = @max(std.math.clamp(options.highest_level, 1, 24), options.lowest_level);
     options.lod_overlap = std.math.clamp(options.lod_overlap, -4, 8);
-    render_options.shadow.lowest_shadow_level = std.math.clamp(render_options.shadow.lowest_shadow_level, -4, 24);
+    const shadow = &render_options.shadow;
+    shadow.lowest_shadow_level = std.math.clamp(shadow.lowest_shadow_level, -4, 24);
+    shadow.cascade_count = std.math.clamp(shadow.cascade_count, 1, Csm.max_cascades);
+    shadow.shadow_tile_size = @max(shadow.shadow_tile_size, min_shadow_tile_size);
+    shadow.shadow_budget_ms = @max(shadow.shadow_budget_ms, min_shadow_budget_ms);
+    shadow.relatch_min_frames = @max(shadow.relatch_min_frames, 1);
+    shadow.relatch_max_frames = @max(shadow.relatch_max_frames, shadow.relatch_min_frames);
+    shadow.relatch_lambda = std.math.clamp(shadow.relatch_lambda, 0, 1);
     render_options.sky.star_brightness_min = std.math.clamp(render_options.sky.star_brightness_min, 0, 1);
     render_options.sky.star_brightness_max = @max(std.math.clamp(render_options.sky.star_brightness_max, 0, 1), render_options.sky.star_brightness_min);
 }

@@ -52,6 +52,7 @@ pub fn destroyIfValid(dev: DeviceProxy, handle: anytype, vkalloc: *const vk.Allo
         vk.DescriptorSetLayout => dev.destroyDescriptorSetLayout(handle.*, vkalloc),
         vk.DescriptorPool => dev.destroyDescriptorPool(handle.*, vkalloc),
         vk.Sampler => dev.destroySampler(handle.*, vkalloc),
+        vk.QueryPool => dev.destroyQueryPool(handle.*, vkalloc),
         else => @compileError("destroyIfValid: unsupported type " ++ @typeName(T)),
     }
     handle.* = .null_handle;
@@ -212,16 +213,18 @@ pub const VulkanBackingAllocator = struct {
         const addr = @intFromPtr(ptr);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var it = self.blocks.getPtr(pool).valueIterator();
-        while (it.next()) |block| {
+        var it = self.blocks.getPtr(pool).iterator();
+        while (it.next()) |entry| {
+            const block = entry.value_ptr;
             const start = @intFromPtr(block.raw_alloc.ptr);
             if (addr < start or addr >= start + block.raw_alloc.len) continue;
-            // gpu_only blocks have no real CPU mapping. Their alignment padding is a
-            // sentinel artifact of the dummy allocation, so the data always sits at
-            // buffer offset 0. cpu_to_gpu blocks share the mapping with the buffer,
-            // so the pointer delta is the true offset.
-            const offset: vk.DeviceSize = if (pool == .gpu_only) 0 else @intCast(addr - start);
-            return .{ .buffer = block.buffer, .offset = offset };
+            // gpu_only blocks have no real CPU mapping: buffer offset 0 is the aligned
+            // address allocBlock returned (the map key), and the dummy allocation's
+            // leading padding has no device bytes. The SafeAllocator over each pool packs
+            // small allocations into one block, so the delta from that address is the
+            // true offset. cpu_to_gpu blocks share the mapping with the buffer.
+            const base = if (pool == .gpu_only) entry.key_ptr.* else start;
+            return .{ .buffer = block.buffer, .offset = @intCast(addr - base) };
         }
         std.debug.panic("Pointer 0x{x} is not part of any VulkanBackingAllocator block", .{addr});
     }
@@ -459,12 +462,19 @@ pub fn makeBufferBarrier2(
     };
 }
 
+/// A global memory barrier: every resource the stages touch.
+pub fn memoryBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, src_stage: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst_stage: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) void {
+    const barrier: vk.MemoryBarrier2 = .{ .src_stage_mask = src_stage, .src_access_mask = src_access, .dst_stage_mask = dst_stage, .dst_access_mask = dst_access };
+    pipelineBarrier(cmd, dev, vk.MemoryBarrier2, (&barrier)[0..1]);
+}
+
 /// The barrier slice must outlive the cmdPipelineBarrier2 call below. Recording consumes
 /// the slice synchronously, so do not extract the DependencyInfo and defer the call.
 pub fn pipelineBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, comptime barrier_type: type, barriers: []const barrier_type) void {
     const info: vk.DependencyInfo = switch (barrier_type) {
         vk.ImageMemoryBarrier2 => .{ .image_memory_barrier_count = @intCast(barriers.len), .p_image_memory_barriers = barriers.ptr },
         vk.BufferMemoryBarrier2 => .{ .buffer_memory_barrier_count = @intCast(barriers.len), .p_buffer_memory_barriers = barriers.ptr },
+        vk.MemoryBarrier2 => .{ .memory_barrier_count = @intCast(barriers.len), .p_memory_barriers = barriers.ptr },
         else => @compileError("pipelineBarrier: unsupported type " ++ @typeName(barrier_type)),
     };
     dev.cmdPipelineBarrier2(cmd, &info);
@@ -563,8 +573,17 @@ pub fn renderingInfo(
     color_attachments: []const vk.RenderingAttachmentInfo,
     depth_attachment: ?*const vk.RenderingAttachmentInfo,
 ) vk.RenderingInfo {
+    return renderingInfoArea(.{ .offset = .{ .x = 0, .y = 0 }, .extent = extent }, color_attachments, depth_attachment);
+}
+
+/// Like `renderingInfo`, limited to `area` of the attachments.
+pub fn renderingInfoArea(
+    area: vk.Rect2D,
+    color_attachments: []const vk.RenderingAttachmentInfo,
+    depth_attachment: ?*const vk.RenderingAttachmentInfo,
+) vk.RenderingInfo {
     return .{
-        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = extent },
+        .render_area = area,
         .layer_count = 1,
         .view_mask = 0,
         .color_attachment_count = @intCast(color_attachments.len),
@@ -581,18 +600,20 @@ pub const DepthDynamicState = struct {
 /// Sets every state `buildGraphicsPipeline` leaves dynamic: viewport and scissor over
 /// `extent`, the cull mode, and, for pipelines with a depth attachment, `depth`.
 pub fn setDynamicState(dev: DeviceProxy, cmd: vk.CommandBuffer, extent: vk.Extent2D, cull_mode: vk.CullModeFlags, depth: ?DepthDynamicState) void {
+    setDynamicStateArea(dev, cmd, .{ .offset = .{ .x = 0, .y = 0 }, .extent = extent }, cull_mode, depth);
+}
+
+/// Like `setDynamicState`, with the viewport and scissor covering only `area`.
+pub fn setDynamicStateArea(dev: DeviceProxy, cmd: vk.CommandBuffer, area: vk.Rect2D, cull_mode: vk.CullModeFlags, depth: ?DepthDynamicState) void {
     dev.cmdSetViewport(cmd, 0, (&vk.Viewport{
-        .x = 0.0,
-        .y = 0.0,
-        .width = @floatFromInt(extent.width),
-        .height = @floatFromInt(extent.height),
+        .x = @floatFromInt(area.offset.x),
+        .y = @floatFromInt(area.offset.y),
+        .width = @floatFromInt(area.extent.width),
+        .height = @floatFromInt(area.extent.height),
         .min_depth = 0.0,
         .max_depth = 1.0,
     })[0..1]);
-    dev.cmdSetScissor(cmd, 0, (&vk.Rect2D{
-        .offset = .{ .x = 0, .y = 0 },
-        .extent = extent,
-    })[0..1]);
+    dev.cmdSetScissor(cmd, 0, (&area)[0..1]);
     dev.cmdSetCullMode(cmd, cull_mode);
     const depth_state = depth orelse return;
     dev.cmdSetDepthCompareOp(cmd, depth_state.compare_op);
@@ -735,7 +756,7 @@ pub const DepthBias = struct {
 /// are always dynamic. Depth compare and write become dynamic too when `depth_format` is
 /// not `.undefined`. Record sites set them with `setDynamicState`.
 pub const GraphicsPipelineDesc = struct {
-    vert_module: vk.ShaderModule,
+    geometry: Geometry,
     /// Null builds a depth-only pipeline. Pair it with empty `color_formats`.
     frag_module: ?vk.ShaderModule = null,
     color_formats: []const vk.Format = &.{},
@@ -750,6 +771,19 @@ pub const GraphicsPipelineDesc = struct {
     samples: vk.SampleCountFlags = .{ .@"1" = true },
     depth_bias: ?DepthBias = null,
     depth_clamp: bool = false,
+    /// Fragment-stage specialization constants.
+    frag_specialization: ?*const vk.SpecializationInfo = null,
+};
+
+/// The stages that produce primitives: a vertex shader fed by `vertex_input` and
+/// `topology`, or a task and mesh shader pair, which use neither.
+pub const Geometry = union(enum) {
+    vertex: vk.ShaderModule,
+    mesh: struct {
+        task_module: vk.ShaderModule,
+        mesh_module: vk.ShaderModule,
+        mesh_specialization: ?*const vk.SpecializationInfo = null,
+    },
 };
 
 pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelineDesc) !vk.Pipeline {
@@ -806,15 +840,30 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .p_dynamic_states = dyn_states[0..].ptr,
     };
 
-    // A depth-only pipeline submits just the first (vertex) stage.
-    const stage_count: u32 = if (desc.frag_module != null) 2 else 1;
-    const pssci: [2]vk.PipelineShaderStageCreateInfo = .{
-        shaderStageCreateInfo(.{ .vertex = true }, desc.vert_module),
-        shaderStageCreateInfo(.{ .fragment = true }, desc.frag_module orelse .null_handle),
-    };
+    // A depth-only pipeline submits just the geometry stages.
+    var pssci: [3]vk.PipelineShaderStageCreateInfo = undefined;
+    var stage_count: u32 = 0;
+    switch (desc.geometry) {
+        .vertex => |module| {
+            pssci[0] = shaderStageCreateInfo(.{ .vertex = true }, module);
+            stage_count = 1;
+        },
+        .mesh => |mesh| {
+            pssci[0] = shaderStageCreateInfo(.{ .task_ext = true }, mesh.task_module);
+            pssci[1] = shaderStageCreateInfo(.{ .mesh_ext = true }, mesh.mesh_module);
+            pssci[1].p_specialization_info = mesh.mesh_specialization;
+            stage_count = 2;
+        },
+    }
+    if (desc.frag_module) |module| {
+        pssci[stage_count] = shaderStageCreateInfo(.{ .fragment = true }, module);
+        pssci[stage_count].p_specialization_info = desc.frag_specialization;
+        stage_count += 1;
+    }
+    const uses_vertex_input = desc.geometry == .vertex;
 
     var pipeline_feedback: vk.PipelineCreationFeedback = .{ .flags = .{}, .duration = 0 };
-    var stage_feedbacks: [2]vk.PipelineCreationFeedback = @splat(.{ .flags = .{}, .duration = 0 });
+    var stage_feedbacks: [3]vk.PipelineCreationFeedback = @splat(.{ .flags = .{}, .duration = 0 });
     var feedback_info: vk.PipelineCreationFeedbackCreateInfo = .{ .p_pipeline_creation_feedback = &pipeline_feedback, .pipeline_stage_creation_feedback_count = stage_count, .p_pipeline_stage_creation_feedbacks = &stage_feedbacks };
 
     const depth_format = desc.depth_format;
@@ -831,8 +880,8 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .p_next = @ptrCast(&rendering_info),
         .stage_count = stage_count,
         .p_stages = &pssci,
-        .p_vertex_input_state = &desc.vertex_input,
-        .p_input_assembly_state = &piasci,
+        .p_vertex_input_state = if (uses_vertex_input) &desc.vertex_input else null,
+        .p_input_assembly_state = if (uses_vertex_input) &piasci else null,
         .p_viewport_state = &pvsci,
         .p_rasterization_state = &prsci,
         .p_multisample_state = &pmsci,

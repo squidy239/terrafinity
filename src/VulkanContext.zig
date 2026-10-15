@@ -71,6 +71,8 @@ sampler_anisotropy: bool = false,
 pipeline_creation_feedback: bool = false,
 depth_clamp: bool = false,
 depth_bias_clamp: bool = false,
+/// Invocations per chunk mesh-shader workgroup, from the device's preference.
+mesh_workgroup_size: u32 = min_mesh_workgroup_size,
 
 dev: vk.DeviceProxy,
 
@@ -176,6 +178,7 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             features12.buffer_device_address == .true and
             features12.timeline_semaphore == .true and
             features13.synchronization_2 == .true and features13.dynamic_rendering == .true and
+            features13.maintenance_4 == .true and
             robustness2_features.null_descriptor == .true;
         if (!required) continue;
 
@@ -190,6 +193,8 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             if (!hasExtension(ext_props, name)) break false;
         } else true;
         if (!has_required_extensions) continue;
+        // Queried only once the extension is known to exist: its struct may not be chained otherwise.
+        if (!self.supportsMeshShaders(pdev)) continue;
 
         const surface_formats = try self.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(pdev, self.surface, allocator);
         defer allocator.free(surface_formats);
@@ -211,15 +216,40 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             self.sampler_anisotropy = anisotropy_supported;
             self.depth_clamp = features2.features.depth_clamp == .true;
             self.depth_bias_clamp = features2.features.depth_bias_clamp == .true;
+            self.mesh_workgroup_size = self.preferredMeshWorkgroupSize(pdev);
         }
     }
     return selected_pdev orelse error.NoSuitablePhysicalDevice;
 }
 
+/// The chunk pipeline draws only with task and mesh shaders.
+fn supportsMeshShaders(self: *VulkanContext, pdev: vk.PhysicalDevice) bool {
+    var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{};
+    var features2: vk.PhysicalDeviceFeatures2 = .{ .features = .{}, .p_next = @ptrCast(&mesh_features) };
+    self.instance.getPhysicalDeviceFeatures2(pdev, &features2);
+    return mesh_features.task_shader == .true and mesh_features.mesh_shader == .true;
+}
+
+/// The device's preferred mesh workgroup size, kept to the 32..128 invocations a
+/// meshlet's 128 vertices divide evenly into.
+fn preferredMeshWorkgroupSize(self: *VulkanContext, pdev: vk.PhysicalDevice) u32 {
+    var mesh_props: vk.PhysicalDeviceMeshShaderPropertiesEXT = undefined;
+    mesh_props.s_type = .physical_device_mesh_shader_properties_ext;
+    mesh_props.p_next = null;
+    var props2: vk.PhysicalDeviceProperties2 = .{ .properties = undefined, .p_next = @ptrCast(&mesh_props) };
+    self.instance.getPhysicalDeviceProperties2(pdev, &props2);
+    const preferred = std.math.clamp(mesh_props.max_preferred_mesh_work_group_invocations, min_mesh_workgroup_size, max_mesh_workgroup_size);
+    return @min(std.math.floorPowerOfTwo(u32, preferred), mesh_props.max_mesh_work_group_invocations);
+}
+
+const min_mesh_workgroup_size: u32 = 32;
+const max_mesh_workgroup_size: u32 = 128;
+
 const required_device_extensions = [_][*:0]const u8{
     vk.extensions.khr_swapchain.name,
     vk.extensions.ext_robustness_2.name,
     vk.extensions.khr_push_descriptor.name,
+    vk.extensions.ext_mesh_shader.name,
 };
 
 fn hasExtension(ext_props: []const vk.ExtensionProperties, name: [*:0]const u8) bool {
@@ -359,7 +389,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     self.present_queue_family_index = queue_families.present;
     self.transfer_queue_family_index = queue_families.transfer;
 
-    var device_extension_buf: [5][*:0]const u8 = undefined;
+    var device_extension_buf: [required_device_extensions.len + 2][*:0]const u8 = undefined;
     var device_extensions: std.ArrayList([*:0]const u8) = .initBuffer(&device_extension_buf);
     // selectPhysicalDevice rejects devices missing any of these.
     device_extensions.appendSliceAssumeCapacity(&required_device_extensions);
@@ -385,12 +415,19 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         queue_count += 1;
     }
 
+    var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{
+        .task_shader = .true,
+        .mesh_shader = .true,
+    };
     var robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT = .{
         .null_descriptor = .true,
+        .p_next = @ptrCast(&mesh_features),
     };
     var features13: vk.PhysicalDeviceVulkan13Features = .{
         .synchronization_2 = .true,
         .dynamic_rendering = .true,
+        // The mesh shader's workgroup size is a specialization constant (LocalSizeId).
+        .maintenance_4 = .true,
         .p_next = @ptrCast(&robustness2_features),
     };
     var features12: vk.PhysicalDeviceVulkan12Features = .{

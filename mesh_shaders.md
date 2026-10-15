@@ -1,6 +1,8 @@
 # Mesh renderer strategy (mesh-only)
 
-Mesh-only decision: single task+mesh pipeline, no vertex fallback to maintain; drops Apple/MoltenVK until mesh-shader support lands there. Merged from the VRAM-reduction, waves/clouds-dynamic-voxel, and mesh-shader sketches (source: ideas.md): face payload format first, then the task+mesh pipeline, then procedural dynamic content.
+Mesh-only decision: single task+mesh pipeline, no vertex fallback to maintain; drops Apple/MoltenVK until mesh-shader support lands there.
+
+Shipped: the 2D greedy mesher with directional meshlets (32-bit faces, per-meshlet u16 palette), the task/mesh pipeline with per-instance and per-meshlet frustum, facing, and two-phase Hi-Z culling, and the cached shadow tiles (see AGENTS.md "Mesh-shader chunk pipeline" and "Cached shadow tiles"). Still open below: dynamic voxel content (entities, grass, waves, rotating items) and the remaining VRAM ideas. The research notes describe the old u64-face vertex pipeline where they say so.
 
 ## VRAM reduction for mesher designs (deep)
 
@@ -18,19 +20,12 @@ Recommendation: do 1 then 2 (exact, lossless, biggest B/face win, no HW gating) 
 Links: https://github.com/zeux/meshoptimizer, https://meshoptimizer.org/, https://github.com/zeux/meshoptimizer/blob/master/README.md, https://zeux.io/2023/01/16/meshlet-size-tradeoffs/, https://zeux.io/2024/04/09/meshlet-triangle-locality/, https://gpuopen.com/learn/mesh_shaders/mesh_shaders-meshlet_compression/, https://docs.vulkan.org/samples/latest/samples/extensions/descriptor_indexing/README.html, https://www.reddit.com/r/vulkan/comments/1qn3yqy/are_texture_atlases_required_in_2026/, https://ktx.io/, https://github.com/BinomialLLC/basis_universal, https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html, https://vkguide.dev/docs/gpudriven/gpu_driven_engines/, https://developer.nvidia.com/blog/using-mesh-shaders-for-professional-graphics/
 ## Mesh shaders
 
-Mesh-only decision (no second pipeline to maintain): single task+mesh pipeline; drops Apple/MoltenVK until mesh-shader support lands there.
+Open follow-ups to the shipped pipeline, each to be gated by profiling:
 
-Grounding: ChunkSize=32 (CoordInChunk 5 bits/axis). CPU Mesher.zig emits packed-u64 Faces (16-bit block_type + z/y/x greedy lengths + xyz + FaceRotation side) split opaque/transparent (water never merges); faces upload via MeshUploader.reserveUpload (admission-mutex + staging ring) into MeshBuffer regions, drawn per-chunk through MeshCandidate/MeshData indirect draws. The mesh pipeline replaces vertex expansion (face_decode.glsl: anchor + u_len/v_len + face_axes/face_swap/face_sign tables) and cull.comp (frustum + Hi-Z, early/late + shadow slots) with mesh expansion + task-shader culling; both deleted at parity.
-
-Plan, in order (max-perf objective):
-
-1. Bitmask-row greedy mesher interior: rewrite addGridFaces as u32-row bitmask sweep (ChunkSize=32 = 1 word/row; faces via shift/XOR of adjacent plane masks; runs via trailing-zero walks; y-merge as mask-AND across rows; water as masked-out bitplane; emit-time inline fill into direction buckets). Same Faces out, zero GPU change; row-major runs feed Morton bodies + weld maps + occluder sort with no regroup pass, and cut remesh CPU ~4-16x on the reserveUpload latency path.
-2. Direction-major buckets (~6-12/chunk) with Morton-delta bodies (~10b/face, restart anchors every 8 faces keep decode parallel) + flag-gated corner-index sharing (weld only buckets with sharing >20%, zero-tax flat path otherwise). One forward-compatible header per bucket (side:3b + block_type + base xyz + AABB + exact normal + task idx+ptr ~8B). Cuts face bytes ~5x; doubles as the VRAM-reduction win.
-3. Mesh-shader-only first, ballot-compacted: one thread per quad, 4 verts + 6 idx; subgroup ballot + exclusive-add packs survivors densely, turning orientation/depth kills into ~2.5x fewer mesh invocations (a quad is always 4 verts regardless of size — greedy scale-invariance beats 64v/126t triangle packing); port face_decode verbatim. Single-variable cutover with cull.comp guarding, then delete both.
-4. Task shader next, profiler-gated per class: exact-normal backface kill (~50% for 1 dot/meshlet) + Hi-Z occlusion with front-to-back meshlet sort preserved end-to-end (sort order is what makes Hi-Z multiply) + shadow cascade caps (emit only >1px light-space quads mid/far, ~25-30% whole-frame mesh ALU, invisible in shadow space) + region-batched DrawMeshTasksIndirect(Count) only for uniform depth-coherent regions via sorted index (gated; per-chunk elsewhere; gate must survive the sorted index being rebuilt per slot since early/late/shadow counts differ — else per-chunk + P4 bypass). Per-class bypass where profiling shows loss; gl_CullPrimitiveEXT in mesh for depth/prepass only.
-5. Dynamic voxel art (clouds / waves / grass / animals): see `Dynamic voxel art` below — grid-aligned seeds + limb-vector traces replace this step's crossed-quad/billboard sketch.
-
-Notes: profiler-gating rules all of step 4's later clauses + any further codecs. Literal meshopt clustering stays out (no post-transform reuse across quad-instances). Instrument from day one with TASK/MESH_SHADER_INVOCATIONS + MESH_PRIMITIVES_GENERATED on NV + AMD + Intel; task tuning is vendor-sensitive.
+1. Front-to-back instance order in the early pass, so the Hi-Z pyramid rejects more in the late pass.
+2. Small-quad caps in mid and far shadow tiles: skip meshlets under a texel in light space.
+3. Pipeline statistics (TASK/MESH_SHADER_INVOCATIONS, MESH_PRIMITIVES_GENERATED) on NV and AMD; task tuning is vendor-sensitive.
+4. Dynamic voxel content through the same meshlet format: see `Dynamic voxel art` below.
 
 Links: https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html, https://www.khronos.org/blog/mesh-shading-for-vulkan, https://docs.vulkan.org/samples/latest/samples/extensions/mesh_shader_culling/README.html, https://developer.nvidia.com/blog/introduction-turing-mesh-shaders/, https://developer.nvidia.com/blog/using-mesh-shaders-for-professional-graphics/, https://github.com/nvpro-samples/gl_vk_meshlet_cadscene, https://github.com/MCRcortex/nvidium, https://modrinth.com/mod/meshelium, https://zeux.io/2023/01/16/meshlet-size-tradeoffs/, https://themaister.net/blog/2024/01/17/modernizing-granites-mesh-rendering/, https://vkguide.dev/docs/gpudriven/gpu_driven_engines/, https://nickmcd.me/2021/04/04/high-performance-voxel-engine/, https://www.supergoodcode.com/mesh-shaders-in-the-current-year/, https://github.com/zeux/meshoptimizer, https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/chapter5-andersson-terrain-rendering-in-frostbite.pdf, https://www.tmarrec.dev/posts/mesh-shaders-and-meshlet-culling.html
 ## Waves clouds dynamic voxels (deep)
@@ -65,11 +60,6 @@ Adopted stack, in dataflow order:
 ## Rotation, if allowed (pending decision — NOT in the plan above)
 
 If voxels may rotate off-grid: restore matrix broadcast (1 rigid matrix or 3-4 bone sets per batch, SSBO table + resident index) and bone-MAD blending (~31c vs 60-80c SFU trig); rigid baked-face transforms return for all drifting/bobbing batches; live extraction narrows back to animals-only. Costs: exact-normal kill degrades to cone kill (rotated normals are no longer one vector); AABBs need rotational padding (bounding-sphere-ish, looser Hi-Z); OIT pair-cancellation threatened by tilted water faces (needs the virtual-entry/composite treatment from the underwater section). Revisit only if grid-snapped motion visibly pops on near hero content.
-## Frame-budget shadow scheduling
+## Dynamic shadows (open)
 
-Stutter is variance: one full cascade refresh spikes its frame no matter how refreshes amortize across cascades. Pace within the work, not just across it.
-
-- Persistent queue of (cascade, meshlet-batch) items ordered by staleness × projected screen importance; each frame consumes until slider % × frame time (timestamp queries) is exhausted, then resumes mid-queue next frame. Meshlet batches are the pacing unit free from the mesh plan.
-- In-place partial updates: a half-refreshed cascade reads as bounded staleness (latched basis + texel snapping + staleness padding already tolerate it); walk batches in spatial order for coherence. No double-buffering (cascade VRAM already large).
-- Cascade 0 exempt — always refreshed whole, nearest pixels read tearing worst. Lag cap: force-full-refresh past a worst-staleness threshold (e.g. sun snap) so shadows converge instead of smearing time-of-day jumps.
-- Composes with cascade caps (smaller queue) and per-slot sorted indices.
+Moving objects must never dirty cached shadow tiles (one far tile spans hundreds of blocks). Render them every frame into a separate dynamic shadow layer around the player before the main passes, and multiply its factor with the cached cascades in shadow.glsl.

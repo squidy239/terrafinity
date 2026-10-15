@@ -34,17 +34,21 @@ pub fn build(b: *std.Build) void {
         deps: []const []const u8 = &.{},
     };
 
+    const meshlet_glsl = "src/Renderer/vulkan/chunk_renderer/meshlet.glsl";
+    const occlusion_glsl = "src/Renderer/vulkan/occlusion/occlusion.glsl";
+    const shadow_glsl = "src/Renderer/vulkan/shadow/shadow.glsl";
     const shaders = [_]ShaderDef{
-        .{ .name = "vert", .out = "vertexshader.spv", .src = "src/Renderer/vulkan/chunk_renderer/vertexshader.vert", .deps = &.{"src/Renderer/vulkan/shadow/face_decode.glsl"} },
-        .{ .name = "frag", .out = "fragshader.spv", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{"src/Renderer/vulkan/shadow/shadow.glsl"} },
-        .{ .name = "trans_frag", .out = "transparent_frag.spv", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{"src/Renderer/vulkan/shadow/shadow.glsl"} },
+        .{ .name = "chunk_task", .out = "chunk_task.spv", .src = "src/Renderer/vulkan/chunk_renderer/chunk.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "chunk_mesh", .out = "chunk_mesh.spv", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
+        .{ .name = "instance_cull", .out = "instance_cull.spv", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "list_finalize", .out = "list_finalize.spv", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
+        .{ .name = "frag", .out = "fragshader.spv", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
+        .{ .name = "trans_frag", .out = "transparent_frag.spv", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
         .{ .name = "comp_vert", .out = "composite_vert.spv", .src = "src/Renderer/vulkan/composite_vert.vert" },
         .{ .name = "comp_frag", .out = "composite_frag.spv", .src = "src/Renderer/vulkan/composite_frag.frag" },
-        .{ .name = "cull", .out = "cull.spv", .src = "src/Renderer/vulkan/chunk_renderer/cull.comp", .deps = &.{"src/Renderer/vulkan/occlusion/occlusion.glsl"} },
         .{ .name = "depth_pyramid", .out = "depth_pyramid.spv", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
         .{ .name = "sky_vert", .out = "sky_vert.spv", .src = "src/Renderer/vulkan/sky/sky.vert" },
         .{ .name = "sky_frag", .out = "sky_frag.spv", .src = "src/Renderer/vulkan/sky/sky.frag" },
-        .{ .name = "shadow_vert", .out = "shadow_vert.spv", .src = "src/Renderer/vulkan/shadow/shadow.vert", .deps = &.{"src/Renderer/vulkan/shadow/face_decode.glsl"} },
     };
 
     const sanitize_thread = sanitize != .None;
@@ -70,6 +74,7 @@ pub fn build(b: *std.Build) void {
         const cmd = b.addSystemCommand(&shader_base_cmd);
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/shadow"), .{ .prefix = "-I" });
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/occlusion"), .{ .prefix = "-I" });
+        cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/chunk_renderer"), .{ .prefix = "-I" });
         const out = cmd.addOutputFileArg2(def.out, .{ .prefix = "-o" });
         cmd.addFileArg2(b.path(def.src), .{});
         for (def.deps) |dep| cmd.addFileInput(b.path(dep));

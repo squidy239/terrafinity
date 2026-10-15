@@ -10,7 +10,7 @@ pub const Block = enum(Tag) {
     leaves = normal_start + 5,
     sand = normal_start + 6,
 
-    water = transparent_end - 1, // Wave shader hardcodes this position. TODO: expose it as a property.
+    water = transparent_end - 1,
 
     air = invis_end - 1,
     null = invis_end - 2,
@@ -75,8 +75,6 @@ pub const Block = enum(Tag) {
     };
 };
 
-test "water dense index matches shader" {
-    const testing = std.testing;
-    // The wave shader hardcodes the water dense index. This test fails if the tag value shifts.
-    try testing.expectEqual(3, std.enums.EnumIndexer(Block).indexOf(.water));
+test {
+    std.testing.refAllDecls(@This());
 }

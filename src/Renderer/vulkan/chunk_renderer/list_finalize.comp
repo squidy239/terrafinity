@@ -1,0 +1,31 @@
+#version 460 core
+
+#include "meshlet.glsl"
+
+// Turns a phase's batch counts into mesh-task dispatch sizes. One dispatch dimension
+// holds at most 65535 workgroups on some devices, so large lists spill into y and the
+// task shader linearizes the workgroup id.
+
+layout(local_size_x = 1) in;
+
+const uint max_group_count = 65535u;
+
+void finalizeList(uint list_index) {
+    ListBuffer lists = pc.globals.lists;
+    uint count = min(lists.items[list_index].count, lists.items[list_index].capacity);
+    uint group_x = min(count, max_group_count);
+    lists.items[list_index].count = count;
+    lists.items[list_index].group_x = group_x;
+    lists.items[list_index].group_y = group_x == 0u ? 0u : (count + group_x - 1u) / group_x;
+    lists.items[list_index].group_z = 1u;
+}
+
+void main() {
+    View view = pc.globals.views[pc.view];
+    if (pc.phase == phase_early) {
+        finalizeList(view.early_list);
+        return;
+    }
+    if ((view.flags & view_shadow) == 0u) finalizeList(view.transparent_list);
+    finalizeList(view.late_list);
+}

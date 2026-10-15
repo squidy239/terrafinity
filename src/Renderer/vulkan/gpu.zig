@@ -5,6 +5,7 @@ const vk = @import("vulkan");
 const DeviceProxy = vk.DeviceProxy;
 
 const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
+const meshlet = @import("../meshlet.zig");
 const core = @import("core.zig");
 
 /// Free list of candidate slots. Owned by the frame thread, like the candidate buffer.
@@ -473,27 +474,44 @@ pub const GpuMemory = struct {
     pub fn cpuToGpu(self: *GpuMemory) std.mem.Allocator {
         return self.cpu_to_gpu_gpa.allocator();
     }
+
+    /// The device address of `ptr`, an allocation from `pool`.
+    pub fn deviceAddress(self: *GpuMemory, dev: DeviceProxy, pool: core.MemoryPool, ptr: *anyopaque) u64 {
+        const info = self.backing_allocator.getBufferAndOffset(pool, ptr);
+        return bufferAddress(dev, info.buffer) + info.offset;
+    }
 };
 
-pub const max_batch = 512;
+pub fn bufferAddress(dev: DeviceProxy, buffer: vk.Buffer) u64 {
+    return dev.getBufferDeviceAddress(&.{ .buffer = buffer });
+}
 
-/// Vulkan's guaranteed minimum for `maxDrawIndirectCount`, used when the driver reports 0.
-const fallback_max_draw_indirect_count: u32 = 65_535;
+pub const max_batch = 512;
 
 /// Upper bound on the transfer back-pressure waits. These waits are satisfied by
 /// already-submitted GPU work in normal operation; a timeout means the GPU is
 /// stalled and must be reported instead of hanging silently.
 pub const transfer_wait_timeout_ns: u64 = 5 * std.time.ns_per_s;
 
-/// Byte stride of one face in the shared vertex/instance buffer. Each face is a single
-/// instanced uvec2 consumed by the concrete renderer's vertex shader.
-pub const face_stride: u32 = 8;
-
+/// One uploaded meshlet mesh (see meshlet.zig) in the shared face buffer.
 pub const MeshBuffer = struct {
-    face_offset: u32,
-    face_byte_count: vk.DeviceSize,
-    face_count: u32,
+    /// Byte offset of the mesh's region in the face buffer; a multiple of 4.
+    byte_offset: vk.DeviceSize,
+    byte_count: vk.DeviceSize,
+    meshlet_count: u32,
+    direction_ends: [meshlet.direction_count]u16,
     gpu_index: u32,
+
+    /// Task batches the mesh needs when every direction is visible.
+    pub fn batchCount(self: MeshBuffer) u32 {
+        var count: u32 = 0;
+        var start: u32 = 0;
+        for (self.direction_ends) |end| {
+            count += std.math.divCeil(u32, end - start, batch_meshlets) catch unreachable;
+            start = end;
+        }
+        return count;
+    }
 };
 
 pub const UploadResult = struct {
@@ -793,7 +811,7 @@ pub const MeshUploader = struct {
     }
 
     pub fn freeMesh(self: *MeshUploader, io: std.Io, mesh: MeshBuffer, current_graphics_val: u64) void {
-        self.region_allocator.freeRegion(io, @as(vk.DeviceSize, @intCast(mesh.face_offset)) * face_stride, mesh.face_byte_count, current_graphics_val);
+        self.region_allocator.freeRegion(io, mesh.byte_offset, mesh.byte_count, current_graphics_val);
     }
 
     /// Submits command buffers on the transfer queue, gated by the graphics timeline
@@ -896,483 +914,419 @@ pub const MeshUploader = struct {
         ))[0..1]);
     }
 
+    /// The stages that read meshlet data and write meshlet visibility words.
+    const face_stages: vk.PipelineStageFlags2 = .{ .compute_shader = true, .task_shader_ext = true, .mesh_shader_ext = true };
+
     /// Acquire side of the cross-queue memory dependency: makes the upload batch's
-    /// transfer writes to the face buffer visible to this frame's vertex reads.
+    /// transfer writes to the face buffer visible to this frame's shaders.
     pub fn cmdAcquireFaceBuffer(self: *MeshUploader, cmd_buffer: vk.CommandBuffer, binding: GpuRegionAllocator.Binding) void {
-        self.faceBufferBarrier(cmd_buffer, binding, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .vertex_attribute_input = true }, .{ .vertex_attribute_read = true });
+        self.faceBufferBarrier(cmd_buffer, binding, .{ .all_transfer = true }, .{ .transfer_write = true }, face_stages, .{ .shader_read = true, .shader_write = true });
     }
 
-    /// Release side: makes this frame's vertex reads available before the next upload
-    /// batch writes the same regions on the transfer queue.
+    /// Release side: makes this frame's shader reads and visibility writes available
+    /// before a later upload or a growth copy touches the buffer.
     pub fn cmdReleaseFaceBuffer(self: *MeshUploader, cmd_buffer: vk.CommandBuffer, binding: GpuRegionAllocator.Binding) void {
-        self.faceBufferBarrier(cmd_buffer, binding, .{ .vertex_attribute_input = true }, .{ .vertex_attribute_read = true }, .{ .all_transfer = true }, .{});
-    }
-
-    const face_vertex_binding: vk.VertexInputBindingDescription = .{ .binding = 0, .stride = face_stride, .input_rate = .instance };
-    const face_vertex_attribute: vk.VertexInputAttributeDescription = .{ .location = 0, .binding = 0, .format = .r32g32_uint, .offset = 0 };
-
-    pub fn faceVertexInputState() vk.PipelineVertexInputStateCreateInfo {
-        return .{
-            .flags = .{},
-            .vertex_binding_description_count = 1,
-            .p_vertex_binding_descriptions = (&face_vertex_binding)[0..1],
-            .vertex_attribute_description_count = 1,
-            .p_vertex_attribute_descriptions = (&face_vertex_attribute)[0..1],
-        };
+        self.faceBufferBarrier(cmd_buffer, binding, face_stages, .{ .shader_read = true, .shader_write = true }, .{ .all_transfer = true }, .{ .transfer_read = true, .transfer_write = true });
     }
 };
 
-pub const MeshCandidate = extern struct {
-    absolute_position: [4]f32 align(@sizeOf([4]f32)),
-    face_offset: u32,
-    scale: f32,
-    face_count: u32,
-    is_transparent: u32,
+/// Meshlets per task batch: one task workgroup tests a batch with one lane each.
+pub const batch_meshlets: u32 = 32;
 
-    /// The all-zero candidate draws nothing (face_count == 0 gates the cull shader).
-    pub fn zeroed() MeshCandidate {
-        return .{ .absolute_position = @splat(0), .face_offset = 0, .scale = 0, .face_count = 0, .is_transparent = 0 };
+/// One chunk mesh as the culling shaders see it. Mirrors `Instance` in meshlet.glsl.
+pub const Instance = extern struct {
+    /// xyz: absolute chunk origin in blocks, w: block scale.
+    origin_scale: [4]f32 align(16),
+    /// First word of the mesh in the face buffer.
+    data_word: u32,
+    /// Zero marks an inactive slot.
+    meshlet_count: u32,
+    flags: Flags,
+    /// Exclusive meshlet end per direction, two u16 per word.
+    direction_ends: [3]u32,
+    _pad: [2]u32 = @splat(0),
+
+    pub const Flags = packed struct(u32) {
+        transparent: bool,
+        _: u31 = 0,
+    };
+
+    pub const inactive: Instance = .{ .origin_scale = @splat(0), .data_word = 0, .meshlet_count = 0, .flags = .{ .transparent = false }, .direction_ends = @splat(0) };
+
+    pub fn packDirectionEnds(ends: [meshlet.direction_count]u16) [3]u32 {
+        var packed_ends: [3]u32 = undefined;
+        for (&packed_ends, 0..) |*word, i| word.* = @as(u32, ends[2 * i]) | @as(u32, ends[2 * i + 1]) << 16;
+        return packed_ends;
     }
 };
+
+/// One culling and drawing viewpoint: the main camera or a shadow tile. Mirrors
+/// `View` in meshlet.glsl.
+pub const View = extern struct {
+    /// Maps camera-relative positions to clip space, GLSL column-major.
+    projview: [16]f32 align(16),
+    /// Camera-relative frustum planes; inside when dot(xyz, p) + w >= 0.
+    planes: [6][4]f32,
+    /// xyz: absolute camera position, w: smallest chunk size that casts (shadow views).
+    eye: [4]f32,
+    pyramid_size: [2]f32,
+    mip_count: u32,
+    flags: Flags,
+    /// Face directions that can face the view at all.
+    direction_mask: u32,
+    /// Bit of the meshlet visibility word this view records into.
+    visibility_bit: u32,
+    early_list: u32,
+    late_list: u32,
+    transparent_list: u32,
+    _pad: [3]u32 = @splat(0),
+
+    pub const Flags = packed struct(u32) {
+        occlusion: bool,
+        shadow: bool,
+        _: u30 = 0,
+    };
+
+    pub const all_directions: u32 = (1 << meshlet.direction_count) - 1;
+};
+
+/// One batch list: the leading three words are the indirect mesh-task dispatch the
+/// finalize pass writes. Mirrors `ListState` in meshlet.glsl.
+pub const ListState = extern struct {
+    group_x: u32 = 0,
+    group_y: u32 = 0,
+    group_z: u32 = 0,
+    count: u32 = 0,
+    base: u32,
+    capacity: u32,
+    _pad: [2]u32 = @splat(0),
+};
+
+/// GPU counters for the debug overlay. Mirrors `Stats` in meshlet.glsl.
+pub const Stats = extern struct {
+    frustum_culled: u32 = 0,
+    occluded_instances: u32 = 0,
+    occluded_meshlets: u32 = 0,
+    batch_overflow: u32 = 0,
+    main_meshlets: [3]u32 = @splat(0),
+    main_faces: [3]u32 = @splat(0),
+    shadow_meshlets: u32 = 0,
+    shadow_faces: u32 = 0,
+    _pad: [2]u32 = @splat(0),
+};
+
+/// The per-frame root every shader reaches through the push constants, followed by
+/// `max_views` views. Mirrors `GlobalsBuffer` in meshlet.glsl.
+pub const Globals = extern struct {
+    instances: u64,
+    instance_visibility: u64,
+    faces: u64,
+    batches: u64,
+    lists: u64,
+    stats: u64,
+    instance_count: u32,
+    _pad: [3]u32 = @splat(0),
+};
+
+/// Push constants shared by every meshlet pipeline stage. Mirrors meshlet.glsl.
+pub const PushConstants = extern struct {
+    globals: u64,
+    view: u32,
+    phase: u32,
+    /// xyz: unit direction toward the sun, w: day factor.
+    sun: [4]f32,
+};
+
+pub const Phase = enum(u32) { early, late, transparent };
 
 comptime {
-    if (@sizeOf(MeshCandidate) != 32) @compileError("MeshCandidate size mismatch with GLSL layout (expected 32, got " ++ std.fmt.comptimePrint("{d}", .{@sizeOf(MeshCandidate)}) ++ ")");
-}
-
-/// Per-cascade shadow cull slots. The shadow raster draws up to `cascades_per_frame`
-/// cascades per frame, each culling and drawing its own box into a dedicated slot; this
-/// is the fixed upper bound on those slots so the buffers can size every frame's
-/// indirect/mesh regions at allocation time.
-pub const shadow_slot_count: u32 = 8;
-
-pub const CullCount = extern struct {
-    opaque_count: u32,
-    opaque_late_count: u32,
-    transparent_count: u32,
-    opaque_face_count: u32,
-    opaque_late_face_count: u32,
-    transparent_face_count: u32,
-    /// Meshes culled by the Hi-Z occlusion test (stats only).
-    occluded_count: u32,
-    /// Meshes outside the main-view frustum, counted by the early cull (stats only).
-    frustum_culled_count: u32,
-    shadow_count: [shadow_slot_count]u32,
-    shadow_face_count: [shadow_slot_count]u32,
-    /// Player-relative opaque-scene AABB, per-axis ordered-uint encoded f32 minimum.
-    /// Reduced by the early cull dispatch; decoded on the render thread.
-    aabb_min_ord: [3]u32,
-    /// Player-relative opaque-scene AABB, per-axis ordered-uint encoded f32 maximum.
-    aabb_max_ord: [3]u32,
-
-    pub fn zeroed() CullCount {
-        return .{
-            .opaque_count = 0,
-            .opaque_late_count = 0,
-            .transparent_count = 0,
-            .opaque_face_count = 0,
-            .opaque_late_face_count = 0,
-            .transparent_face_count = 0,
-            .occluded_count = 0,
-            .frustum_culled_count = 0,
-            .shadow_count = @splat(0),
-            .shadow_face_count = @splat(0),
-            .aabb_min_ord = @splat(0),
-            .aabb_max_ord = @splat(0),
-        };
+    const sizes = .{ .{ Instance, 48 }, .{ View, 224 }, .{ ListState, 32 }, .{ Stats, 56 }, .{ Globals, 64 }, .{ PushConstants, 32 } };
+    for (sizes) |entry| {
+        if (@sizeOf(entry[0]) != entry[1]) @compileError(@typeName(entry[0]) ++ " size mismatch with meshlet.glsl");
     }
-};
-
-comptime {
-    if (@sizeOf(CullCount) != 120) @compileError("CullCount size mismatch");
+    if (@offsetOf(View, "pyramid_size") != 176 or @offsetOf(View, "early_list") != 200) @compileError("View layout mismatch with meshlet.glsl");
 }
 
-/// Encodes a float as a u32 whose unsigned ordering matches the float's value ordering,
-/// so `atomicMin`/`atomicMax` on the encoded form reduce the true float min/max.
-/// -inf encodes to the smallest u32; +inf to the largest.
-fn orderedEncode(f: f32) u32 {
-    const u: u32 = @bitCast(f);
-    return if (u & 0x8000_0000 != 0) ~u else u | 0x8000_0000;
+/// Shadow tiles one frame can render; each gets its own view and pair of lists.
+pub const max_shadow_tiles = 32;
+pub const max_views = 1 + max_shadow_tiles;
+pub const main_view: u32 = 0;
+
+/// Batch regions: the main view's three lists, then one early and one late region the
+/// shadow tiles reuse one after another.
+const BatchRegion = enum(u32) { main_early, main_late, main_transparent, shadow_early, shadow_late };
+const batch_region_count = std.enums.values(BatchRegion).len;
+pub const list_count = 3 + 2 * max_shadow_tiles;
+
+/// Lists of the main view: early, late, transparent.
+pub fn mainLists() [3]u32 {
+    return .{ 0, 1, 2 };
 }
 
-/// Inverse of `orderedEncode`.
-fn orderedDecode(o: u32) f32 {
-    return if (o & 0x8000_0000 != 0) @bitCast(o & 0x7FFF_FFFF) else @bitCast(~o);
+/// Early and late list indices of shadow tile `tile`.
+pub fn shadowLists(tile: u32) [2]u32 {
+    return .{ 3 + 2 * tile, 4 + 2 * tile };
 }
-
-/// Ordered-uint encoding of +inf; the initial value for a min reduction.
-pub const aabb_min_inf_ord: u32 = 0xFF80_0000;
-/// Ordered-uint encoding of -inf; the initial value for a max reduction.
-pub const aabb_max_inf_ord: u32 = 0x007F_FFFF;
-
-pub const MeshData = extern struct {
-    absolute_position: [4]f32 align(@sizeOf([4]f32)),
-    relative_position: [4]f32 align(@sizeOf([4]f32)),
-    scale: f32,
-};
-
-comptime {
-    if (@sizeOf(MeshData) != 48) @compileError("MeshData size mismatch with GLSL layout (expected 48)");
-}
-
-pub const CandidateTransform = struct {
-    absolute_position: [4]f32,
-    scale: f32,
-};
 
 pub const cull_buffer_alignment: std.mem.Alignment = .fromByteUnits(256);
-/// Main-pass draw slots (opaque early + opaque late + transparent).
-pub const draw_type_count = 3;
-/// Opaque meshes that were visible last frame, drawn before the Hi-Z pyramid builds.
-pub const opaque_early_slot: u32 = 0;
-/// Opaque meshes the early pass missed (newly disoccluded), drawn after the late cull.
-pub const opaque_late_slot: u32 = 1;
-pub const transparent_slot: u32 = 2;
-/// Total indirect slots per frame: the main passes plus one shadow slot per cascade
-/// that may be rasterized in a frame. Buffers and the cull dispatch must size everything
-/// by this, not by `draw_type_count`.
-pub const slot_count: u32 = draw_type_count + shadow_slot_count;
-/// The first shadow draw's slot offset, in draw units.
-pub const shadow_slot_base: u32 = draw_type_count;
 
-const PersistentCandidates = struct {
-    buffer: vk.Buffer = .null_handle,
-    offset: vk.DeviceSize = 0,
-    slice: []MeshCandidate = &.{},
+/// The head of a frame's device allocation; the batch regions follow it. Each frame
+/// starts from `MeshletScene.initialCounters`.
+pub const FrameCounters = extern struct {
+    lists: [list_count]ListState,
+    stats: Stats = .{},
 };
 
-const FrameSlices = struct {
-    mesh_data: []MeshData = &.{},
-    indirect_draw: []vk.DrawIndirectCommand = &.{},
-    count: []align(cull_buffer_alignment.toByteUnits()) CullCount = &.{},
-    stats: []align(cull_buffer_alignment.toByteUnits()) CullCount = &.{},
+comptime {
+    if (@offsetOf(FrameCounters, "stats") % 16 != 0 or @sizeOf(FrameCounters) % 8 != 0) @compileError("FrameCounters breaks the buffer_reference alignment in meshlet.glsl");
+}
 
-    fn free(self: FrameSlices, memory: *GpuMemory) void {
-        memory.cpuToGpu().free(self.mesh_data);
-        memory.cpuToGpu().free(self.indirect_draw);
-        memory.gpuOnly().free(self.count);
-        memory.cpuToGpu().free(self.stats);
+const FrameResources = struct {
+    globals: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
+    globals_address: u64 = 0,
+    /// `FrameCounters`, then the batch regions. One allocation, because the backing
+    /// allocator maps only allocations above its bucket size to their own buffer.
+    device: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
+    device_buffer: vk.Buffer = .null_handle,
+    device_address: u64 = 0,
+    readback: []align(cull_buffer_alignment.toByteUnits()) Stats = &.{},
+    readback_buffer: vk.Buffer = .null_handle,
+    readback_offset: vk.DeviceSize = 0,
+
+    fn free(self: FrameResources, memory: *GpuMemory) void {
+        if (self.globals.len > 0) memory.cpuToGpu().free(self.globals);
+        if (self.device.len > 0) memory.gpuOnly().free(self.device);
+        if (self.readback.len > 0) memory.cpuToGpu().free(self.readback);
     }
 };
 
-const PerFrameData = struct {
-    slices: FrameSlices = .{},
-    indirect_draw: vk.Buffer = .null_handle,
-    indirect_draw_offset: vk.DeviceSize = 0,
-    mesh_data: vk.Buffer = .null_handle,
-    mesh_data_offset: vk.DeviceSize = 0,
-    count: vk.Buffer = .null_handle,
-    count_offset: vk.DeviceSize = 0,
-    stats: vk.Buffer = .null_handle,
-    stats_offset: vk.DeviceSize = 0,
-    /// Player position pushed to the cull shader that wrote this slot's stats buffer.
-    /// `getSceneAABB` adds it back to the player-relative reduction result.
-    last_cull_player_pos: @Vector(3, f64) = @splat(0),
-};
-
-/// GPU-driven indirect-draw scene: persistent candidate slots, per-frame indirect/
-/// mesh-data/count/stats buffers, and the frustum culling dispatch that fills them.
-/// Only the frame thread touches it, between beginFrame and the first recorded cull.
-pub const IndirectScene = struct {
+/// GPU-driven meshlet scene: one persistent instance slot per chunk mesh, plus the
+/// per-frame globals, batch lists, and counters the culling shaders fill. Only the
+/// frame thread touches it, between beginFrame and the first recorded cull, so its
+/// bookkeeping is plain values.
+pub const MeshletScene = struct {
     vk_ctx: *VulkanContext,
     allocator: std.mem.Allocator,
     dev: DeviceProxy,
     memory: *GpuMemory,
 
-    persistent: PersistentCandidates = .{},
+    instances: []align(cull_buffer_alignment.toByteUnits()) Instance = &.{},
+    instances_address: u64 = 0,
+    /// Task batches each slot's mesh needs; their sum bounds every batch list.
+    slot_batches: []u32 = &.{},
+    total_batches: u32 = 0,
     index_pool: IndexPool = undefined,
-    /// One past the highest slot that may hold a live candidate.
+    /// One past the highest slot that may hold a live instance.
     max_allocated_index: u32 = 0,
-    frame_buffers: []PerFrameData = &.{},
-    /// Bumped whenever the candidate buffer or per-frame buffers are reallocated;
-    /// consumers that bind these buffers (e.g. the cull dispatch) re-bind on change.
-    buffers_version: u32 = 0,
 
-    draw_capacity: u32,
-
-    /// One u32 per candidate slot: nonzero when the mesh passed last frame's late cull.
-    /// Written by the late cull, read by the early cull; wrong bits only cost perf
-    /// (a mesh drawn one pass later or one frame earlier), never correctness.
-    visibility_buffer: vk.Buffer = .null_handle,
-    visibility_offset: vk.DeviceSize = 0,
-    visibility_slice: []align(cull_buffer_alignment.toByteUnits()) u32 = &.{},
+    /// One u32 per instance slot: nonzero when the instance passed the main view's last
+    /// late cull. Wrong values only cost performance, never correctness.
+    instance_visibility: []align(cull_buffer_alignment.toByteUnits()) u32 = &.{},
+    instance_visibility_buffer: vk.Buffer = .null_handle,
+    instance_visibility_address: u64 = 0,
     /// True when the visibility buffer holds garbage (fresh or regrown); the next
     /// recorded frame zero-fills it before the early cull reads it.
-    visibility_needs_clear: bool = true,
+    instance_visibility_needs_clear: bool = true,
 
-    mesh_data_descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-    mesh_data_descriptor_pool: vk.DescriptorPool = .null_handle,
-    mesh_data_descriptor_sets_per_frame: []vk.DescriptorSet = &.{},
+    frames: [VulkanContext.max_frames_in_flight]FrameResources = @splat(.{}),
+    /// Batches each list region holds.
+    batch_capacity: u32,
 
-    pub fn init(self: *IndirectScene, allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *GpuMemory, initial_candidates: u32, initial_draw_capacity: u32) !void {
+    pub fn init(self: *MeshletScene, allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *GpuMemory, initial_instances: u32, initial_batch_capacity: u32) !void {
         self.* = .{
             .vk_ctx = vk_ctx,
             .allocator = allocator,
             .dev = vk_ctx.dev,
             .memory = memory,
-            .draw_capacity = initial_draw_capacity,
+            .batch_capacity = initial_batch_capacity,
         };
+        errdefer self.deinit();
 
-        const persistent_candidates_slice = try memory.cpuToGpu().alloc(MeshCandidate, initial_candidates);
-        errdefer memory.cpuToGpu().free(persistent_candidates_slice);
-        @memset(persistent_candidates_slice, MeshCandidate.zeroed());
-        const cand_info = memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, persistent_candidates_slice.ptr);
-        self.persistent.buffer = cand_info.buffer;
-        self.persistent.offset = cand_info.offset;
-        self.persistent.slice = persistent_candidates_slice;
-
-        const visibility_slice = try memory.gpuOnly().alignedAlloc(u32, cull_buffer_alignment, initial_candidates);
-        errdefer memory.gpuOnly().free(visibility_slice);
-        const vis_info = memory.backing_allocator.getBufferAndOffset(.gpu_only, visibility_slice.ptr);
-        self.visibility_buffer = vis_info.buffer;
-        self.visibility_offset = vis_info.offset;
-        self.visibility_slice = visibility_slice;
-
-        self.index_pool = try IndexPool.init(allocator, initial_candidates);
-        errdefer self.index_pool.deinit(allocator);
-
-        self.frame_buffers = try allocator.alloc(PerFrameData, VulkanContext.max_frames_in_flight);
-        @memset(self.frame_buffers, .{});
-        errdefer self.freeFrameBuffers();
-        for (self.frame_buffers) |*frame| self.fillFrameData(frame, try self.allocFrameSlices(self.draw_capacity));
-
-        try self.createMeshDataDescriptorResources();
-        errdefer self.destroyMeshDataDescriptorResources();
+        self.index_pool = try IndexPool.init(allocator, initial_instances);
+        self.slot_batches = try allocator.alloc(u32, initial_instances);
+        @memset(self.slot_batches, 0);
+        try self.allocInstanceBuffers(initial_instances);
+        for (&self.frames) |*frame| frame.* = try self.allocFrame(self.batch_capacity);
     }
 
-    fn freeFrameBuffers(self: *IndirectScene) void {
-        for (self.frame_buffers) |frame| frame.slices.free(self.memory);
-        self.allocator.free(self.frame_buffers);
+    pub fn deinit(self: *MeshletScene) void {
+        for (self.frames) |frame| frame.free(self.memory);
+        if (self.instances.len > 0) self.memory.cpuToGpu().free(self.instances);
+        if (self.instance_visibility.len > 0) self.memory.gpuOnly().free(self.instance_visibility);
+        if (self.slot_batches.len > 0) {
+            self.allocator.free(self.slot_batches);
+            self.index_pool.deinit(self.allocator);
+        }
     }
 
-    pub fn deinit(self: *IndirectScene) void {
-        self.freeFrameBuffers();
+    fn allocInstanceBuffers(self: *MeshletScene, capacity: usize) !void {
+        const instances = try self.memory.cpuToGpu().alignedAlloc(Instance, cull_buffer_alignment, capacity);
+        errdefer self.memory.cpuToGpu().free(instances);
+        const visibility = try self.memory.gpuOnly().alignedAlloc(u32, cull_buffer_alignment, capacity);
+        @memset(instances, .inactive);
+        @memcpy(instances[0..self.instances.len], self.instances);
+        if (self.instances.len > 0) self.memory.cpuToGpu().free(self.instances);
+        if (self.instance_visibility.len > 0) self.memory.gpuOnly().free(self.instance_visibility);
 
-        self.destroyMeshDataDescriptorResources();
-        core.destroyIfValid(self.dev, &self.mesh_data_descriptor_set_layout, &self.vk_ctx.vkalloc);
-
-        self.index_pool.deinit(self.allocator);
-        self.memory.gpuOnly().free(self.visibility_slice);
-        self.memory.cpuToGpu().free(self.persistent.slice);
+        self.instances = instances;
+        self.instances_address = self.memory.deviceAddress(self.dev, .cpu_to_gpu, instances.ptr);
+        self.instance_visibility = visibility;
+        self.instance_visibility_buffer = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, visibility.ptr).buffer;
+        self.instance_visibility_address = self.memory.deviceAddress(self.dev, .gpu_only, visibility.ptr);
+        self.instance_visibility_needs_clear = true;
     }
 
-    pub fn allocIndex(self: *IndirectScene) !u32 {
+    fn allocFrame(self: *MeshletScene, batch_capacity: u32) !FrameResources {
+        var frame: FrameResources = .{};
+        errdefer frame.free(self.memory);
+        frame.globals = try self.memory.cpuToGpu().alignedAlloc(u8, cull_buffer_alignment, @sizeOf(Globals) + max_views * @sizeOf(View));
+        frame.globals_address = self.memory.deviceAddress(self.dev, .cpu_to_gpu, frame.globals.ptr);
+        frame.device = try self.memory.gpuOnly().alignedAlloc(u8, cull_buffer_alignment, @sizeOf(FrameCounters) + @as(usize, batch_capacity) * batch_region_count * @sizeOf([2]u32));
+        frame.device_buffer = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, frame.device.ptr).buffer;
+        frame.device_address = self.memory.deviceAddress(self.dev, .gpu_only, frame.device.ptr);
+        frame.readback = try self.memory.cpuToGpu().alignedAlloc(Stats, cull_buffer_alignment, 1);
+        frame.readback[0] = .{};
+        const readback_info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, frame.readback.ptr);
+        frame.readback_buffer = readback_info.buffer;
+        frame.readback_offset = readback_info.offset;
+        return frame;
+    }
+
+    pub fn frameResources(self: *const MeshletScene, frame_idx: u32) *const FrameResources {
+        return &self.frames[frame_idx];
+    }
+
+    pub fn allocIndex(self: *MeshletScene) !u32 {
         const index = while (true) {
             if (self.index_pool.allocIndex()) |idx| break idx;
-            try self.growPersistentCandidates();
+            try self.growInstances();
         };
         self.max_allocated_index = @max(self.max_allocated_index, index + 1);
         return index;
     }
 
-    pub fn writeCandidate(self: *IndirectScene, gpu_index: u32, mesh: MeshBuffer, is_transparent: bool, transform: CandidateTransform) void {
-        self.persistent.slice[gpu_index] = .{
-            .absolute_position = transform.absolute_position,
-            .scale = transform.scale,
-            .face_count = mesh.face_count,
-            .is_transparent = if (is_transparent) 1 else 0,
-            .face_offset = mesh.face_offset,
+    /// Publishes `mesh` in its slot at the given chunk origin and block scale.
+    pub fn writeInstance(self: *MeshletScene, mesh: MeshBuffer, transparent: bool, origin: @Vector(3, f32), scale: f32) void {
+        std.debug.assert(mesh.byte_offset % @sizeOf(u32) == 0);
+        self.instances[mesh.gpu_index] = .{
+            .origin_scale = .{ origin[0], origin[1], origin[2], scale },
+            .data_word = @intCast(mesh.byte_offset / @sizeOf(u32)),
+            .meshlet_count = mesh.meshlet_count,
+            .flags = .{ .transparent = transparent },
+            .direction_ends = Instance.packDirectionEnds(mesh.direction_ends),
         };
+        self.setSlotBatches(mesh.gpu_index, mesh.batchCount());
     }
 
     /// Deactivates a slot without freeing its index (retirement happens later).
-    pub fn markInactive(self: *IndirectScene, gpu_index: u32) void {
-        self.persistent.slice[gpu_index].face_count = 0;
+    pub fn markInactive(self: *MeshletScene, gpu_index: u32) void {
+        self.instances[gpu_index].meshlet_count = 0;
+        self.setSlotBatches(gpu_index, 0);
     }
 
-    pub fn releaseCandidate(self: *IndirectScene, gpu_index: u32) void {
-        self.persistent.slice[gpu_index].face_count = 0;
+    pub fn releaseInstance(self: *MeshletScene, gpu_index: u32) void {
+        self.markInactive(gpu_index);
         self.index_pool.freeIndex(gpu_index);
         self.tryShrinkMaxAllocatedIndex(gpu_index);
     }
 
-    /// World-space AABB of live opaque candidates, in absolute blocks. Read from the
-    /// cull shader's per-frame player-relative reduction; the CPU never scans the
-    /// candidate buffer. Transparent candidates are excluded (the shadow cull skips
-    /// them). The value lags one frame: the CPU needs it before this frame's cull runs,
-    /// so it reflects the last dispatch that wrote this frame slot's stats buffer.
-    pub fn getSceneAABB(self: *IndirectScene, current_frame: u32) struct { min: [3]f64, max: [3]f64 } {
-        const frame = &self.frame_buffers[current_frame];
-        const stats = frame.slices.stats[0];
-        const pos = frame.last_cull_player_pos;
-        const pos_arr: [3]f64 = @bitCast(pos);
-        var min: [3]f64 = undefined;
-        var max: [3]f64 = undefined;
-        for (&min, &max, pos_arr, stats.aabb_min_ord, stats.aabb_max_ord) |*min_value, *max_value, position, min_ord, max_ord| {
-            min_value.* = position + @as(f64, orderedDecode(min_ord));
-            max_value.* = position + @as(f64, orderedDecode(max_ord));
-        }
-        // Untouched sentinels (no opaque candidates) decode to min=+inf/max=-inf, and a
-        // never-dispatched frame slot reads zeroes that decode to NaN. Both violate
-        // min <= max; fall back to a degenerate box rather than poisoning the shadow fit.
-        if (!(min[0] <= max[0])) return .{ .min = .{ 0, 0, 0 }, .max = .{ 0, 0, 0 } };
-        return .{ .min = min, .max = max };
+    fn setSlotBatches(self: *MeshletScene, gpu_index: u32, batches: u32) void {
+        self.total_batches = self.total_batches - self.slot_batches[gpu_index] + batches;
+        self.slot_batches[gpu_index] = batches;
     }
 
-    pub fn ensureCapacity(self: *IndirectScene, total_candidates: u32) !void {
-        if (total_candidates > self.draw_capacity) try self.growDrawCapacity(total_candidates);
-    }
-
-    fn fillFrameData(self: *IndirectScene, frame: *PerFrameData, slices: FrameSlices) void {
-        slices.stats[0] = CullCount.zeroed();
-
-        const mesh_data_info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, slices.mesh_data.ptr);
-        const indirect_draw_info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, slices.indirect_draw.ptr);
-        const count_info = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, slices.count.ptr);
-        const stats_info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, slices.stats.ptr);
-
-        frame.* = .{
-            .slices = slices,
-            .mesh_data = mesh_data_info.buffer,
-            .mesh_data_offset = mesh_data_info.offset,
-            .indirect_draw = indirect_draw_info.buffer,
-            .indirect_draw_offset = indirect_draw_info.offset,
-            .count = count_info.buffer,
-            .count_offset = count_info.offset,
-            .stats = stats_info.buffer,
-            .stats_offset = stats_info.offset,
-        };
-    }
-
-    fn allocFrameSlices(self: *IndirectScene, capacity: u32) !FrameSlices {
-        const mesh_data = try self.memory.cpuToGpu().alloc(MeshData, capacity * slot_count);
-        errdefer self.memory.cpuToGpu().free(mesh_data);
-        const indirect_draw = try self.memory.cpuToGpu().alloc(vk.DrawIndirectCommand, capacity * slot_count);
-        errdefer self.memory.cpuToGpu().free(indirect_draw);
-        const count = try self.memory.gpuOnly().alignedAlloc(CullCount, cull_buffer_alignment, 1);
-        errdefer self.memory.gpuOnly().free(count);
-        const stats = try self.memory.cpuToGpu().alignedAlloc(CullCount, cull_buffer_alignment, 1);
-        return .{ .mesh_data = mesh_data, .indirect_draw = indirect_draw, .count = count, .stats = stats };
-    }
-
-    /// Doubles the draw capacity until it covers `min_capacity`, failing when the device's
-    /// indirect-draw limit cannot hold the result.
-    fn nextDrawCapacity(self: *IndirectScene, min_capacity: u32) !u32 {
-        var new_capacity = self.draw_capacity;
-        while (new_capacity < min_capacity) {
-            new_capacity = std.math.mul(u32, new_capacity, 2) catch return error.MaxDrawCapacityExceeded;
-        }
-        // TODO: handle scenes that outgrow the device's max indirect count instead of
-        // panicking (e.g. splitting the draw into multiple dispatches).
-        const device_max = self.vk_ctx.props.limits.max_draw_indirect_count;
-        const max_count = if (device_max > 0) device_max else fallback_max_draw_indirect_count;
-        if (new_capacity > max_count) {
-            std.log.err("IndirectScene: draw capacity {d} exceeds device max indirect count {d}. Cannot continue rendering.", .{ new_capacity, max_count });
-            return error.MaxDrawCapacityExceeded;
-        }
-        return new_capacity;
-    }
-
-    fn growDrawCapacity(self: *IndirectScene, min_capacity: u32) !void {
-        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "growDrawCapacity" });
+    /// Grows every frame's batch regions so a list can hold every live batch. Runs on
+    /// the frame thread before recording.
+    pub fn ensureBatchCapacity(self: *MeshletScene) !void {
+        if (self.total_batches <= self.batch_capacity) return;
+        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "growBatchCapacity" });
         defer zone.end();
+        var new_capacity = self.batch_capacity;
+        while (new_capacity < self.total_batches) new_capacity = try std.math.mul(u32, new_capacity, 2);
+        std.log.info("MeshletScene: growing batch capacity from {d} to {d}", .{ self.batch_capacity, new_capacity });
 
-        if (min_capacity <= self.draw_capacity) return;
-
-        const new_capacity = try self.nextDrawCapacity(min_capacity);
-        std.log.info("IndirectScene: Growing draw capacity from {d} to {d} for all frames...", .{ self.draw_capacity, new_capacity });
-
-        // Only submitted frames read the per-frame buffers and descriptor sets, so wait
-        // for the graphics timeline instead of idling the device: that would also wait
-        // out the transfer backlog while holding the queue locks uploads submit under.
+        // Only submitted frames read the per-frame buffers.
         try self.vk_ctx.waitSubmittedFrames();
-
-        const new_frames = try self.allocator.alloc(FrameSlices, self.frame_buffers.len);
-        defer self.allocator.free(new_frames);
-
-        var allocated_frames: usize = 0;
-        errdefer for (new_frames[0..allocated_frames]) |slices| slices.free(self.memory);
-        for (new_frames) |*dst| {
-            dst.* = try self.allocFrameSlices(new_capacity);
-            allocated_frames += 1;
+        var new_frames: [VulkanContext.max_frames_in_flight]FrameResources = @splat(.{});
+        var allocated: usize = 0;
+        errdefer for (new_frames[0..allocated]) |new_frame| new_frame.free(self.memory);
+        for (&new_frames) |*new_frame| {
+            new_frame.* = try self.allocFrame(new_capacity);
+            allocated += 1;
         }
-
-        for (self.frame_buffers, new_frames) |*frame, new_slices| {
-            const old = frame.slices;
-            @memcpy(new_slices.mesh_data[0..old.mesh_data.len], old.mesh_data);
-            @memcpy(new_slices.indirect_draw[0..old.indirect_draw.len], old.indirect_draw);
-            self.fillFrameData(frame, new_slices);
+        for (&self.frames, new_frames) |*old, new_frame| {
             old.free(self.memory);
+            old.* = new_frame;
         }
-
-        self.draw_capacity = new_capacity;
-        self.buffers_version += 1;
-
-        for (0..self.frame_buffers.len) |i| self.updateMeshDataDescriptorSet(@intCast(i));
+        self.batch_capacity = new_capacity;
     }
 
-    fn growPersistentCandidates(self: *IndirectScene) !void {
-        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "growPersistentCandidates" });
+    fn growInstances(self: *MeshletScene) !void {
+        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "growInstances" });
         defer zone.end();
+        const new_capacity = self.instances.len * 2;
+        std.log.info("MeshletScene: growing instances from {d} to {d}", .{ self.instances.len, new_capacity });
 
-        const old_slice = self.persistent.slice;
-        const new_capacity = old_slice.len * 2;
-        std.log.info("IndirectScene: Growing persistent GPU scene candidates from {d} to {d}...", .{ old_slice.len, new_capacity });
-
-        // Only graphics frames read the candidate and visibility buffers, and growth runs on
+        // Only graphics frames read the instance and visibility buffers, and growth runs on
         // the frame thread before it records, so the old buffers are unused once this returns.
         try self.vk_ctx.waitSubmittedFrames();
 
-        const new_slice = try self.memory.cpuToGpu().alloc(MeshCandidate, new_capacity);
-        errdefer self.memory.cpuToGpu().free(new_slice);
-        const new_visibility = try self.memory.gpuOnly().alignedAlloc(u32, cull_buffer_alignment, new_capacity);
-        errdefer self.memory.gpuOnly().free(new_visibility);
+        // Every step leaves a consistent scene on failure: the pool hands out new slots
+        // only after both slot arrays cover them.
+        const old_capacity = self.instances.len;
+        try self.allocInstanceBuffers(new_capacity);
+        self.slot_batches = try self.allocator.realloc(self.slot_batches, new_capacity);
+        @memset(self.slot_batches[old_capacity..], 0);
         try self.index_pool.grow(self.allocator, @intCast(new_capacity));
-
-        @memset(new_slice, MeshCandidate.zeroed());
-        @memcpy(new_slice[0..old_slice.len], old_slice);
-        self.memory.cpuToGpu().free(old_slice);
-        self.memory.gpuOnly().free(self.visibility_slice);
-
-        const current_vis_info = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, new_visibility.ptr);
-        self.visibility_buffer = current_vis_info.buffer;
-        self.visibility_offset = current_vis_info.offset;
-        self.visibility_slice = new_visibility;
-        self.visibility_needs_clear = true;
-
-        const info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, new_slice.ptr);
-        self.persistent.buffer = info.buffer;
-        self.persistent.offset = info.offset;
-        self.persistent.slice = new_slice;
-
-        self.buffers_version += 1;
     }
 
-    fn tryShrinkMaxAllocatedIndex(self: *IndirectScene, freed_gpu_index: u32) void {
+    fn tryShrinkMaxAllocatedIndex(self: *MeshletScene, freed_gpu_index: u32) void {
         if (freed_gpu_index + 1 < self.max_allocated_index) return;
 
         var new_max: u32 = freed_gpu_index;
         while (new_max > 0) : (new_max -= 1) {
-            if (self.persistent.slice[new_max - 1].face_count != 0) break;
+            if (self.instances[new_max - 1].meshlet_count != 0) break;
         }
 
         self.max_allocated_index = new_max;
     }
 
-    fn createMeshDataDescriptorResources(self: *IndirectScene) !void {
-        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createMeshDataDescriptorResources" });
-        defer zone.end();
-        if (self.mesh_data_descriptor_set_layout == .null_handle) {
-            const binding = vk.DescriptorSetLayoutBinding{ .binding = 0, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .vertex = true }, .p_immutable_samplers = null };
-            self.mesh_data_descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &self.vk_ctx.vkalloc, .{}, (&binding)[0..1]);
-        }
-
-        const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = @intCast(VulkanContext.max_frames_in_flight) };
-        try core.createFrameDescriptorPool(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.mesh_data_descriptor_pool, self.mesh_data_descriptor_set_layout, &self.mesh_data_descriptor_sets_per_frame, (&pool_size)[0..1]);
-
-        for (0..VulkanContext.max_frames_in_flight) |i| self.updateMeshDataDescriptorSet(@intCast(i));
-    }
-
-    fn updateMeshDataDescriptorSet(self: *IndirectScene, frame_idx: u32) void {
-        const info: vk.DescriptorBufferInfo = .{
-            .buffer = self.frame_buffers[frame_idx].mesh_data,
-            .offset = self.frame_buffers[frame_idx].mesh_data_offset,
-            .range = self.draw_capacity * slot_count * @sizeOf(MeshData),
+    /// Writes this frame's globals; `faces_address` is the face buffer's device address.
+    pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, faces_address: u64) void {
+        const frame_resources = &self.frames[frame_idx];
+        const globals: Globals = .{
+            .instances = self.instances_address,
+            .instance_visibility = self.instance_visibility_address,
+            .faces = faces_address,
+            .batches = frame_resources.device_address + @sizeOf(FrameCounters),
+            .lists = frame_resources.device_address + @offsetOf(FrameCounters, "lists"),
+            .stats = frame_resources.device_address + @offsetOf(FrameCounters, "stats"),
+            .instance_count = self.max_allocated_index,
         };
-        self.dev.updateDescriptorSets((&core.bufferWriteDescriptorSet(self.mesh_data_descriptor_sets_per_frame[frame_idx], 0, .storage_buffer, &info))[0..1], null);
+        @memcpy(frame_resources.globals[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }
 
-    fn destroyMeshDataDescriptorResources(self: *IndirectScene) void {
-        core.destroyFrameDescriptorResources(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.mesh_data_descriptor_pool, &self.mesh_data_descriptor_sets_per_frame);
+    pub fn writeView(self: *MeshletScene, frame_idx: u32, view_index: u32, view: View) void {
+        std.debug.assert(view_index < max_views);
+        const offset = @sizeOf(Globals) + @as(usize, view_index) * @sizeOf(View);
+        @memcpy(self.frames[frame_idx].globals[offset..][0..@sizeOf(View)], std.mem.asBytes(&view));
+    }
+
+    /// Zero counters and every list empty, each pointing at its batch region.
+    pub fn initialCounters(self: *const MeshletScene) FrameCounters {
+        var counters: FrameCounters = .{ .lists = undefined };
+        for (&counters.lists, 0..) |*list, index| {
+            const region: BatchRegion = if (index < 3)
+                @fromBackingInt(@intCast(index))
+            else if ((index - 3) % 2 == 0) .shadow_early else .shadow_late;
+            list.* = .{ .base = @backingInt(region) * self.batch_capacity, .capacity = self.batch_capacity };
+        }
+        return counters;
+    }
+
+    /// The counters this frame slot copied back the last time it was submitted.
+    pub fn readStats(self: *const MeshletScene, frame_idx: u32) Stats {
+        return self.frames[frame_idx].readback[0];
     }
 };
 
@@ -1416,30 +1370,19 @@ test "GpuRegionAllocator out-of-order frees merge" {
     try std.testing.expectEqual(@as(u64, 3), merged.safe_graphics);
 }
 
-test "MeshData size" {
-    try std.testing.expectEqual(@as(usize, 16), @alignOf(MeshData));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(MeshData));
+test "MeshBuffer batchCount rounds each direction up" {
+    const mesh: MeshBuffer = .{ .byte_offset = 0, .byte_count = 0, .meshlet_count = 70, .direction_ends = .{ 1, 1, 33, 65, 66, 70 }, .gpu_index = 0 };
+    try std.testing.expectEqual(@as(u32, 1 + 0 + 1 + 1 + 1 + 1), mesh.batchCount());
 }
 
-test "orderedEncode/orderedDecode round-trip preserves float ordering" {
-    const samples: [8]f32 = .{ -std.math.inf(f32), -1000.0, -1.5, -0.0, 0.0, 1.5, 1000.0, std.math.inf(f32) };
-    var encoded: [samples.len]u32 = undefined;
-    for (samples, 0..) |sample, sample_index| encoded[sample_index] = orderedEncode(sample);
-
-    // Encoding preserves order: sorted samples map to sorted u32s.
-    for (1..samples.len) |i| try std.testing.expect(encoded[i - 1] < encoded[i]);
-
-    for (samples, 0..) |sample, sample_index| {
-        const back = orderedDecode(encoded[sample_index]);
-        if (std.math.isNan(sample)) {
-            try std.testing.expect(std.math.isNan(back));
-        } else {
-            try std.testing.expectEqual(sample, back);
-        }
-    }
-
-    try std.testing.expectEqual(aabb_min_inf_ord, orderedEncode(std.math.inf(f32)));
-    try std.testing.expectEqual(aabb_max_inf_ord, orderedEncode(-std.math.inf(f32)));
+test "initialCounters point every list at its region" {
+    var scene: MeshletScene = undefined;
+    scene.batch_capacity = 100;
+    const lists = scene.initialCounters().lists;
+    for (mainLists(), [3]u32{ 0, 100, 200 }) |list, base| try std.testing.expectEqual(base, lists[list].base);
+    const tile_lists = shadowLists(max_shadow_tiles - 1);
+    try std.testing.expectEqual(@as(u32, 300), lists[tile_lists[0]].base);
+    try std.testing.expectEqual(@as(u32, 400), lists[tile_lists[1]].base);
 }
 
 test "GpuRegionAllocator grow ignores a stale slice" {

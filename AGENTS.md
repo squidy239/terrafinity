@@ -177,10 +177,10 @@ fn testOne(_: void, smith: *std.testing.Smith) !void {
     const main_grid: Chunk.Encoding = .fuzzerMakeEncoding(&grid, smith);
     const neighbor_faces: [6]Chunk.Encoding.Face = smith.value([6]Chunk.Encoding.Face);
 
-    var alist: std.ArrayList(Face) = .empty;
-    defer alist.deinit(std.testing.allocator);
+    var output: Mesher.Output = .{};
+    defer output.deinit(std.testing.allocator);
 
-    try Mesher.mesh(std.testing.allocator, main_grid, &neighbor_faces, &alist, &alist);
+    try Mesher.mesh(std.testing.allocator, main_grid, &neighbor_faces, &output);
 }
 ```
 
@@ -216,11 +216,11 @@ fn fuzzChunkLoad(context: Context, smith: *std.testing.Smith) !void {
 
 Mesh replacements must reach `pending_uploads_queue` in call order, or a clear that overtakes its position's upload strands a mesh the streamer thinks is gone. So clears (`removeChunk`) join `submission_batch` as entries without a command buffer, never pushing to the queue directly, and `submitBatch` holds `submit_order_mutex` from taking the batch until every entry is queued. That mutex is taken outside `admission_mutex` (via the uploader's flush) and before `retire_mutex` and the transfer queue lock.
 
-## Async drain vs. the candidate buffer's GPU-idle window
+## Async drain vs. the instance buffer's GPU-idle window
 
 The upload drain (`submitBatch` + `retireCompletedUploads` + `processRetired`) runs on a background task dispatched per frame via a `restartFuture`-style poll (`drain_is_running` + `drain_future`; the frame reaps a finished pass with `future.await` inside the `if (!running)` branch, then re-dispatches with `io.concurrent(...) catch io.async(...)` — never waiting on a running pass). The frame's draw then calls `publishPending` to apply the recorded scene effects.
 
-The cull shader reads `scene.persistent.buffer` every frame, so CPU writes to `persistent.slice` (`writeCandidate`/`markInactive`/`releaseCandidate`/`growPersistentCandidates`) are only safe when no GPU command can be reading it. `beginFrame`'s timeline throttle (waits `frame_number - max_frames_in_flight + 1`) proves the graphics queue idle, so the frame thread's window between `beginFrame` and the first recorded cull is the only sound place to touch candidates — a background task cannot self-gate this. The drain task therefore only _records_ cheap `Publication` ops (`retire`/`remove`/`free_index`) under `retire_mutex`; `publishPending` (frame thread) applies them. `IndirectScene` is thus frame-thread-only: its index pool, `max_allocated_index`, and `visibility_needs_clear` are plain values, and growth frees the old candidate and visibility buffers right after `waitSubmittedFrames` because the current frame has not recorded yet. Worker-thread flush drains (`flushUploads`, full-queue `pushPendingUpload`) record the same way. Teardown cancels + awaits the drain future before draining queues.
+The culling shaders read `scene.instances` every frame, so CPU writes to it (`writeInstance`/`markInactive`/`releaseInstance`/`growInstances`) are only safe when no GPU command can be reading it. `beginFrame`'s timeline throttle (waits `frame_number - max_frames_in_flight + 1`) proves the graphics queue idle, so the frame thread's window between `beginFrame` and the first recorded cull is the only sound place to touch instances — a background task cannot self-gate this. The drain task therefore only _records_ cheap `Publication` ops (`retire`/`remove`/`free_index`) under `retire_mutex`; `publishPending` (frame thread) applies them, and also marks the shadow tiles under each changed opaque chunk dirty (`ShadowRenderer.markCasterChanged`). `MeshletScene` is thus frame-thread-only: its index pool, `max_allocated_index`, batch totals, and `instance_visibility_needs_clear` are plain values, and growth frees the old instance and visibility buffers right after `waitSubmittedFrames` because the current frame has not recorded yet. Worker-thread flush drains (`flushUploads`, full-queue `pushPendingUpload`) record the same way. Teardown cancels + awaits the drain future before draining queues.
 
 `publishPending` must NOT hold `retire_mutex` while applying (the drain task can hold it for a whole pass). Swap the whole `ArrayList` out under the mutex (`std.mem.swap` with a frame-private scratch) and apply lock-free. Stealing a _slice_ is a memory-safety bug: `clearRetainingCapacity` keeps the backing buffer, so the drain task's next appends overwrite it mid-iteration. `retired_meshes` has its own `retired_meshes_mutex` because apply-step appends race the drain's `processRetired` sweep. Lock order: `retire_mutex` → `retired_meshes_mutex`.
 
@@ -258,6 +258,17 @@ Dispatchable handles (`Instance`, `PhysicalDevice`, `Device`, `Queue`, `CommandB
 
 - **MangoHud:** its injected `vkCmdBeginRenderPass` loads without a dependency on the app's transition to `PRESENT_SRC_KHR`. Ignore `SYNC-HAZARD-READ-AFTER-WRITE` messages containing `0xe4d96472` and `vkCmdBeginRenderPass`.
 - **`deviceWaitIdle` + timeline semaphores:** mixing them confuses the layer into `SYNC-HAZARD-WRITE-RACING-WRITE` on `vkQueueSubmit2`. Ignore messages containing `0x743c6069` in that situation.
+
+## Mesh-shader chunk pipeline (ChunkRenderer + meshlet.glsl)
+
+- **Data:** each chunk mesh is one u32 word stream in the face buffer (meshlet.zig): 16-byte headers sorted by direction, then per meshlet a u16 palette and up to 32 packed faces. Shaders reach every buffer through device addresses in the per-frame `Globals`; only the push constants (`gpu.PushConstants`) are bound per draw. Every `extern struct` in gpu.zig mirrors meshlet.glsl and is size-asserted; keep both in step.
+- **Culling:** `instance_cull.comp` tests instances and splits each one's facing directions into batches of 32 meshlets; `list_finalize.comp` turns batch counts into 2D task dispatches (one dimension holds only 65535 workgroups on AMD); `chunk.task` tests each meshlet. Main views run two-phase occlusion with instance history (`instance_visibility`) and meshlet history (header word 3, bit 0); shadow tiles keep only meshlet history (bit 1 + cascade). The visibility word is GPU-written inside the face buffer: change it only with atomics, and face-buffer barriers must cover shader writes. Transparent meshlets are never direction-culled: the OIT volume integral needs their back faces.
+- **Layout:** one pipeline layout serves every chunk pipeline, compute included. A layout may hold only one push-descriptor set, so the pushed frame set (set 2) carries the opaque depth, the shadow array, the shadow params, and the occlusion pyramid; textures are set 0, materials set 1.
+- **Toolchain:** glslc emits `LocalSizeId` for `local_size_x_id`, which needs the `maintenance4` feature. vulkan-zig names the stages `.task_ext`/`.mesh_ext` (shader stage flags) and `.task_shader_ext`/`.mesh_shader_ext` (pipeline stage flags).
+
+## Cached shadow tiles (ShadowRenderer + Csm.zig)
+
+Each cascade caches a toroidal window over a world-anchored light-space tile grid, valid for one latched light basis and depth anchor. Only dirty tiles redraw, at the frame tail, within `shadow_budget_ms` measured by the renderer's own timestamp queries (Tracy's are off in normal builds). Dirty sources are chunk publishes and tiles wrapping into the window as it moves in whole-tile steps; never add per-frame dirty sources such as moving objects, since one far tile spans hundreds of blocks. A dirty tile keeps sampling its old depth; only never-drawn tiles are invalid and fall back to the next coarser cascade in shadow.glsl. A cascade whose basis or anchor falls behind redraws into the spare layer and swaps when every tile is drawn. All window math runs in f64 on the CPU; the shader only sees camera-relative offsets. A window needs at least 2 tiles per side (`Csm.min_tiles_per_side`).
 
 ## OIT volume term (transparent_frag.frag / composite_frag.frag)
 
