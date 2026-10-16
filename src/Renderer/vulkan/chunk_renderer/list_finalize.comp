@@ -2,30 +2,31 @@
 
 #include "meshlet.glsl"
 
-// Turns a phase's batch counts into mesh-task dispatch sizes. One dispatch dimension
-// holds at most 65535 workgroups on some devices, so large lists spill into y and the
-// task shader linearizes the workgroup id.
+// Turns a phase's batch counts into mesh-task dispatch sizes, spilling into y while staying within the per-dimension 65535 and the guaranteed 2^22 total limits.
 
 layout(local_size_x = 1) in;
 
 const uint max_group_count = 65535u;
+// Guaranteed minimum of maxTaskWorkGroupTotalCount. A 2^15 row divides it exactly.
+const uint max_total_group_count = 1u << 22u, spill_group_count = 1u << 15u;
 
 void finalizeList(uint list_index) {
     ListBuffer lists = pc.globals.lists;
-    uint count = min(lists.items[list_index].count, lists.items[list_index].capacity);
-    uint group_x = min(count, max_group_count);
-    lists.items[list_index].count = count;
-    lists.items[list_index].group_x = group_x;
-    lists.items[list_index].group_y = group_x == 0u ? 0u : (count + group_x - 1u) / group_x;
-    lists.items[list_index].group_z = 1u;
+    ListState list = lists.items[list_index];
+    uint raw = list.count;
+    // A dispatch covers neither more batches than the list holds nor more workgroups than one dispatch may hold.
+    list.count = min(min(raw, list.capacity), max_total_group_count);
+    list.group_x = list.count > max_group_count ? spill_group_count : list.count;
+    list.group_y = list.count == 0u ? 0u : (list.count + list.group_x - 1u) / list.group_x;
+    list.group_z = 1u;
+    // The cull reserved batches past the dispatch without drawing them, so the late cull withholds the drawn-early flag.
+    list.pad0 = raw > list.count ? 1u : 0u;
+    lists.items[list_index] = list;
 }
 
 void main() {
     View view = pc.globals.views[pc.view];
-    if (pc.phase == phase_early) {
-        finalizeList(view.early_list);
-        return;
-    }
+    if (pc.phase == phase_early) { finalizeList(view.early_list); return; }
     if ((view.flags & view_shadow) == 0u) finalizeList(view.transparent_list);
     finalizeList(view.late_list);
 }

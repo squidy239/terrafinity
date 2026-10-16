@@ -27,23 +27,23 @@ pub const Block = enum(Tag) {
         return @backingInt(self) >= invis_end;
     }
 
-    pub inline fn isTransparentVector(comptime len: usize, vector: @Vector(len, @typeInfo(Block).@"enum".tag_type)) @Vector(len, bool) {
-        return vector < comptime @as(@Vector(len, @typeInfo(Block).@"enum".tag_type), @splat(transparent_end));
+    pub inline fn isTransparentVector(comptime len: usize, vector: @Vector(len, Tag)) @Vector(len, bool) {
+        return vector < comptime @as(@Vector(len, Tag), @splat(transparent_end));
     }
 
-    pub inline fn isVisibleVector(comptime len: usize, vector: @Vector(len, @typeInfo(Block).@"enum".tag_type)) @Vector(len, bool) {
-        return vector >= comptime @as(@Vector(len, @typeInfo(Block).@"enum".tag_type), @splat(invis_end));
+    pub inline fn isVisibleVector(comptime len: usize, vector: @Vector(len, Tag)) @Vector(len, bool) {
+        return vector >= comptime @as(@Vector(len, Tag), @splat(invis_end));
     }
 
     pub const FluidProperties = struct {
-        /// Upward acceleration as a fraction of gravity when fully submerged; 1 floats.
+        /// Upward acceleration as a fraction of gravity when fully submerged. A value of 1 floats.
         buoyancy: f64,
         /// Drag relative to water, which is 1.
         resistance: f64,
     };
 
     /// Fluid behaviour for blocks a body moves through without colliding, or null
-    /// for everything else. Water floats and drags; leaves do not float and drag hard.
+    /// for everything else. Water floats and drags. Leaves do not float and drag hard.
     pub inline fn fluidProperties(self: Block) ?FluidProperties {
         return switch (self) {
             .water => .{ .buoyancy = 1.0, .resistance = 1.0 },
@@ -52,7 +52,7 @@ pub const Block = enum(Tag) {
         };
     }
 
-    /// Visible blocks a body cannot enter. Fluids are moved through, not collided with.
+    /// Visible blocks a body cannot enter. A body moves through fluids without colliding.
     pub inline fn isSolid(self: Block) bool {
         if (self == .null) unreachable;
         return self.isVisible() and self.fluidProperties() == null;
@@ -68,8 +68,8 @@ pub const Block = enum(Tag) {
 
     pub const visible_count: usize = blk: {
         var count: usize = 0;
-        for (@typeInfo(@This()).@"enum".field_names) |name| {
-            if (@field(@This(), name).isVisible()) count += 1;
+        for (std.enums.values(@This())) |block| {
+            if (block.isVisible()) count += 1;
         }
         break :blk count;
     };
@@ -77,4 +77,6 @@ pub const Block = enum(Tag) {
 
 test {
     std.testing.refAllDecls(@This());
+    // This dense value is a shader contract: the palette word and material/texture arrays use it.
+    try std.testing.expectEqual(3, std.enums.EnumIndexer(Block).indexOf(.water));
 }

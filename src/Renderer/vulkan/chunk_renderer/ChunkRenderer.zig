@@ -45,9 +45,6 @@ const SubmissionBatch = struct {
     cmd_count: usize = 0,
     entries: [batch_size]Entry = undefined,
     count: usize = 0,
-    /// Max graphics value the batch's face regions depend on; the transfer submit
-    /// waits for this instead of the newest frame so fresh regions drain ungated.
-    max_safe_graphics: u64 = 0,
     mutex: std.Io.Mutex = .init,
 
     /// One mesh replacement. An entry without meshes clears the position and holds no pool.
@@ -74,9 +71,7 @@ const RetiredMeshEntry = struct {
     free_index: bool,
 };
 
-/// Scene-side effect of a completed upload, applied by publishPending inside the
-/// frame's GPU-idle window. Recording is cheap so the drain task can defer every
-/// candidate-buffer write until the cull cannot be reading it.
+/// Scene effect of a completed upload, applied by publishPending in the frame's GPU-idle window.
 const Publication = union(enum) {
     /// Uploaded mesh to publish at the key.
     retire: struct {
@@ -142,23 +137,19 @@ pub const PassContext = struct {
     depth_sampled_view: vk.ImageView,
     depth_aspect_mask: vk.ImageAspectFlags,
     frame_sequence: u64,
-    /// The face buffer every barrier and draw of this frame uses, snapshotted once so a
-    /// concurrent grow cannot split the frame across two buffers.
+    /// The face buffer every barrier and draw uses, snapshotted once so a concurrent grow cannot split the frame.
     face: gpu.GpuRegionAllocator.Binding,
     msaa_color_view: ?vk.ImageView = null,
     color_resolve_view: ?vk.ImageView = null,
     msaa_depth_view: ?vk.ImageView = null,
     depth_resolve_view: ?vk.ImageView = null,
     depth_resolve_mode: vk.ResolveModeFlags = .{},
-    /// Whether the depth resolve is conservative for the Hi-Z MIN-reduce. A
-    /// non-conservative (average/sample-zero) resolve disables occlusion culling.
+    /// Whether the depth resolve is conservative for the Hi-Z MIN-reduce; a non-conservative resolve disables occlusion.
     depth_resolve_conservative: bool = false,
     msaa_sample_count: u32 = 1,
 };
 
-/// Renders the voxel chunk scene with task and mesh shaders: per-instance and
-/// per-meshlet culling with two-phase occlusion, the opaque and weighted-blended
-/// transparent passes, and the shadow tiles the ShadowRenderer schedules.
+/// Renders the voxel chunk scene with task/mesh shaders: two-phase occlusion, opaque and transparent passes, shadow tiles.
 pub const ChunkRenderer = @This();
 
 vk_ctx: *VulkanContext,
@@ -177,13 +168,16 @@ pyramid: *DepthPyramid,
 texture_manager: textures.TextureManager,
 block_materials: BlockMaterials,
 pipelines: Pipelines = .{},
+/// Frame set 2's shadow array and params infos, resolved once per frame so every cull and
+/// draw pushes the same descriptors instead of recomputing them.
+frame_shadow_info: vk.DescriptorImageInfo = .{ .image_layout = .undefined, .image_view = .null_handle, .sampler = .null_handle },
+frame_params_info: vk.DescriptorBufferInfo = .{ .buffer = .null_handle, .offset = 0, .range = 0 },
 meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
 pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
 pending_uploads_queue_buffer: [pending_queue_size]PendingMeshUpload = undefined,
 peeked_upload: ?PendingMeshUpload = null,
 submission_batch: SubmissionBatch = .{},
-/// Held from taking a batch until its entries are queued, so batches reach the pending
-/// queue in the order they left `submission_batch`.
+/// Held from taking a batch until its entries are queued, so batches reach the pending queue in order.
 submit_order_mutex: std.Io.Mutex = .init,
 retire_mutex: std.Io.Mutex = .init,
 retired_meshes_mutex: std.Io.Mutex = .init,
@@ -347,24 +341,18 @@ pub fn addMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, opaque_mes
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "addMesh" });
     defer zone.end();
 
-    // Nothing to upload: skip command resource acquisition entirely. The clear still
-    // joins the batch, so it cannot overtake an earlier upload of this position that
-    // is waiting there.
+    // Skip acquisition when empty, but still join the batch so the clear cannot overtake an earlier upload.
     if (opaque_mesh.meshlet_count == 0 and transparent_mesh.meshlet_count == 0) {
         return self.appendToBatch(io, null, .{ .chunk_pos = chunk_pos, .pool = .null_handle, .opaque_mesh = null, .transparent_mesh = null });
     }
 
-    // Acquire every bounded resource up front, all or nothing: past this point the
-    // upload never blocks on acquisition, so whatever it holds is on a bounded path
-    // to submission and the uploader's backpressure loops can always make progress.
+    // Acquire every bounded resource up front, so past this point the upload never blocks on acquisition.
     const reservation = blk: {
         const zone_reserve = tracy.Zone.begin(.{ .src = @src(), .name = "reserve_upload" });
         defer zone_reserve.end();
         break :blk try self.uploader.reserveUpload(io, .{ opaque_mesh.byteCount(), transparent_mesh.byteCount() });
     };
-    // Until the reservation is handed to the submission batch, this call owns the pool,
-    // both staging slices and both face regions. Leaking them on an error path strands
-    // an unbound staging entry, which wedges the FIFO ring permanently.
+    // Until the reservation reaches the batch, this call owns the pool, staging, and face regions.
     errdefer self.uploader.cancelReservation(io, reservation);
 
     const pool = reservation.borrowed.pool;
@@ -393,8 +381,7 @@ fn appendToBatch(self: *ChunkRenderer, io: std.Io, cmd: ?vk.CommandBuffer, entry
         zone_batch.end();
         if (batch.count < batch_size) break;
         batch.mutex.unlock(io);
-        // The batch is full: flush it outside the lock. Submit and queue pushes can
-        // block on the GPU, which must not stall other addMesh calls.
+        // The batch is full: flush outside the lock, since submit can block on the GPU.
         try self.submitBatch(io);
     }
     defer batch.mutex.unlock(io);
@@ -405,14 +392,9 @@ fn appendToBatch(self: *ChunkRenderer, io: std.Io, cmd: ?vk.CommandBuffer, entry
     }
     batch.entries[batch.count] = entry;
     batch.count += 1;
-    const uploads: [2]?gpu.UploadResult = .{ entry.opaque_mesh, entry.transparent_mesh };
-    for (uploads) |result| {
-        if (result) |upload| batch.max_safe_graphics = @max(batch.max_safe_graphics, upload.safe_graphics);
-    }
 }
 
-/// Fills the pre-reserved staging slice and records the copy into the pre-reserved
-/// face region. Performs no resource acquisition and cannot block.
+/// Fills the pre-reserved staging slice and records the copy into the pre-reserved face region.
 fn recordMeshUpload(self: *ChunkRenderer, mesh: *const meshlet.Mesh, cmd: vk.CommandBuffer, staging_slice: []u8, face_alloc: gpu.GpuRegionAllocator.AllocResult) gpu.UploadResult {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordMeshUpload" });
     defer zone.end();
@@ -420,15 +402,13 @@ fn recordMeshUpload(self: *ChunkRenderer, mesh: *const meshlet.Mesh, cmd: vk.Com
     const buffer_size: vk.DeviceSize = mesh.byteCount();
     @memcpy(staging_slice, std.mem.sliceAsBytes(mesh.words.items));
 
-    const staging_info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, staging_slice.ptr);
+    const staging_info = self.uploader.stagingBinding(staging_slice);
 
     const face_byte_offset = face_alloc.offset;
     const face_buf = face_alloc.buffer;
     const face_buf_offset = face_alloc.buffer_offset;
 
-    // Hazard barrier on the transfer queue: prior transfer writes to this region (which may
-    // have been reused) must finish before the copy overwrites it. No ownership transfer:
-    // the buffer is concurrent-shared, so both family indices stay QUEUE_FAMILY_IGNORED.
+    // Hazard barrier: prior writes to this possibly reused region must finish before the copy overwrites it.
     core.pipelineBarrier(cmd, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(face_buf, face_buf_offset + face_byte_offset, buffer_size, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .all_transfer = true }, .{ .transfer_write = true }))[0..1]);
 
     self.dev.cmdCopyBuffer2(cmd, &.{
@@ -442,8 +422,7 @@ fn recordMeshUpload(self: *ChunkRenderer, mesh: *const meshlet.Mesh, cmd: vk.Com
         })[0..1],
     });
 
-    // Release: make the copy's writes available to the graphics queue, which acquires
-    // them in cmdAcquireFaceBuffer after the transfer semaphore signals.
+    // Release: make the copy's writes available to the graphics queue's later acquire.
     core.pipelineBarrier(cmd, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(face_buf, face_buf_offset + face_byte_offset, buffer_size, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .all_transfer = true }, .{}))[0..1]);
 
     return .{
@@ -463,13 +442,11 @@ fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "submitBatch" });
     defer zone.end();
 
-    // Another flush could otherwise queue a later batch first, and an older upload of a
-    // position would then replace its newer mesh or survive its clear.
+    // Otherwise another flush could queue a later batch first and reorder a position's uploads.
     self.submit_order_mutex.lockUncancelable(io);
     defer self.submit_order_mutex.unlock(io);
 
-    // Swap the batch out under the lock; submit and queue pushes happen outside it
-    // because they can block on the GPU and must not hold up other addMesh calls.
+    // Swap the batch out under the lock; submit and pushes happen outside it and can block.
     const zone_lock = tracy.Zone.begin(.{ .src = @src(), .name = "submitBatch_lock" });
     self.submission_batch.mutex.lockUncancelable(io);
     if (self.submission_batch.count == 0) {
@@ -477,17 +454,28 @@ fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
         zone_lock.end();
         return;
     }
-    var batch_copy: SubmissionBatch = self.submission_batch;
+    // Copy only the used prefix out under the lock: submit and pushes happen outside it and can
+    // block, so another thread must be free to fill the cleared batch. The tail stays undefined.
+    var batch_copy: SubmissionBatch = undefined;
+    batch_copy.count = self.submission_batch.count;
+    batch_copy.cmd_count = self.submission_batch.cmd_count;
+    @memcpy(batch_copy.entries[0..batch_copy.count], self.submission_batch.entries[0..batch_copy.count]);
+    @memcpy(batch_copy.cmds[0..batch_copy.cmd_count], self.submission_batch.cmds[0..batch_copy.cmd_count]);
     self.submission_batch.count = 0;
     self.submission_batch.cmd_count = 0;
-    self.submission_batch.max_safe_graphics = 0;
     self.submission_batch.mutex.unlock(io);
     zone_lock.end();
     const entries = batch_copy.entries[0..batch_copy.count];
 
-    // A batch of only clears submits nothing and gets the newest transfer value, so
-    // its clears retire after every upload submitted before them.
-    const next_val = self.uploader.submitToTransferQueue(io, batch_copy.cmds[0..batch_copy.cmd_count], batch_copy.max_safe_graphics) catch |err| {
+    // Wait only on the batch's oldest reused region, so fresh regions drain ungated.
+    var max_safe_graphics: u64 = 0;
+    for (entries) |entry| {
+        if (entry.opaque_mesh) |upload| max_safe_graphics = @max(max_safe_graphics, upload.safe_graphics);
+        if (entry.transparent_mesh) |upload| max_safe_graphics = @max(max_safe_graphics, upload.safe_graphics);
+    }
+
+    // A clears-only batch submits nothing and gets the newest transfer value, so it retires last.
+    const next_val = self.uploader.submitToTransferQueue(io, batch_copy.cmds[0..batch_copy.cmd_count], max_safe_graphics) catch |err| {
         // Nothing was submitted, so staging, regions, and pools can be released safely.
         for (entries) |entry| {
             if (entry.opaque_mesh) |upload| self.cancelUpload(io, upload);
@@ -497,9 +485,7 @@ fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
         return err;
     };
 
-    // Bind every slice before pushing any item: a push that fails partway through
-    // the batch must not leave unbound staging entries behind, or retire stops at
-    // the first entry without a timeline value and the ring wedges permanently.
+    // Bind every slice before pushing any item, or retire stops at the first unbound staging entry.
     for (entries) |entry| {
         if (entry.opaque_mesh) |upload| self.uploader.bindStaging(io, upload.staging_slice, next_val);
         if (entry.transparent_mesh) |upload| self.uploader.bindStaging(io, upload.staging_slice, next_val);
@@ -522,20 +508,14 @@ fn pushPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUploa
 
     while (true) {
         if (try self.pending_uploads_queue.put(io, &.{pending}, 0) == 1) return;
-        // The queue is full. A retire pass either frees a slot (something retired)
-        // or holds the front item out as the peek; in both cases the next put
-        // succeeds against the freed slot.
+        // The queue is full. A retire pass frees a slot or peeks the front; either way the next put fits.
         try self.retireCompletedUploads(io);
         // Writers set this under retire_mutex; read a stable copy under the same lock.
         self.retire_mutex.lockUncancelable(io);
         const front = self.peeked_upload;
         self.retire_mutex.unlock(io);
         if (front) |front_upload| {
-            // The front item's batch is the oldest pending transfer, so waiting on
-            // its timeline value is satisfied by already-submitted work; the next
-            // retire pass then consumes it and frees its slot. The wait is bounded
-            // in normal operation; a timeout means the GPU is stalled and must be
-            // reported instead of hanging silently.
+            // The front item is the oldest pending transfer, so waiting on its value is satisfied by submitted work.
             const result = try self.dev.waitSemaphores(&.{
                 .semaphore_count = 1,
                 .p_semaphores = (&self.vk_ctx.transfer_semaphore)[0..1],
@@ -544,14 +524,6 @@ fn pushPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUploa
             if (result != .success) std.log.warn("ChunkRenderer: pending upload queue stalled waiting for transfer value {d}; GPU may be stuck", .{front_upload.timeline_value});
         }
     }
-}
-
-/// Returns a failed pending upload to the tail of the queue so later retire passes
-/// retry it while the rest of the queue keeps draining. Cannot block: the item's
-/// pool is still held (it is returned only on a successful retire), so the queue
-/// can hold at most 511 other items and one slot is always free.
-fn requeuePendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUpload) void {
-    _ = self.pending_uploads_queue.putUncancelable(io, (&pending)[0..1], 1) catch unreachable;
 }
 
 fn destroyMeshBuffer(self: *ChunkRenderer, io: std.Io, mesh: gpu.MeshBuffer) void {
@@ -569,20 +541,18 @@ fn destroyPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUp
     if (pending.pool != .null_handle) self.uploader.returnPool(pending.pool);
 }
 
-/// Reserves capacity for one retirement before a map mutation, so the matching
-/// enqueueRetiredMesh append cannot fail once the mutation is applied.
-fn reserveRetiredMesh(self: *ChunkRenderer, io: std.Io) !void {
+/// Reserves capacity for one retirement before a map mutation, so its later append cannot fail.
+fn reserveRetiredMeshes(self: *ChunkRenderer, io: std.Io, count: usize) !void {
+    if (count == 0) return;
     self.retired_meshes_mutex.lockUncancelable(io);
     defer self.retired_meshes_mutex.unlock(io);
-    try self.retired_meshes.ensureUnusedCapacity(self.allocator, 1);
+    try self.retired_meshes.ensureUnusedCapacity(self.allocator, count);
 }
 
-/// Appends a retirement; the caller must have reserved via reserveRetiredMesh first.
-/// The frame thread is the only appender, so the reservation survives until here.
+/// Appends a retirement; the caller must have reserved a slot for it first.
 fn enqueueRetiredMesh(self: *ChunkRenderer, io: std.Io, gpu_index: u32, mesh: gpu.MeshBuffer, free_index: bool) void {
     const retire_frame = self.vk_ctx.frame_number.load(.acquire);
-    // The frame publishes while the drain task frees due entries, so the list needs
-    // its own lock: publishPending never holds retire_mutex across an apply.
+    // The drain task frees entries while the frame publishes, so the list has its own lock.
     self.retired_meshes_mutex.lockUncancelable(io);
     defer self.retired_meshes_mutex.unlock(io);
     self.retired_meshes.appendAssumeCapacity(.{
@@ -593,8 +563,7 @@ fn enqueueRetiredMesh(self: *ChunkRenderer, io: std.Io, gpu_index: u32, mesh: gp
     });
 }
 
-/// Records one half of a completed upload for publishPending. Callers reserve before
-/// appending; on failure the whole item is requeued because its pool is still held.
+/// Records one half of a completed upload for publishPending; callers reserve before appending.
 fn recordHalf(self: *ChunkRenderer, pending: PendingMeshUpload, key: RenderBufferKey, mesh: ?gpu.MeshBuffer) void {
     if (mesh) |uploaded_mesh| {
         self.pending_publications.appendAssumeCapacity(.{ .retire = .{
@@ -626,10 +595,7 @@ const ChunkPlacement = struct {
     fn of(chunk_pos: ChunkPos) ChunkPlacement {
         const ratio = ChunkPos.levelToBlockRatioFloat(chunk_pos.level);
         const scale = ChunkPos.toScale(chunk_pos.level);
-        // Centered cubes put faces at +-0.5*scale around integer centers, so a
-        // coarse face lands on integer grid lines while fine faces sit on
-        // half-integers. Bias the origin by (scale-1)/2 blocks so each coarse
-        // voxel exactly contains its children and all levels share one face grid.
+        // Bias by (scale-1)/2 blocks so each coarse voxel contains its children and levels share one face grid.
         const origin = @as(@Vector(3, f64), @floatFromInt(chunk_pos.position)) * @as(@Vector(3, f64), @splat(ratio)) +
             @as(@Vector(3, f64), @splat(0.5 * (@as(f64, scale) - 1.0)));
         return .{ .origin = origin, .scale = scale };
@@ -661,8 +627,7 @@ fn applyRetireUpload(self: *ChunkRenderer, io: std.Io, new_mesh_in: gpu.MeshBuff
 
     const existing = self.meshes.get(io, key);
     if (existing) |old_mesh| {
-        // A previous attempt may have fully retired this upload before failing on the
-        // other half; re-processing it would free a region the live mesh still reads.
+        // A previous attempt may have fully retired this half; re-processing would free a live region.
         if (old_mesh.byte_offset == new_mesh.byte_offset and old_mesh.byte_count == new_mesh.byte_count) return;
         new_mesh.gpu_index = old_mesh.gpu_index;
         self.scene.writeInstance(new_mesh, is_transparent, origin, placement.scale);
@@ -673,9 +638,7 @@ fn applyRetireUpload(self: *ChunkRenderer, io: std.Io, new_mesh_in: gpu.MeshBuff
         self.scene.writeInstance(new_mesh, is_transparent, origin, placement.scale);
 
         const removed = self.meshes.fetchPut(io, self.allocator, key, new_mesh) catch |err| {
-            // Roll back so a retry of this publish starts from a clean slate:
-            // without this the slot would keep drawing an unregistered mesh and the
-            // index would be permanently consumed.
+            // Roll back so a retry starts clean, or the slot draws an unregistered mesh and the index leaks.
             self.scene.releaseInstance(new_mesh.gpu_index);
             return err;
         };
@@ -706,11 +669,9 @@ fn retireCompletedUploads(self: *ChunkRenderer, io: std.Io) !void {
         };
 
         if (current_transfer_val >= pending.timeline_value) {
-            // Two records per item; reserve first so the appends cannot fail, and a
-            // failed reserve requeues the untouched item for the next pass.
+            // Reserve two records first; a failed reserve keeps the item as the peek so ordering holds.
             self.pending_publications.ensureUnusedCapacity(self.allocator, 2) catch |err| {
-                self.requeuePendingUpload(io, pending);
-                self.peeked_upload = null;
+                self.peeked_upload = pending;
                 return err;
             };
             self.recordHalf(pending, .{ .@"opaque" = pending.chunk_pos }, pending.opaque_mesh);
@@ -725,52 +686,66 @@ fn retireCompletedUploads(self: *ChunkRenderer, io: std.Io) !void {
     }
 }
 
-/// Applies completed uploads in the frame's GPU-idle window; never waits on the drain.
-/// A failed apply is refunded and retried next frame instead of failing the frame.
+/// Publications applied per frame. A teleport can publish thousands at once, and applying
+/// them all in one frame stalls it, so the rest carry over to the next frame in streamer order.
+const publications_per_frame = 64;
+
+/// Applies completed uploads in the frame's GPU-idle window; a failed apply is retried next frame.
 pub fn publishPending(self: *ChunkRenderer, io: std.Io) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "publishPending" });
     defer zone.end();
 
-    // Swap the whole list out rather than stealing a slice: the drain task appends to
-    // the same backing buffer, so a stolen slice would be clobbered mid-iteration.
+    // Retry an earlier failure's tail before the new items, so publications stay in streamer order.
+    if (!self.applyScratch(io)) return;
+
+    // Swap the whole list, not a slice: the drain appends to the same buffer and would clobber it.
     self.retire_mutex.lockUncancelable(io);
     std.mem.swap(std.ArrayList(Publication), &self.publish_scratch, &self.pending_publications);
     self.retire_mutex.unlock(io);
-    var clear_scratch = true;
-    defer if (clear_scratch) self.publish_scratch.clearRetainingCapacity();
 
+    _ = self.applyScratch(io);
+}
+
+/// Applies up to `publications_per_frame` publications in `publish_scratch`. On failure or
+/// when the budget is reached, keeps the unapplied tail for the next pass and returns false.
+fn applyScratch(self: *ChunkRenderer, io: std.Io) bool {
     const pending = self.publish_scratch.items;
-    for (pending, 0..) |publication, i| {
+    const batch = @min(pending.len, publications_per_frame);
+    // Reserve for the whole batch up front: one lock and one capacity check replaces one of each
+    // per publication, and every append below is then guaranteed to fit.
+    self.reserveRetiredMeshes(io, batch) catch |err| {
+        std.log.err("ChunkRenderer: publication reserve failed (error {s}); retrying next frame", .{@errorName(err)});
+        return false;
+    };
+    for (pending[0..batch], 0..) |publication, i| {
         self.applyPublication(io, publication) catch |err| {
             std.log.err("ChunkRenderer: publication failed (error {s}); retrying next frame", .{@errorName(err)});
-            // Keep the unapplied tail in the scratch list. The next call swaps it
-            // back into pending_publications without needing another allocation.
             const tail_len = pending.len - i;
             @memmove(self.publish_scratch.items[0..tail_len], pending[i..]);
             self.publish_scratch.items.len = tail_len;
-            clear_scratch = false;
-            return;
+            return false;
         };
     }
+    const tail_len = pending.len - batch;
+    if (tail_len > 0) {
+        @memmove(self.publish_scratch.items[0..tail_len], pending[batch..]);
+        self.publish_scratch.items.len = tail_len;
+        return false;
+    }
+    self.publish_scratch.clearRetainingCapacity();
+    return true;
 }
 
 fn applyPublication(self: *ChunkRenderer, io: std.Io, publication: Publication) !void {
     switch (publication) {
-        .retire => |r| {
-            // Reserve before any map mutation so the displaced mesh can always be retired.
-            try self.reserveRetiredMesh(io);
-            try self.applyRetireUpload(io, r.mesh, r.key, r.chunk_pos);
-        },
-        .remove => |key| {
-            try self.reserveRetiredMesh(io);
-            try self.applyRemoveUpload(io, key);
-        },
+        .retire => |r| try self.applyRetireUpload(io, r.mesh, r.key, r.chunk_pos),
+        .remove => |key| try self.applyRemoveUpload(io, key),
         .free_index => |gpu_index| self.scene.releaseInstance(gpu_index),
     }
 }
 
-/// Submits the pending upload batch and retires completed transfers. Called by the
-/// drain task and by the uploader's flush backpressure; never runs on the frame path.
+/// Submits the pending upload batch and retires completed transfers. Runs on the drain
+/// task or the uploader's flush, never on the frame path.
 fn processPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "processPendingUploads" });
     defer zone.end();
@@ -783,9 +758,8 @@ pub fn flushPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
     try self.submitBatch(io);
 }
 
-/// One full drain pass: flush the submission batch, retire completed uploads and
-/// free retired GPU resources. Runs to completion on a background task without any
-/// frame time budget; scene-side writes go through publishPending's idle window.
+/// One drain pass on a background task: flush the batch, retire completed uploads, free
+/// retired GPU resources. Scene writes go through `publishPending`.
 fn drainOnce(self: *ChunkRenderer, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "drainOnce" });
     defer zone.end();
@@ -795,8 +769,8 @@ fn drainOnce(self: *ChunkRenderer, io: std.Io) !void {
     try self.processRetired(io);
 }
 
-/// Mirrors the loader's restartFuture: when the previous pass finished, reap it and
-/// dispatch the next one. The frame never waits on a pass that is still running.
+/// Reaps the finished drain pass and dispatches the next. The frame never waits on a
+/// running pass.
 pub fn restartDrain(self: *ChunkRenderer, io: std.Io) !void {
     if (self.drain_is_running.load(.seq_cst)) return;
     if (self.drain_future) |*future| future.await(io) catch |err| {
@@ -830,8 +804,7 @@ fn processRetired(self: *ChunkRenderer, io: std.Io) !void {
         const entry = items.items[i];
         if (current_graphics_val >= entry.graphics_timeline_value) {
             if (entry.free_index) {
-                // Freeing a candidate slot writes the candidate buffer, so it is routed
-                // through publishPending's idle window like every other scene write.
+                // Freeing a slot writes the candidate buffer, so route it through publishPending.
                 self.pending_publications.append(self.allocator, .{ .free_index = entry.gpu_index }) catch |err| {
                     std.log.warn("ChunkRenderer: deferring candidate slot free (error {s}); retrying next pass", .{@errorName(err)});
                     continue; // entry stays queued; retry on the next pass
@@ -843,8 +816,8 @@ fn processRetired(self: *ChunkRenderer, io: std.Io) !void {
     }
 }
 
-/// Creates the shared pipeline layout and the two compute pipelines. The graphics
-/// pipelines follow in `createPipelines` once the render targets exist.
+/// Creates the shared pipeline layout and the compute pipelines. `createPipelines` adds
+/// the graphics pipelines once the render targets exist.
 fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createLayoutAndComputePipelines" });
     defer zone.end();
@@ -900,13 +873,12 @@ fn pushConstants(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase
     self.dev.cmdPushConstants(ctx.cmd_buffer, self.pipelines.layout, push_stages, 0, @sizeOf(gpu.PushConstants), &constants);
 }
 
-/// Pushes the frame set for `bind_point`: binding 0 is the opaque depth (transparent
-/// pass only, NULL elsewhere; robustness2 null descriptors make that legal), 1 and 2
-/// the shadow array and params, 3 the occlusion pyramid the culling stages sample.
+/// Pushes the frame set: binding 0 the opaque depth (transparent pass only, null elsewhere
+/// via robustness2), 1-2 the shadow array and params, 3 the occlusion pyramid.
 fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.PipelineBindPoint, pyramid: DepthPyramid.Mips, opaque_depth: ?*const vk.DescriptorImageInfo) void {
     const depth_info = if (opaque_depth) |info| info.* else self.shadow.nullImageInfo();
-    const shadow_info = self.shadow.shadowImageInfo();
-    const params_info = self.shadow.paramsBufferInfo(ctx.frame_idx);
+    const shadow_info = self.frame_shadow_info;
+    const params_info = self.frame_params_info;
     const pyramid_info = self.pyramid.imageInfo(pyramid);
     const writes: [4]vk.WriteDescriptorSet = .{
         core.imageWriteDescriptorSet(.null_handle, 0, &depth_info),
@@ -917,8 +889,8 @@ fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.Pi
     self.dev.cmdPushDescriptorSetKHR(ctx.cmd_buffer, bind_point, self.pipelines.layout, frame_set, &writes);
 }
 
-/// Culls every instance for one view and phase into the view's batch lists, then
-/// turns the counts into dispatch sizes. Ends with the lists visible to the draws.
+/// Culls every instance for one view and phase into that view's batch lists, then turns
+/// the counts into dispatch sizes for the draws.
 fn recordCull(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: gpu.Phase, pyramid: DepthPyramid.Mips) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordCull" });
     defer zone.end();
@@ -938,32 +910,30 @@ fn recordCull(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: g
 fn recordDraw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: gpu.Phase, list: u32) void {
     self.pushConstants(ctx, view, phase);
     const frame = self.scene.frameResources(ctx.frame_idx);
-    self.dev.cmdDrawMeshTasksIndirectEXT(ctx.cmd_buffer, frame.device_buffer, @offsetOf(gpu.FrameCounters, "lists") + @as(vk.DeviceSize, list) * @sizeOf(gpu.ListState), 1, @sizeOf(gpu.ListState));
+    self.dev.cmdDrawMeshTasksIndirectEXT(ctx.cmd_buffer, frame.device_buffer, frame.device_offset + @offsetOf(gpu.FrameCounters, "lists") + @as(vk.DeviceSize, list) * @sizeOf(gpu.ListState), 1, @sizeOf(gpu.ListState));
 }
 
-/// Resets this frame's lists and counters and clears a fresh instance visibility
-/// buffer. The previous submission of the frame slot read and wrote all of them, and
-/// queue order alone gives no memory dependency, so the barrier covers those accesses.
+/// Resets this frame's lists and counters and clears a fresh visibility buffer. The frame
+/// slot's previous submission had no memory dependency on them.
 fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
     const cmd = ctx.cmd_buffer;
     const frame = self.scene.frameResources(ctx.frame_idx);
     core.memoryBarrier(cmd, self.dev, scene_stages.merge(.{ .draw_indirect = true, .all_transfer = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true, .transfer_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true });
     const counters = self.scene.initialCounters();
-    self.dev.cmdUpdateBuffer(cmd, frame.device_buffer, 0, @sizeOf(gpu.FrameCounters), &counters);
+    self.dev.cmdUpdateBuffer(cmd, frame.device_buffer, frame.device_offset, @sizeOf(gpu.FrameCounters), &counters);
     if (self.scene.instance_visibility_needs_clear) {
         self.scene.instance_visibility_needs_clear = false;
-        self.dev.cmdFillBuffer(cmd, self.scene.instance_visibility_buffer, 0, vk.WHOLE_SIZE, 0);
+        self.dev.cmdFillBuffer(cmd, self.scene.instance_visibility_buffer, self.scene.instance_visibility_offset, @as(vk.DeviceSize, self.scene.instance_visibility.len) * @sizeOf(u32), 0);
     }
     core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, scene_stages.merge(.{ .draw_indirect = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true });
 }
 
-/// Copies the counters into the host-visible readback the next use of this frame
-/// slot reads.
+/// Copies the counters into the host-visible readback for this frame slot's next use.
 fn recordStatsCopy(self: *ChunkRenderer, ctx: *const PassContext) void {
     const cmd = ctx.cmd_buffer;
     const frame = self.scene.frameResources(ctx.frame_idx);
     core.memoryBarrier(cmd, self.dev, scene_stages, .{ .shader_write = true }, .{ .all_transfer = true }, .{ .transfer_read = true });
-    self.dev.cmdCopyBuffer(cmd, frame.device_buffer, frame.readback_buffer, (&vk.BufferCopy{ .src_offset = @offsetOf(gpu.FrameCounters, "stats"), .dst_offset = frame.readback_offset, .size = @sizeOf(gpu.Stats) })[0..1]);
+    self.dev.cmdCopyBuffer(cmd, frame.device_buffer, frame.readback_buffer, (&vk.BufferCopy{ .src_offset = frame.device_offset + @offsetOf(gpu.FrameCounters, "stats"), .dst_offset = frame.readback_offset, .size = @sizeOf(gpu.Stats) })[0..1]);
     core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .host = true, .all_transfer = true }, .{ .host_read = true, .transfer_write = true });
 }
 
@@ -1045,10 +1015,15 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
         .depth_test = true,
         .layout = self.pipelines.layout,
     });
+
+    // Build the depth-only shadow pipeline now that the shadow image exists (it is recreated
+    // before the chunk pipelines): otherwise the first frame to schedule a shadow tile pays
+    // the full pipeline compile, a visible hitch. A no-op once the version matches.
+    _ = self.ensureShadowPipeline();
 }
 
-/// Rebuilds the depth-only shadow pipeline when the shadow image's format or bias
-/// changed since it was built. Returns whether a pipeline exists.
+/// Rebuilds the depth-only shadow pipeline when the shadow format or bias changed.
+/// Returns whether a pipeline exists.
 fn ensureShadowPipeline(self: *ChunkRenderer) bool {
     const shadow = self.shadow;
     if (self.pipelines.shadow_version == shadow.pipeline_version and self.pipelines.shadow != .null_handle) return true;
@@ -1086,11 +1061,16 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     defer zone.end();
     self.uploader.cmdAcquireFaceBuffer(ctx.cmd_buffer, ctx.face);
 
-    // The Hi-Z test is only sound against a conservative depth resolve: an average or
-    // sample-zero MSAA resolve can sit nearer than the closest sample, which would cull
-    // visible silhouettes. Disable occlusion culling rather than test a bad pyramid.
+    // Hi-Z needs a conservative depth resolve: an average or sample-zero MSAA resolve can
+    // sit nearer than the closest sample and cull visible silhouettes.
     const hiz_enabled = ctx.occlusion_culling and ctx.depth_resolve_conservative;
+    // Compute the frame set's shadow infos once; every cull and draw pushes the same set 2.
+    self.frame_shadow_info = self.shadow.shadowImageInfo();
+    self.frame_params_info = self.shadow.paramsBufferInfo(ctx.frame_idx);
     self.writeFrameViews(ctx, hiz_enabled);
+    // A HOST→shader barrier makes the host writes to `globals` and `instances` visible to
+    // the device, after every host write and before the first cull.
+    core.memoryBarrier(ctx.cmd_buffer, self.dev, .{ .host = true }, .{ .host_write = true }, scene_stages, .{ .shader_read = true });
     self.recordFrameReset(ctx);
 
     const main_lists = gpu.mainLists();
@@ -1104,12 +1084,8 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         defer gpu_zone.end();
         self.recordOpaquePass(ctx, .early, main_lists[0]);
     }
-    // Build the occlusion pyramid from the early pass's depth so the late cull judges
-    // skipped chunks with the current view: camera disocclusions draw this frame, in the
-    // late pass, instead of vanishing for a frame. Late-pass geometry is not in it; that
-    // only costs a wasted draw for chunks it newly revealed, never a hole. Skipped when
-    // no Hi-Z test consumes it: the barrier pair is layout-neutral and the late opaque
-    // pass already expects the depth in attachment layout.
+    // The late cull judges skipped chunks against the current view, so camera disocclusions draw
+    // this frame instead of vanishing. Skipped with no Hi-Z consumer, since the barriers are layout-neutral.
     if (hiz_enabled) {
         self.depthToSampledBarrier(ctx, .{ .compute_shader = true }, .{ .shader_read = true });
         {
@@ -1134,8 +1110,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     if (hiz_enabled) {
         const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "opaque_late" });
         defer gpu_zone.end();
-        // The late pass loads the attachments the early pass stored. The depth barriers
-        // above cover only the resolved depth image, not the color or MSAA images.
+        // The late pass loads the early pass's attachments, which the depth barriers above do not cover.
         core.memoryBarrier(ctx.cmd_buffer, self.dev, depth_write_stages, .{ .color_attachment_write = true, .depth_stencil_attachment_write = true }, depth_write_stages, .{ .color_attachment_read = true, .color_attachment_write = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true });
         self.recordOpaquePass(ctx, .late, main_lists[1]);
     }
@@ -1159,8 +1134,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         .swapchain_layout_ptr = ctx.swapchain_layout_ptr,
     }, ctx.color_image);
 
-    // The shadow tiles fill the tail of the frame, where the GPU is draining and can
-    // overlap the next frame's culls; they are sampled from the next frame on.
+    // Shadow tiles fill the frame tail, overlapping the next frame's culls; sampled from next frame.
     if (self.shadow.frameTiles().len > 0 and self.ensureShadowPipeline()) {
         const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "shadow" });
         defer gpu_zone.end();
@@ -1194,6 +1168,8 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
     for (self.shadow.frameTiles(), 0..) |tile, tile_slot| {
         var view = tile.view;
         const lists = gpu.shadowLists(@intCast(tile_slot));
+        // The tile pyramid is a MAX reduce of single-sampled depth, so it is conservative
+        // without a resolve.
         view.flags.occlusion = ctx.occlusion_culling;
         view.early_list = lists[0];
         view.late_list = lists[1];
@@ -1205,9 +1181,8 @@ fn shadowViewIndex(tile_slot: u32) u32 {
     return gpu.main_view + 1 + tile_slot;
 }
 
-/// Draws every scheduled shadow tile: an early pass of the casters the cascade saw
-/// last time, then, with occlusion on, a pyramid of that depth and a late pass of
-/// everything it did not hide.
+/// Draws every scheduled shadow tile: an early pass of last frame's casters, then, with
+/// occlusion on, a pyramid of that depth and a late pass of what it did not hide.
 fn recordShadowTiles(self: *ChunkRenderer, ctx: *const PassContext) void {
     const cmd = ctx.cmd_buffer;
     const shadow = self.shadow;
@@ -1256,8 +1231,7 @@ fn depthToSampledBarrier(self: *ChunkRenderer, ctx: *const PassContext, dst_stag
     ))[0..1]);
 }
 
-/// Transitions depth back from read-only to attachment after the given sampled readers,
-/// so the following pass can depth-test and write again.
+/// Transitions depth back from read-only to attachment so the next pass can depth-test and write.
 fn depthToAttachmentBarrier(self: *ChunkRenderer, ctx: *const PassContext, src_stage: vk.PipelineStageFlags2, src_access: vk.AccessFlags2) void {
     core.pipelineBarrier(ctx.cmd_buffer, self.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(
         ctx.depth_image,

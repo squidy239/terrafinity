@@ -15,8 +15,8 @@ pub const Frustum = struct {
             row_w - row_x, // Right
             row_w + row_y, // Bottom
             row_w - row_y, // Top
-            row_w + row_z, // Near
-            row_w - row_z, // Far
+            row_w + row_z, // z_ndc = -1: outside Vulkan NDC under reversed-Z
+            row_w - row_z, // z_ndc = +1: the near plane under reversed-Z
         };
 
         for (&planes) |*plane| {
@@ -27,7 +27,7 @@ pub const Frustum = struct {
         return .{ .planes = planes };
     }
 
-    /// Will be used later; keep — do not delete as dead code.
+    /// Reserved for later use. Do not delete as dead code.
     pub fn boxInFrustum(self: *const Frustum, b_min: @Vector(3, f32), b_max: @Vector(3, f32)) bool {
         for (self.planes) |plane| {
             const normal = @Vector(3, f32){ plane[0], plane[1], plane[2] };

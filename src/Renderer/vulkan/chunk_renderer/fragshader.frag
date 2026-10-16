@@ -15,47 +15,32 @@ layout(location = 2) perprimitiveEXT flat in uint block_array_layer;
 layout(location = 3) perprimitiveEXT flat in uint side;
 layout(set = 0, binding = 0) uniform sampler2D textures[];
 
-const vec3 face_normals[6] = vec3[](
-    vec3(-1.0,  0.0,  0.0),
-    vec3( 1.0,  0.0,  0.0),
-    vec3( 0.0, -1.0,  0.0),
-    vec3( 0.0,  1.0,  0.0),
-    vec3( 0.0,  0.0, -1.0),
-    vec3( 0.0,  0.0,  1.0)
-);
-
-// How strongly face orientation affects brightness. 1.0 keeps the full directional
-// term; lower values pull it toward a constant, so lit and unlit faces differ less.
+// How strongly face orientation affects brightness: 1.0 keeps the full directional term.
 const float normal_effect = 0.5;
-// Ambient (sky) term endpoints mixed by sun_day: the floor brightness at night vs noon.
-// The 0.2 night floor runs darker than the transparent/scatter 0.3 floor; separate
-// quantity, so each stays per-file.
+// Ambient (sky) endpoints mixed by sun_day: the floor brightness at night vs noon. The 0.2 night floor stays in this file.
 const float ambient_min = 0.2;
 const float ambient_max = 0.5;
 
 void main()
 {
-    vec3 normal = face_normals[side];
-    vec3 sun_dir_norm = pc.sun.xyz;
+    vec3 normal = directionInwardNormal(side);
     float sun_day = pc.sun.w;
 
     frag_color = texture(textures[nonuniformEXT(block_array_layer)], in_uv);
-    // face_normals are the inward (geometric) cube-face normals, so Lambert is
-    // dot(normal, -sun_dir): light travels away from the sun along -sun_dir.
-    float ndl = max(dot(normal, -sun_dir_norm), 0.0);
-    float directional = mix(1.0, ndl, normal_effect);
-    float light = mix(ambient_min, ambient_max, sun_day) + directional * sun_day;
+    // directionInwardNormal gives inward normals, so Lambert is dot(normal, -sun_dir).
+    float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
+    // The ambient term stays unshadowed so shadowed areas keep a floor; only direct sun darkens.
+    float ambient = mix(ambient_min, ambient_max, sun_day);
+    float direct = mix(1.0, ndl, normal_effect) * sun_day;
 
     if (shadow_params.cascade_count != 0u) {
         if (shadow_params.debug_colors != 0u) {
             // Debug view: tint the final color by cascade so the split boundaries show.
             frag_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
-        } else {
-            float shadow = sampleShadow(frag_pos, normal, ndl);
-            // The ambient (sky) term stays unshadowed so shadowed areas keep a natural
-            // floor instead of crushing to black; only the direct sun term darkens.
-            light = mix(ambient_min, ambient_max, sun_day) + directional * sun_day * shadow;
+        } else if (direct > 0.0) {
+            // direct is 0 at night, where no shadow tile is valid, so it needs no taps.
+            direct *= sampleShadow(frag_pos, normal, ndl);
         }
     }
-    frag_color = vec4(light * frag_color.rgb, frag_color.a);
+    frag_color = vec4((ambient + direct) * frag_color.rgb, frag_color.a);
 }

@@ -7,29 +7,43 @@ layout(set = 0, binding = 1, r32f) uniform writeonly image2D dst_mip;
 
 layout(push_constant) uniform PushConsts {
     ivec2 src_size;
-    ivec2 dst_size;
-    // Texel where the source region starts; nonzero only for a shadow tile's mip 0.
+    // Texel where the source region starts. Only a shadow tile's mip 0 sets it nonzero.
     ivec2 src_offset;
     // 0: MIN reduce for reversed-Z views. 1: MAX reduce for standard-depth shadow tiles.
     uint reduce_max;
 } pc;
 
-// Each destination texel stores the farthest depth over its source footprint. The last
-// texel in a row/column absorbs the extra source texel when the source dimension is
-// odd, so every source texel is covered and the pyramid stays conservative.
+// Each destination texel stores the farthest depth over its source footprint. When a source
+// dimension is odd, the last texel in that row or column absorbs the extra source texel.
 void main() {
+    ivec2 dst_size = max(pc.src_size >> 1, ivec2(1));
     ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-    if (coord.x >= pc.dst_size.x || coord.y >= pc.dst_size.y) return;
-
-    ivec2 base = coord * 2;
-    int extent_x = (coord.x == pc.dst_size.x - 1) ? (pc.src_size.x - base.x) : 2;
-    int extent_y = (coord.y == pc.dst_size.y - 1) ? (pc.src_size.y - base.y) : 2;
+    if (coord.x >= dst_size.x || coord.y >= dst_size.y) return;
 
     bool reduce_max = pc.reduce_max != 0u;
+    ivec2 base = coord * 2;
+    int extent_x = (coord.x == dst_size.x - 1) ? (pc.src_size.x - base.x) : 2;
+    int extent_y = (coord.y == dst_size.y - 1) ? (pc.src_size.y - base.y) : 2;
+    ivec2 fetch_base = pc.src_offset + base;
+
+    // A full 2x2 footprint is exactly a bilinear gather footprint, so one gather replaces the
+    // four fetches of the full-resolution level. Sampling at (T + 1) / size lands the footprint
+    // on texels [T, T+1], because hardware computes the gather base as floor(u * size - 0.5).
+    if (extent_x == 2 && extent_y == 2) {
+        vec2 uv = (vec2(fetch_base) + 1.0) / vec2(textureSize(src_depth, 0));
+        vec4 taps = textureGather(src_depth, uv, 0);
+        float farthest = reduce_max ? max(max(taps.x, taps.y), max(taps.z, taps.w))
+                                    : min(min(taps.x, taps.y), min(taps.z, taps.w));
+        imageStore(dst_mip, coord, vec4(farthest));
+        return;
+    }
+
+    // A ragged last row or column (odd source size, or a 1-texel dimension) needs only the
+    // exact fetches in its footprint.
     float farthest = reduce_max ? 0.0 : 1.0;
     for (int y = 0; y < extent_y; y++) {
         for (int x = 0; x < extent_x; x++) {
-            float depth = texelFetch(src_depth, pc.src_offset + base + ivec2(x, y), 0).r;
+            float depth = texelFetch(src_depth, fetch_base + ivec2(x, y), 0).r;
             farthest = reduce_max ? max(farthest, depth) : min(farthest, depth);
         }
     }

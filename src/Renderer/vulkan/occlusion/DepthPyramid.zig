@@ -9,35 +9,28 @@ const core = @import("../core.zig");
 
 const depth_pyramid_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("depth_pyramid_spv")));
 
-const build_workgroup_size: u32 = 8;
-
+/// Mirrors depth_pyramid.comp's PushConsts.
 const BuildPushConstants = extern struct {
-    src_width: i32,
-    src_height: i32,
-    dst_width: i32,
-    dst_height: i32,
-    src_offset_x: i32,
-    src_offset_y: i32,
+    src_size: [2]i32,
+    src_offset: [2]i32,
     reduce_max: u32,
 };
 
+/// Must match depth_pyramid.comp's local_size_x/y.
+const build_workgroup_size: u32 = 8;
+
 comptime {
-    if (@sizeOf(BuildPushConstants) != 28) @compileError("BuildPushConstants size mismatch with depth_pyramid.comp");
+    if (@sizeOf(BuildPushConstants) != 20) @compileError("BuildPushConstants size mismatch with depth_pyramid.comp");
 }
 
-/// Hierarchical depth (Hi-Z) pyramids for GPU occlusion culling. The main pyramid is
-/// built each frame from the early opaque pass's reversed-Z depth with a MIN reduce;
-/// shadow tiles build their own `Mips` from a tile of a shadow layer with a MAX reduce.
-/// Culling shaders include occlusion.glsl and sample a pyramid through `imageInfo`.
+/// Hierarchical depth (Hi-Z) pyramids for GPU occlusion culling.
 pub const DepthPyramid = @This();
 
 /// One pyramid image: mip 0 is half its source, so the first reduce is also the copy.
 pub const Mips = struct {
     image: vk.Image = .null_handle,
     memory: vk.DeviceMemory = .null_handle,
-    /// View over the whole mip chain, sampled by occlusion tests via texelFetch.
     full_view: vk.ImageView = .null_handle,
-    /// One single-mip view per level, used as reduce source and storage destination.
     mip_views: []vk.ImageView = &.{},
     width: u32 = 0,
     height: u32 = 0,
@@ -53,7 +46,19 @@ pub const Source = struct {
     layout: vk.ImageLayout,
     offset: [2]u32 = .{ 0, 0 },
     extent: vk.Extent2D,
-    reduce: enum(u32) { min, max },
+    reduce: Reduce,
+};
+
+/// The reduce direction, which also fixes the pyramid's cleared value: reversed-Z depth
+/// reduces with MIN (far is 0.0), shadow tiles with MAX (far is 1.0).
+pub const Reduce = enum(u32) {
+    min = 0,
+    max = 1,
+
+    /// The far-plane value an unsampled mip holds, which every test reads as visible.
+    fn farValue(self: Reduce) f32 {
+        return @floatFromInt(@backingInt(self));
+    }
 };
 
 vk_ctx: *VulkanContext,
@@ -122,22 +127,20 @@ pub fn deinit(self: *DepthPyramid) void {
     core.destroyIfValid(self.dev, &self.sampler, &self.vk_ctx.vkalloc);
 }
 
-/// (Re)creates the main pyramid for the given depth buffer extent. The caller must
-/// guarantee the device is idle (same contract as the other render targets).
+/// (Re)creates the main pyramid for `depth_extent`. The caller must guarantee device idle.
 pub fn recreate(self: *DepthPyramid, io: std.Io, depth_extent: vk.Extent2D) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recreate" });
     defer zone.end();
-    if (self.main.image != .null_handle and depth_extent.width == self.depth_extent.width and depth_extent.height == self.depth_extent.height) return;
+    if (self.main.image != .null_handle and std.meta.eql(depth_extent, self.depth_extent)) return;
 
     self.destroyMips(&self.main);
     self.depth_extent = depth_extent;
-    self.main = try self.createMips(io, depth_extent);
+    self.main = try self.createMips(io, depth_extent, .min);
     std.log.info("DepthPyramid.recreate: pyramid image {any}", .{self.main.image});
 }
 
-/// Creates a pyramid for a depth source of `source_extent`, every mip cleared and in
-/// shader_read_only_optimal, the layout each build starts from and leaves behind.
-pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D) !Mips {
+/// Creates a pyramid for `source_extent`, every mip cleared to `reduce`'s far plane.
+pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, reduce: Reduce) !Mips {
     var mips: Mips = .{
         .width = @max(1, source_extent.width / 2),
         .height = @max(1, source_extent.height / 2),
@@ -163,35 +166,39 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D) !
     full_info.subresource_range.level_count = mip_count;
     mips.full_view = try self.dev.createImageView(&full_info, &self.vk_ctx.vkalloc);
 
-    const mip_views = try self.allocator.alloc(vk.ImageView, mip_count);
-    @memset(mip_views, .null_handle);
-    mips.mip_views = mip_views;
-    for (mip_views, 0..) |*view, mip| {
+    mips.mip_views = try self.allocator.alloc(vk.ImageView, mip_count);
+    @memset(mips.mip_views, .null_handle);
+    for (mips.mip_views, 0..) |*view, mip| {
         var info = core.imageViewCreateInfo(mips.image, .r32_sfloat, .{ .color = true });
         info.subresource_range.base_mip_level = @intCast(mip);
         view.* = try self.dev.createImageView(&info, &self.vk_ctx.vkalloc);
     }
 
-    try self.transitionToSampled(io, mips);
+    // Clear every mip to `reduce`'s far plane in shader_read_only_optimal, the layout every
+    // build starts from and leaves behind. The caller must guarantee device idle.
+    const cmd = try self.single_time.begin();
+    const range = fullRange(mips);
+    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, range, .undefined, .general, .{ .top_of_pipe = true }, .{}, .{ .all_transfer = true }, .{ .transfer_write = true }))[0..1]);
+    self.dev.cmdClearColorImage(cmd, mips.image, .general, &vk.ClearColorValue{ .float_32 = .{ reduce.farValue(), 0, 0, 0 } }, (&range)[0..1]);
+    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, range, .general, .shader_read_only_optimal, .{ .all_transfer = true }, .{ .transfer_write = true }, occlusion_readers, .{ .shader_read = true }))[0..1]);
+    try self.single_time.end(io, cmd);
     return mips;
 }
 
 pub fn destroyMips(self: *DepthPyramid, mips: *Mips) void {
     for (mips.mip_views) |*view| core.destroyIfValid(self.dev, view, &self.vk_ctx.vkalloc);
-    if (mips.mip_views.len > 0) self.allocator.free(mips.mip_views);
+    self.allocator.free(mips.mip_views);
     mips.mip_views = &.{};
     core.destroyIfValid(self.dev, &mips.full_view, &self.vk_ctx.vkalloc);
     core.destroyImageWithMemory(self.vk_ctx, &mips.image, &mips.memory);
 }
 
-/// The descriptor the culling shaders sample `mips` through (occlusion.glsl).
+/// The descriptor the culling shaders sample `mips` with (occlusion.glsl).
 pub fn imageInfo(self: *const DepthPyramid, mips: Mips) vk.DescriptorImageInfo {
     return .{ .sampler = self.sampler, .image_view = mips.full_view, .image_layout = .shader_read_only_optimal };
 }
 
-/// Records a full pyramid build from `source`, whose writes must be visible to compute
-/// sampling. Ends with every mip in shader_read_only_optimal, visible to compute and
-/// task shader reads.
+/// Records a full pyramid build from `source`. Every write is visible to the culls.
 pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, source: Source) void {
     if (mips.image == .null_handle or mips.mip_views.len == 0) return;
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recordBuild" });
@@ -199,66 +206,40 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
 
     self.dev.cmdBindPipeline(cmd, .compute, self.build_pipeline);
 
-    var src_width = source.extent.width;
-    var src_height = source.extent.height;
+    // One barrier at each end of the chain replaces a per-mip read/write pair: the chain
+    // waits for the culls' reads before the build and publishes its writes after it.
+    const full = fullRange(mips);
+    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, full, .shader_read_only_optimal, .general, occlusion_readers, .{ .shader_read = true }, .{ .compute_shader = true }, .{ .shader_write = true }))[0..1]);
+
     for (mips.mip_views, 0..) |dst_view, mip| {
-        const dst_width = mipDim(mips.width, mip);
-        const dst_height = mipDim(mips.height, mip);
+        // The previous mip's write must be visible to this dispatch's read. The layout stays
+        // general, so a memory barrier replaces an image barrier.
+        if (mip > 0) core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true });
 
-        var barriers: [2]vk.ImageMemoryBarrier2 = undefined;
-        var barrier_count: usize = 0;
-        if (mip > 0) {
-            barriers[barrier_count] = mipBarrier(mips, mip - 1, .general, .shader_read_only_optimal, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true });
-            barrier_count += 1;
-        }
-        // Earlier culls already read every mip; the rebuild must wait for those reads.
-        barriers[barrier_count] = mipBarrier(mips, mip, .shader_read_only_optimal, .general, occlusion_readers, .{ .shader_read = true }, .{ .compute_shader = true }, .{ .shader_write = true });
-        barrier_count += 1;
-        core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, barriers[0..barrier_count]);
-
+        // Mip `mip`'s source extent is the original shifted right `mip` times.
+        const src_size: vk.Extent2D = .{ .width = @max(1, source.extent.width >> @intCast(mip)), .height = @max(1, source.extent.height >> @intCast(mip)) };
+        const dst_size: vk.Extent2D = .{ .width = @max(1, src_size.width / 2), .height = @max(1, src_size.height / 2) };
         const src_view = if (mip == 0) source.view else mips.mip_views[mip - 1];
-        const src_layout: vk.ImageLayout = if (mip == 0) source.layout else .shader_read_only_optimal;
-        self.pushBuildSet(cmd, src_view, src_layout, dst_view);
+        self.pushBuildSet(cmd, src_view, if (mip == 0) source.layout else .general, dst_view);
 
-        const offset: [2]u32 = if (mip == 0) source.offset else .{ 0, 0 };
         const push_constants: BuildPushConstants = .{
-            .src_width = @intCast(src_width),
-            .src_height = @intCast(src_height),
-            .dst_width = @intCast(dst_width),
-            .dst_height = @intCast(dst_height),
-            .src_offset_x = @intCast(offset[0]),
-            .src_offset_y = @intCast(offset[1]),
+            .src_size = .{ @intCast(src_size.width), @intCast(src_size.height) },
+            .src_offset = if (mip == 0) .{ @intCast(source.offset[0]), @intCast(source.offset[1]) } else .{ 0, 0 },
             .reduce_max = @backingInt(source.reduce),
         };
         self.dev.cmdPushConstants(cmd, self.build_pipeline_layout, .{ .compute = true }, 0, @sizeOf(BuildPushConstants), &push_constants);
-        self.dev.cmdDispatch(cmd, ceilDiv(dst_width, build_workgroup_size), ceilDiv(dst_height, build_workgroup_size), 1);
-
-        src_width = dst_width;
-        src_height = dst_height;
+        self.dev.cmdDispatch(cmd, @divCeil(dst_size.width, build_workgroup_size), @divCeil(dst_size.height, build_workgroup_size), 1);
     }
 
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&mipBarrier(mips, mips.mip_views.len - 1, .general, .shader_read_only_optimal, .{ .compute_shader = true }, .{ .shader_write = true }, occlusion_readers, .{ .shader_read = true }))[0..1]);
+    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, full, .general, .shader_read_only_optimal, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }, occlusion_readers, .{ .shader_read = true }))[0..1]);
 }
 
 /// The stages that sample a finished pyramid.
 const occlusion_readers: vk.PipelineStageFlags2 = .{ .compute_shader = true, .task_shader_ext = true };
 
-/// Clears every mip to the far plane and puts them in shader_read_only_optimal. Called
-/// on creation, when the device is idle. Reversed-Z far is 0.0; a stale shadow pyramid
-/// is never sampled before its first build, so one clear value serves both.
-fn transitionToSampled(self: *DepthPyramid, io: std.Io, mips: Mips) !void {
-    const cmd = try self.single_time.begin();
-    const range = vk.ImageSubresourceRange{
-        .aspect_mask = .{ .color = true },
-        .base_mip_level = 0,
-        .level_count = @intCast(mips.mip_views.len),
-        .base_array_layer = 0,
-        .layer_count = 1,
-    };
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, range, .undefined, .general, .{ .top_of_pipe = true }, .{}, .{ .all_transfer = true }, .{ .transfer_write = true }))[0..1]);
-    self.dev.cmdClearColorImage(cmd, mips.image, .general, &vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 0 } }, (&range)[0..1]);
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, range, .general, .shader_read_only_optimal, .{ .all_transfer = true }, .{ .transfer_write = true }, occlusion_readers, .{ .shader_read = true }))[0..1]);
-    try self.single_time.end(io, cmd);
+/// The whole mip chain of one pyramid: the range a clear or build-wide barrier covers.
+fn fullRange(mips: Mips) vk.ImageSubresourceRange {
+    return .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = @intCast(mips.mip_views.len), .base_array_layer = 0, .layer_count = 1 };
 }
 
 fn pushBuildSet(self: *DepthPyramid, cmd: vk.CommandBuffer, src_view: vk.ImageView, src_layout: vk.ImageLayout, dst_view: vk.ImageView) void {
@@ -271,40 +252,9 @@ fn pushBuildSet(self: *DepthPyramid, cmd: vk.CommandBuffer, src_view: vk.ImageVi
     self.dev.cmdPushDescriptorSetKHR(cmd, .compute, self.build_pipeline_layout, 0, &writes);
 }
 
-fn mipBarrier(
-    mips: Mips,
-    mip: usize,
-    old_layout: vk.ImageLayout,
-    new_layout: vk.ImageLayout,
-    src_stage: vk.PipelineStageFlags2,
-    src_access: vk.AccessFlags2,
-    dst_stage: vk.PipelineStageFlags2,
-    dst_access: vk.AccessFlags2,
-) vk.ImageMemoryBarrier2 {
-    return core.imageBarrier2Range(
-        mips.image,
-        .{ .aspect_mask = .{ .color = true }, .base_mip_level = @intCast(mip), .level_count = 1, .base_array_layer = 0, .layer_count = 1 },
-        old_layout,
-        new_layout,
-        src_stage,
-        src_access,
-        dst_stage,
-        dst_access,
-    );
-}
-
-fn mipDim(base: u32, mip: usize) u32 {
-    return @max(1, base >> @as(u5, @intCast(mip)));
-}
-
-fn ceilDiv(value: u32, divisor: u32) u32 {
-    return (value + divisor - 1) / divisor;
-}
-
-test "mipDim halves down to one" {
-    try std.testing.expectEqual(@as(u32, 640), mipDim(640, 0));
-    try std.testing.expectEqual(@as(u32, 5), mipDim(640, 7));
-    try std.testing.expectEqual(@as(u32, 1), mipDim(640, 12));
+test "farValue is the clear that reads visible" {
+    try std.testing.expectEqual(@as(f32, 0.0), Reduce.min.farValue());
+    try std.testing.expectEqual(@as(f32, 1.0), Reduce.max.farValue());
 }
 
 test {

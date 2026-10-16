@@ -71,7 +71,6 @@ sampler_anisotropy: bool = false,
 pipeline_creation_feedback: bool = false,
 depth_clamp: bool = false,
 depth_bias_clamp: bool = false,
-/// Invocations per chunk mesh-shader workgroup, from the device's preference.
 mesh_workgroup_size: u32 = min_mesh_workgroup_size,
 
 dev: vk.DeviceProxy,
@@ -155,11 +154,11 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
     var best_score: u32 = 0;
 
     for (pdevs) |pdev| {
-        var robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT = .{};
+        var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{};
+        var robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT = .{ .p_next = @ptrCast(&mesh_features) };
         var features13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = @ptrCast(&robustness2_features) };
         var features12: vk.PhysicalDeviceVulkan12Features = .{ .p_next = @ptrCast(&features13) };
-        var features11: vk.PhysicalDeviceVulkan11Features = .{ .p_next = @ptrCast(&features12) };
-        var features2: vk.PhysicalDeviceFeatures2 = .{ .features = .{}, .p_next = @ptrCast(&features11) };
+        var features2: vk.PhysicalDeviceFeatures2 = .{ .features = .{}, .p_next = @ptrCast(&features12) };
         self.instance.getPhysicalDeviceFeatures2(pdev, &features2);
 
         const props = self.instance.getPhysicalDeviceProperties(pdev);
@@ -167,11 +166,8 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
         if (props.api_version < vk.API_VERSION_1_3.toU32()) continue;
 
         const anisotropy_supported = features2.features.sampler_anisotropy == .true;
-        const required = features2.features.multi_draw_indirect == .true and
-            features2.features.draw_indirect_first_instance == .true and
-            features2.features.shader_int_64 == .true and features2.features.independent_blend == .true and
-            features11.shader_draw_parameters == .true and
-            features12.draw_indirect_count == .true and features12.descriptor_indexing == .true and
+        const required = features2.features.shader_int_64 == .true and features2.features.independent_blend == .true and
+            features12.descriptor_indexing == .true and
             features12.shader_sampled_image_array_non_uniform_indexing == .true and
             features12.descriptor_binding_sampled_image_update_after_bind == .true and
             features12.runtime_descriptor_array == .true and features12.descriptor_binding_partially_bound == .true and
@@ -179,10 +175,11 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             features12.timeline_semaphore == .true and
             features13.synchronization_2 == .true and features13.dynamic_rendering == .true and
             features13.maintenance_4 == .true and
+            mesh_features.task_shader == .true and mesh_features.mesh_shader == .true and
             robustness2_features.null_descriptor == .true;
         if (!required) continue;
 
-        _ = self.selectQueueFamilies(pdev, allocator) catch |err| switch (err) {
+        const families = self.selectQueueFamilies(pdev, allocator) catch |err| switch (err) {
             error.NoGraphicsQueue, error.NoPresentQueue => continue,
             else => return err,
         };
@@ -193,8 +190,6 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             if (!hasExtension(ext_props, name)) break false;
         } else true;
         if (!has_required_extensions) continue;
-        // Queried only once the extension is known to exist: its struct may not be chained otherwise.
-        if (!self.supportsMeshShaders(pdev)) continue;
 
         const surface_formats = try self.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(pdev, self.surface, allocator);
         defer allocator.free(surface_formats);
@@ -213,31 +208,26 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
         if (score > best_score) {
             best_score = score;
             selected_pdev = pdev;
+            self.props = props;
             self.sampler_anisotropy = anisotropy_supported;
             self.depth_clamp = features2.features.depth_clamp == .true;
             self.depth_bias_clamp = features2.features.depth_bias_clamp == .true;
             self.mesh_workgroup_size = self.preferredMeshWorkgroupSize(pdev);
+            self.queue_family_index = families.graphics;
+            self.present_queue_family_index = families.present;
+            self.transfer_queue_family_index = families.transfer;
         }
     }
     return selected_pdev orelse error.NoSuitablePhysicalDevice;
 }
 
-/// The chunk pipeline draws only with task and mesh shaders.
-fn supportsMeshShaders(self: *VulkanContext, pdev: vk.PhysicalDevice) bool {
-    var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{};
-    var features2: vk.PhysicalDeviceFeatures2 = .{ .features = .{}, .p_next = @ptrCast(&mesh_features) };
-    self.instance.getPhysicalDeviceFeatures2(pdev, &features2);
-    return mesh_features.task_shader == .true and mesh_features.mesh_shader == .true;
-}
-
-/// The device's preferred mesh workgroup size, kept to the 32..128 invocations a
-/// meshlet's 128 vertices divide evenly into.
+/// The device's preferred mesh workgroup size, clamped so a meshlet's 128 vertices divide evenly.
 fn preferredMeshWorkgroupSize(self: *VulkanContext, pdev: vk.PhysicalDevice) u32 {
     var mesh_props: vk.PhysicalDeviceMeshShaderPropertiesEXT = undefined;
     mesh_props.s_type = .physical_device_mesh_shader_properties_ext;
     mesh_props.p_next = null;
-    var props2: vk.PhysicalDeviceProperties2 = .{ .properties = undefined, .p_next = @ptrCast(&mesh_props) };
-    self.instance.getPhysicalDeviceProperties2(pdev, &props2);
+    var props: vk.PhysicalDeviceProperties2 = .{ .properties = undefined, .p_next = @ptrCast(&mesh_props) };
+    self.instance.getPhysicalDeviceProperties2(pdev, &props);
     const preferred = std.math.clamp(mesh_props.max_preferred_mesh_work_group_invocations, min_mesh_workgroup_size, max_mesh_workgroup_size);
     return @min(std.math.floorPowerOfTwo(u32, preferred), mesh_props.max_mesh_work_group_invocations);
 }
@@ -376,18 +366,12 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     errdefer self.instance.destroySurfaceKHR(self.surface, &self.vkalloc);
 
     self.pdev = try self.selectPhysicalDevice(allocator);
-    self.props = self.instance.getPhysicalDeviceProperties(self.pdev);
     self.mem_props = self.instance.getPhysicalDeviceMemoryProperties(self.pdev);
 
     const ext_props = try self.instance.enumerateDeviceExtensionPropertiesAlloc(self.pdev, null, allocator);
     defer allocator.free(ext_props);
     self.pipeline_creation_feedback = hasExtension(ext_props, vk.extensions.ext_pipeline_creation_feedback.name);
     std.log.info("Physical device supports VK_EXT_pipeline_creation_feedback: {}", .{self.pipeline_creation_feedback});
-
-    const queue_families = try self.selectQueueFamilies(self.pdev, allocator);
-    self.queue_family_index = queue_families.graphics;
-    self.present_queue_family_index = queue_families.present;
-    self.transfer_queue_family_index = queue_families.transfer;
 
     var device_extension_buf: [required_device_extensions.len + 2][*:0]const u8 = undefined;
     var device_extensions: std.ArrayList([*:0]const u8) = .initBuffer(&device_extension_buf);
@@ -404,7 +388,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     const queue_priority: f32 = 1.0;
     var queue_create_infos: [3]vk.DeviceQueueCreateInfo = undefined;
     var queue_count: u32 = 0;
-    const families: [3]u32 = .{ queue_families.graphics, queue_families.present, queue_families.transfer };
+    const families: [3]u32 = .{ self.queue_family_index, self.present_queue_family_index, self.transfer_queue_family_index };
     for (families, 0..) |f, i| {
         if (std.mem.findScalar(u32, families[0..i], f) != null) continue;
         queue_create_infos[queue_count] = .{
@@ -431,7 +415,6 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         .p_next = @ptrCast(&robustness2_features),
     };
     var features12: vk.PhysicalDeviceVulkan12Features = .{
-        .draw_indirect_count = .true,
         .descriptor_indexing = .true,
         .shader_sampled_image_array_non_uniform_indexing = .true,
         .descriptor_binding_sampled_image_update_after_bind = .true,
@@ -441,21 +424,15 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         .timeline_semaphore = .true,
         .p_next = @ptrCast(&features13),
     };
-    var features11: vk.PhysicalDeviceVulkan11Features = .{
-        .shader_draw_parameters = .true,
-        .p_next = @ptrCast(&features12),
-    };
     var features: vk.PhysicalDeviceFeatures2 = .{
         .features = .{
-            .multi_draw_indirect = .true,
-            .draw_indirect_first_instance = .true,
             .shader_int_64 = .true,
             .independent_blend = .true,
             .sampler_anisotropy = if (self.sampler_anisotropy) .true else .false,
             .depth_clamp = if (self.depth_clamp) .true else .false,
             .depth_bias_clamp = if (self.depth_bias_clamp) .true else .false,
         },
-        .p_next = @ptrCast(&features11),
+        .p_next = @ptrCast(&features12),
     };
 
     const device_info: vk.DeviceCreateInfo = .{
@@ -477,13 +454,13 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     self.dev = .init(dev_handle, dev_wrapper);
     errdefer self.dev.destroyDevice(&self.vkalloc);
 
-    self.graphics_queue = self.dev.getDeviceQueue(queue_families.graphics, 0);
-    self.present_queue = self.dev.getDeviceQueue(queue_families.present, 0);
-    self.transfer_queue = self.dev.getDeviceQueue(queue_families.transfer, 0);
+    self.graphics_queue = self.dev.getDeviceQueue(self.queue_family_index, 0);
+    self.present_queue = self.dev.getDeviceQueue(self.present_queue_family_index, 0);
+    self.transfer_queue = self.dev.getDeviceQueue(self.transfer_queue_family_index, 0);
 
     const pool_info: vk.CommandPoolCreateInfo = .{
         .flags = .{ .reset_command_buffer = true },
-        .queue_family_index = queue_families.graphics,
+        .queue_family_index = self.queue_family_index,
     };
     self.command_pool = try self.dev.createCommandPool(&pool_info, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.command_pool, &self.vkalloc);
@@ -492,7 +469,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     // submitted to the graphics queue (see core.SingleTime.endLocked in vulkan/core.zig).
     const upload_pool_info: vk.CommandPoolCreateInfo = .{
         .flags = .{ .reset_command_buffer = true, .transient = true },
-        .queue_family_index = queue_families.graphics,
+        .queue_family_index = self.queue_family_index,
     };
     self.upload_command_pool = try self.dev.createCommandPool(&upload_pool_info, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.upload_command_pool, &self.vkalloc);
@@ -538,6 +515,10 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 }
 
 pub fn deinit(self: *VulkanContext, io: std.Io) void {
+    // Lock order is transfer then graphics, like deviceWaitIdleLocked: a transfer submit holds only
+    // the transfer mutex and may be blocked on the graphics mutex, so taking the graphics mutex
+    // first would deadlock deviceWaitIdle against a submit that is not queued yet.
+    self.transfer_queue_mutex.lockUncancelable(io);
     self.queue_mutex.lockUncancelable(io);
 
     self.dev.deviceWaitIdle() catch |err| {
@@ -573,6 +554,7 @@ pub fn deinit(self: *VulkanContext, io: std.Io) void {
     self.allocator.destroy(self.dev.wrapper);
 
     self.queue_mutex.unlock(io);
+    self.transfer_queue_mutex.unlock(io);
     self.allocator.destroy(self);
 }
 

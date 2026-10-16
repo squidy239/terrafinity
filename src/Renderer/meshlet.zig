@@ -1,6 +1,5 @@
-//! Packed meshlet format shared by the CPU mesher and the mesh-shader pipeline
-//! (meshlet.glsl). A mesh is one flat u32 word stream: every meshlet header first,
-//! sorted by direction, then each meshlet's palette and faces.
+//! Packed meshlet format shared by the CPU mesher and meshlet.glsl: one flat u32 word
+//! stream, all headers (sorted by direction) then each meshlet's palette and faces.
 
 const std = @import("std");
 
@@ -14,9 +13,7 @@ pub const max_faces = 32;
 /// Words per header.
 pub const header_words = @sizeOf(Header) / @sizeOf(u32);
 
-/// One greedy quad of a direction's meshlet. `u` and `v` run along the direction's
-/// in-plane axes (`Axes`), `layer` along its normal; the palette index selects the
-/// meshlet's material.
+/// One greedy quad: `u`/`v` run along the direction's in-plane axes (`Axes`), `layer` along its normal, `palette_index` selects the material.
 pub const Face = packed struct(u32) {
     u: u5,
     v: u5,
@@ -38,6 +35,7 @@ pub const Bounds = packed struct(u32) {
     _: u2 = 0,
 };
 
+/// Packed meshlet header word: direction, face count - 1, and palette count - 1.
 pub const Info = packed struct(u32) {
     direction: Direction,
     face_count_minus_one: u5,
@@ -46,13 +44,11 @@ pub const Info = packed struct(u32) {
 };
 
 pub const Header = extern struct {
-    /// First palette word, relative to the start of the mesh. The faces follow the
-    /// palette, which packs two u16 material indices per word.
+    /// First palette word, relative to the mesh start. The faces follow the palette, two u16 per word.
     data_word: u32,
     bounds: Bounds,
     info: Info,
-    /// Written by the GPU: bit 0 is the main view, bit 1 + c shadow cascade c. Set
-    /// bits mean the meshlet passed that view's last occlusion test.
+    /// GPU-written visibility bits: bit 0 is the main view, bit 1 + c is shadow cascade c. A set bit passed that view's last occlusion test.
     visibility: u32 = 0,
 };
 
@@ -80,8 +76,7 @@ pub fn paletteWords(count: usize) usize {
 pub const Mesh = struct {
     words: std.ArrayList(u32) = .empty,
     meshlet_count: u32 = 0,
-    /// Exclusive end of each direction's header range; direction d spans
-    /// `direction_ends[d - 1] .. direction_ends[d]`.
+    /// Exclusive header end per direction: direction d spans `direction_ends[d - 1] .. direction_ends[d]`.
     direction_ends: [direction_count]u16 = @splat(0),
 
     pub fn deinit(self: *Mesh, allocator: std.mem.Allocator) void {
@@ -107,8 +102,7 @@ pub const Mesh = struct {
     }
 };
 
-/// Upper bound on one mesh's words: every face of every block, split into the most
-/// meshlets possible, each with a full palette.
+/// Upper bound on one mesh's words: every face of every block, split into the most meshlets possible with a full palette.
 pub const max_mesh_words = blk: {
     const max_mesh_faces = Chunk.ChunkSize * Chunk.ChunkSize * Chunk.ChunkSize * direction_count;
     const max_meshlets = max_mesh_faces / max_faces + direction_count;

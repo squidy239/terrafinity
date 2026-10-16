@@ -4,108 +4,105 @@
 #include "meshlet.glsl"
 #include "occlusion.glsl"
 
-// One lane per meshlet of a batch: frustum, facing, and occlusion tests, then the
-// survivors launch one mesh workgroup each. The late phase also records whether each
-// tested meshlet is visible, which the next early phase reads.
+// One lane per meshlet of a batch: cull tests, then each survivor launches a mesh workgroup. The late phase records visibility.
 
 layout(local_size_x = 32) in;
 
 taskPayloadSharedEXT MeshletPayload payload;
 
-shared uint survivor_count;
-shared uint survivor_faces;
+// Low 16 bits: survivor count (each lane's payload slot). High 16 bits: summed faces, claimed together by one atomic.
+shared uint survivors;
+// Occluded meshlets in this workgroup, summed so each workgroup emits one stats atomic, not one per lane.
+shared uint occluded_meshlets;
 
-uint phaseList(View view) {
-    if (pc.phase == phase_early) return view.early_list;
-    if (pc.phase == phase_late) return view.late_list;
-    return view.transparent_list;
-}
-
-// A +x face of the meshlet's min layer sits half a block inside its box, so the camera
-// must be past that plane to see any of its faces; -x mirrors this on the max layer.
+// A +x face of the min layer sits half a block inside its box, so the camera must be past that plane.
 bool facesCamera(uint direction, vec3 relative, uvec3 low, uvec3 high, float scale) {
     uint axis = direction >> 1u;
     if (directionPositive(direction)) return relative[axis] + (float(low[axis]) + 0.5) * scale < 0.0;
     return relative[axis] + (float(high[axis]) - 0.5) * scale > 0.0;
 }
 
-// Decides whether the lane's meshlet draws in this phase, updating its visibility bit
-// in the late phase.
-bool testMeshlet(View view, uvec2 batch, uint meshlet, out uint face_count) {
+// Returns the face count when the lane's meshlet draws this phase (0 when culled), recording visibility in the late phase.
+uint testMeshlet(View view, uvec2 batch, uint meshlet) {
     Instance instance = pc.globals.instances.items[batch.x];
     WordBuffer words = pc.globals.faces;
     uint header_word = instance.data_word + meshlet * meshlet_header_words;
-    uint bounds = words.words[header_word + 1u];
-    uint info = words.words[header_word + 2u];
-    face_count = headerFaceCount(info);
 
+    bool shadow = (view.flags & view_shadow) != 0u, occlusion = (view.flags & view_occlusion) != 0u;
+    uint bit = 1u << view.visibility_bit;
+    // The early phase draws only a meshlet visible last frame. A clear bit skips the loads and tests below.
+    if (pc.phase == phase_early && occlusion && (words.words[header_word + 3u] & bit) == 0u) return 0u;
+
+    uint bounds = words.words[header_word + 1u];
     float scale = instance.origin_scale.w;
     vec3 relative = instance.origin_scale.xyz - view.eye.xyz;
-    uvec3 low = boundsMin(bounds);
-    uvec3 high = boundsMax(bounds);
+    uvec3 low, high;
+    boundsRange(bounds, low, high);
+
+    // A meshlet smaller than the cascade's smallest casting chunk only adds noise, like whole chunks below it.
+    if (shadow && float(max(max(high.x, high.y), high.z) - min(min(low.x, low.y), low.z) + 1u) * scale < view.eye.w) return 0u;
+
+    HeaderInfo header = headerInfo(words.words[header_word + 2u]);
+    uint face_count = header.face_count;
     vec3 box_min = relative + (vec3(low) - 0.5) * scale;
     vec3 box_max = relative + (vec3(high) + 0.5) * scale;
-
-    bool shadow = (view.flags & view_shadow) != 0u;
-    bool occlusion = (view.flags & view_occlusion) != 0u;
+    // Shadow views already dropped away-facing directions per instance. Transparent volumes keep every face for OIT.
     bool visible = boxInFrustum(view, box_min, box_max);
-    // Shadow views drop directions facing away from the light per instance already;
-    // transparent volumes keep every face for the OIT entry/exit integral.
-    if (visible && !shadow && pc.phase != phase_transparent) visible = facesCamera(headerDirection(info), relative, low, high, scale);
-    if (!visible) return false;
+    if (visible && !shadow && pc.phase != phase_transparent) visible = facesCamera(header.direction, relative, low, high, scale);
+    if (!visible) return 0u;
 
-    uint bit = 1u << view.visibility_bit;
-    if (pc.phase == phase_early) return !occlusion || (words.words[header_word + 3u] & bit) != 0u;
+    // The early phase checked its bit above. With occlusion off it draws every frustum survivor.
+    if (pc.phase == phase_early) return face_count;
 
     bool occluded = occlusion && hizOccluded(view, box_min, box_max);
-    if (occluded) atomicAdd(pc.globals.stats.stats.occluded_meshlets, 1u);
-    if (pc.phase == phase_transparent) return !occluded;
+    if (occluded) atomicAdd(occluded_meshlets, 1u);
+    if (pc.phase == phase_transparent) return occluded ? 0u : face_count;
 
     uint previous = occluded ? atomicAnd(words.words[header_word + 3u], ~bit) : atomicOr(words.words[header_word + 3u], bit);
-    // The early phase drew it if its instance was visible last frame and its own bit
-    // was set; it passed the same frustum and facing tests there.
+    // The early phase drew it when its instance was visible last frame and the bit held 1.
     bool drawn_early = (batch.y & batch_drawn_early) != 0u && (previous & bit) != 0u;
-    return !occluded && !drawn_early;
+    return (!occluded && !drawn_early) ? face_count : 0u;
 }
 
 void main() {
     View view = pc.globals.views[pc.view];
-    uint list_index = phaseList(view);
+    uint list_index = pc.phase == phase_early ? view.early_list : (pc.phase == phase_late ? view.late_list : view.transparent_list);
     ListBuffer lists = pc.globals.lists;
     uint batch_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     bool batch_valid = batch_index < lists.items[list_index].count;
     uvec2 batch = batch_valid ? pc.globals.batches.items[lists.items[list_index].base + batch_index] : uvec2(0u);
 
-    if (gl_LocalInvocationIndex == 0u) {
-        survivor_count = 0u;
-        survivor_faces = 0u;
-        payload.instance = batch.x;
-    }
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) { survivors = 0u; occluded_meshlets = 0u; payload.instance = batch.x; }
     barrier();
 
-    uint lane = gl_LocalInvocationIndex;
     uint meshlet_count = ((batch.y >> batch_count_shift) & 31u) + 1u;
     if (batch_valid && lane < meshlet_count) {
         uint meshlet = (batch.y & 0xFFFFu) + lane;
-        uint face_count;
-        if (testMeshlet(view, batch, meshlet, face_count)) {
-            uint slot = atomicAdd(survivor_count, 1u);
+        uint face_count = testMeshlet(view, batch, meshlet);
+        if (face_count != 0u) {
+            uint slot = atomicAdd(survivors, (face_count << 16u) | 1u) & 0xFFFFu;
             payload.meshlets[slot] = meshlet;
-            atomicAdd(survivor_faces, face_count);
         }
     }
     memoryBarrierShared();
     barrier();
 
-    if (lane == 0u && survivor_count > 0u) {
+    uint count = survivors & 0xFFFFu;
+    // EmitMeshTasksEXT is a workgroup collective: stay in uniform control flow after the barriers.
+    if (lane == 0u) {
         StatsBuffer stats = pc.globals.stats;
-        if ((view.flags & view_shadow) != 0u) {
-            atomicAdd(stats.stats.shadow_meshlets, survivor_count);
-            atomicAdd(stats.stats.shadow_faces, survivor_faces);
-        } else {
-            atomicAdd(stats.stats.main_meshlets[pc.phase], survivor_count);
-            atomicAdd(stats.stats.main_faces[pc.phase], survivor_faces);
+        if (occluded_meshlets > 0u) atomicAdd(stats.stats.occluded_meshlets, occluded_meshlets);
+        if (count > 0u) {
+            uint faces = survivors >> 16u;
+            if ((view.flags & view_shadow) != 0u) {
+                atomicAdd(stats.stats.shadow_meshlets, count);
+                atomicAdd(stats.stats.shadow_faces, faces);
+            } else {
+                atomicAdd(stats.stats.main_meshlets[pc.phase], count);
+                atomicAdd(stats.stats.main_faces[pc.phase], faces);
+            }
         }
     }
-    EmitMeshTasksEXT(survivor_count, 1u, 1u);
+    EmitMeshTasksEXT(count, 1u, 1u);
 }

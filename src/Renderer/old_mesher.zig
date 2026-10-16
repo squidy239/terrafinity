@@ -5,9 +5,7 @@ const std = @import("std");
 const Block = @import("../world/Block.zig").Block;
 const Chunk = @import("../world/Chunk.zig");
 const ChunkSize = Chunk.ChunkSize;
-pub const FaceRotation = Chunk.Encoding.FaceRotation;
-
-pub const max_face_bytes = ChunkSize * ChunkSize * ChunkSize * 6 * @sizeOf(Face);
+const FaceRotation = Chunk.Encoding.FaceRotation;
 
 pub const Face = packed struct(u64) {
     const CoordInChunk = Chunk.Int;
@@ -27,19 +25,16 @@ pub const Face = packed struct(u64) {
     _: @Int(.unsigned, 64 - (6 * @bitSizeOf(CoordInChunk) + @bitSizeOf(FaceRotation) + @bitSizeOf(Block.Tag))) = undefined,
 };
 
-/// One side exposes at most ChunkSize*ChunkSize faces (an unmerged uniform side is the worst case).
-/// Six rotations emit at most this many faces into one list, so one reserve per list covers the loop.
+/// Six rotations expose at most this many unmerged faces into one list, so one reserve covers the loop.
 const max_uniform_faces_per_list = 6 * ChunkSize * ChunkSize;
 pub fn mesh(allocator: std.mem.Allocator, main_grid: Chunk.Encoding, noalias neighbor_faces: *const [6]Chunk.Encoding.Face, noalias opaque_faces: *std.ArrayList(Face), noalias transparent_faces: *std.ArrayList(Face)) !void {
     switch (main_grid) {
         .uniform => |main_block| {
             if (!main_block.isVisible()) return;
-            // Probe before reserving: a fully-occluded uniform chunk emits
-            // zero faces, and reserving first would grow both lists by
-            // max_uniform_faces_per_list (~96KB total) for nothing.
+            // Probe before reserving: a fully-occluded uniform chunk emits nothing, and reserving
+            // first would grow both lists by max_uniform_faces_per_list (~96KB) for nothing.
             if (!uniformChunkExposed(main_block, neighbor_faces)) return;
-            // One reserve per list up front, so every append in the
-            // rotation loop below is infallible and needs no rollback.
+            // One reserve per list up front, so every append below is infallible and needs no rollback.
             try opaque_faces.ensureUnusedCapacity(allocator, max_uniform_faces_per_list);
             try transparent_faces.ensureUnusedCapacity(allocator, max_uniform_faces_per_list);
             const opaque_before = opaque_faces.items.len;
@@ -107,8 +102,7 @@ inline fn addSideFaces(comptime len: usize, mask_start: @Int(.unsigned, len), co
         true => transparent_faces,
         false => opaque_faces,
     };
-    // Reserve-bound check: the up-front reserve must cover this call's popcount faces.
-    // It fails loudly in debug instead of overflowing addOneAssumeCapacity.
+    // Fails loudly in debug instead of overflowing on an up-front reserve that did not cover it.
     std.debug.assert(faces.capacity - faces.items.len >= @as(usize, @popCount(mask_start)));
     const row: Face.CoordInChunk = @intCast(row_index);
     const x_fixed: Face.CoordInChunk = switch (comptime rotation) {
@@ -128,9 +122,8 @@ inline fn addSideFaces(comptime len: usize, mask_start: @Int(.unsigned, len), co
         .zplus => ChunkSize - 1,
         .xminus, .xplus, .yminus, .yplus => undefined,
     };
-    // Mirror addGridFaces: merge a contiguous run along z (the lane axis of the
-    // x/y rotations, whose face plane contains it) and never water, because
-    // the shader animates water per face. z rotations keep one face per lane.
+    // Mirror addGridFaces: merge a contiguous z run (the lane axis of the x/y rotations) and never
+    // water, which the shader animates per face; z rotations keep one face per lane.
     const merge_block = block != Block.water;
     var last: Face = undefined;
     var pending = false;
@@ -155,12 +148,10 @@ inline fn addSideFaces(comptime len: usize, mask_start: @Int(.unsigned, len), co
     if (pending) faces.appendAssumeCapacity(last);
 }
 
-/// Worst-case faces for one x-slice: each (y, rotation) row emits at most ChunkSize faces.
-/// One slice holds at most 6 * ChunkSize * ChunkSize faces, which only amortizes growth.
+/// One x-slice holds at most 6 * ChunkSize * ChunkSize faces.
 const max_faces_per_x_slice = 6 * ChunkSize * ChunkSize;
-/// On allocation failure both face lists roll back to their entry lengths, so a
-/// failed grid-path mesh leaves no partial chunk behind.
-/// The uniform path needs no rollback: it reserves up front, then appends infallibly.
+/// On allocation failure both face lists roll back, so the grid path leaves no partial chunk;
+/// the uniform path reserves up front and appends infallibly.
 fn meshBlockGrid(allocator: std.mem.Allocator, noalias grid: *const [ChunkSize][ChunkSize][ChunkSize]Block.Tag, noalias neighbor_faces: *const [6]Chunk.Encoding.Face, noalias opaque_faces: *std.ArrayList(Face), noalias transparent_faces: *std.ArrayList(Face)) !void {
     const opaque_checkpoint = opaque_faces.items.len;
     const transparent_checkpoint = transparent_faces.items.len;

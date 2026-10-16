@@ -24,14 +24,11 @@ void main() {
 
     if (pc.scatter_enabled != 0u) {
         float td_scalar = texelFetch(s_volume_weight, texel_coord, 0).r;
-        // Stacked saturated faces can overflow the f16 volume sum to Inf;
-        // Inf/Inf here would turn pixels into NaN.
+        // Stacked saturated faces can overflow the f16 volume sum to Inf, so Inf/Inf -> NaN.
         if (td_scalar > 0.0 && td_scalar < 65504.0) {
-            vec3 avg_volume_color = vec3(1.0) - accum.rgb / td_scalar;
-            avg_volume_color = clamp(avg_volume_color, 0.01, 1.0);
-            // The volume's absorption stays position-independent so entry/exit
-            // pairs cancel exactly, so day/night light is applied here.
-            background += avg_volume_color * pc.scatter_light * (vec3(1.0) - transmission);
+            vec3 avg_volume_color = clamp(1.0 - accum.rgb / td_scalar, 0.01, 1.0);
+            // Absorption is position-independent, so entry/exit pairs cancel; day/night enters here.
+            background += avg_volume_color * pc.scatter_light * (1.0 - transmission);
         }
     }
 

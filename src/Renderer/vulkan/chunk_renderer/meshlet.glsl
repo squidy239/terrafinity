@@ -1,24 +1,19 @@
 #ifndef MESHLET_GLSL
 #define MESHLET_GLSL
 
-// Scene data shared by the instance cull, the task/mesh shaders, and the fragment
-// shaders. Mirrors gpu.zig (Instance, View, ListState, Stats, Globals) and meshlet.zig.
+// Scene data shared by the cull, task/mesh, and fragment shaders. Mirrors gpu.zig and meshlet.zig.
 
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 
 const uint chunk_size = 32u;
-const uint meshlet_max_faces = 32u;
-const uint meshlet_header_words = 4u;
+const uint meshlet_max_faces = 32u, meshlet_header_words = 4u;
 // Batches cover at most this many meshlets: one task workgroup each.
 const uint batch_meshlets = 32u;
 
-const uint phase_early = 0u;
-const uint phase_late = 1u;
-const uint phase_transparent = 2u;
+const uint phase_early = 0u, phase_late = 1u, phase_transparent = 2u;
 
-const uint view_occlusion = 1u;
-const uint view_shadow = 2u;
+const uint view_occlusion = 1u, view_shadow = 2u;
 
 const uint instance_transparent = 1u;
 
@@ -145,33 +140,31 @@ bool directionPositive(uint direction) {
     return (direction & 1u) == 0u;
 }
 
+// The inward shading normal of a face direction, opposite its outward axis.
+vec3 directionInwardNormal(uint direction) {
+    vec3 normal = vec3(0.0);
+    normal[direction >> 1u] = directionPositive(direction) ? -1.0 : 1.0;
+    return normal;
+}
+
 uint directionEnd(Instance instance, uint direction) {
-    return (instance.direction_ends[direction >> 1u] >> (16u * (direction & 1u))) & 0xFFFFu;
+    return (instance.direction_ends[direction >> 1u] >> ((direction & 1u) << 4u)) & 0xFFFFu;
 }
 
-// The instance's header range [x, y) for one direction.
-uvec2 directionRange(Instance instance, uint direction) {
-    return uvec2(direction == 0u ? 0u : directionEnd(instance, direction - 1u), directionEnd(instance, direction));
+// Header info word: direction 0..2, face count-1 3..7, palette count-1 8..12.
+struct HeaderInfo {
+    uint direction;
+    uint face_count;
+    uint palette_count;
+};
+
+HeaderInfo headerInfo(uint info) {
+    return HeaderInfo(info & 7u, ((info >> 3u) & 31u) + 1u, ((info >> 8u) & 31u) + 1u);
 }
 
-uint headerDirection(uint info) {
-    return info & 7u;
-}
-
-uint headerFaceCount(uint info) {
-    return ((info >> 3u) & 31u) + 1u;
-}
-
-uint headerPaletteCount(uint info) {
-    return ((info >> 8u) & 31u) + 1u;
-}
-
-uvec3 boundsMin(uint bounds) {
-    return uvec3(bounds & 31u, (bounds >> 5u) & 31u, (bounds >> 10u) & 31u);
-}
-
-uvec3 boundsMax(uint bounds) {
-    return uvec3((bounds >> 15u) & 31u, (bounds >> 20u) & 31u, (bounds >> 25u) & 31u);
+void boundsRange(uint bounds, out uvec3 low, out uvec3 high) {
+    low = (uvec3(bounds) >> uvec3(0u, 5u, 10u)) & 31u;
+    high = (uvec3(bounds) >> uvec3(15u, 20u, 25u)) & 31u;
 }
 
 bool boxInFrustum(View view, vec3 box_min, vec3 box_max) {

@@ -29,7 +29,6 @@ pub fn build(b: *std.Build) void {
 
     const ShaderDef = struct {
         name: []const u8,
-        out: []const u8,
         src: []const u8,
         deps: []const []const u8 = &.{},
     };
@@ -38,17 +37,17 @@ pub fn build(b: *std.Build) void {
     const occlusion_glsl = "src/Renderer/vulkan/occlusion/occlusion.glsl";
     const shadow_glsl = "src/Renderer/vulkan/shadow/shadow.glsl";
     const shaders = [_]ShaderDef{
-        .{ .name = "chunk_task", .out = "chunk_task.spv", .src = "src/Renderer/vulkan/chunk_renderer/chunk.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
-        .{ .name = "chunk_mesh", .out = "chunk_mesh.spv", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
-        .{ .name = "instance_cull", .out = "instance_cull.spv", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
-        .{ .name = "list_finalize", .out = "list_finalize.spv", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
-        .{ .name = "frag", .out = "fragshader.spv", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
-        .{ .name = "trans_frag", .out = "transparent_frag.spv", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
-        .{ .name = "comp_vert", .out = "composite_vert.spv", .src = "src/Renderer/vulkan/composite_vert.vert" },
-        .{ .name = "comp_frag", .out = "composite_frag.spv", .src = "src/Renderer/vulkan/composite_frag.frag" },
-        .{ .name = "depth_pyramid", .out = "depth_pyramid.spv", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
-        .{ .name = "sky_vert", .out = "sky_vert.spv", .src = "src/Renderer/vulkan/sky/sky.vert" },
-        .{ .name = "sky_frag", .out = "sky_frag.spv", .src = "src/Renderer/vulkan/sky/sky.frag" },
+        .{ .name = "chunk_task", .src = "src/Renderer/vulkan/chunk_renderer/chunk.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "chunk_mesh", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
+        .{ .name = "instance_cull", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "list_finalize", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
+        .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
+        .{ .name = "trans_frag", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
+        .{ .name = "comp_vert", .src = "src/Renderer/vulkan/composite_vert.vert" },
+        .{ .name = "comp_frag", .src = "src/Renderer/vulkan/composite_frag.frag" },
+        .{ .name = "depth_pyramid", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
+        .{ .name = "sky_vert", .src = "src/Renderer/vulkan/sky/sky.vert" },
+        .{ .name = "sky_frag", .src = "src/Renderer/vulkan/sky/sky.frag" },
     };
 
     const sanitize_thread = sanitize != .None;
@@ -74,8 +73,7 @@ pub fn build(b: *std.Build) void {
         const cmd = b.addSystemCommand(&shader_base_cmd);
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/shadow"), .{ .prefix = "-I" });
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/occlusion"), .{ .prefix = "-I" });
-        cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/chunk_renderer"), .{ .prefix = "-I" });
-        const out = cmd.addOutputFileArg2(def.out, .{ .prefix = "-o" });
+        const out = cmd.addOutputFileArg2(def.name, .{ .prefix = "-o" });
         cmd.addFileArg2(b.path(def.src), .{});
         for (def.deps) |dep| cmd.addFileInput(b.path(dep));
         exe.root_module.addAnonymousImport(b.fmt("{s}_spv", .{def.name}), .{ .root_source_file = out });
@@ -153,6 +151,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addInstallArtifact(tests, .{}).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const bench = b.addTest(.{ .root_module = root_module, .use_llvm = use_llvm, .filters = &.{"benchmark mesh"} });
+    b.step("bench", "Run mesher benchmarks").dependOn(&b.addRunArtifact(bench).step);
 }
 
 /// Each kind builds `<kind>_generator`, installed as `<kind>.generator` and embedded as `<kind>_generator_bin`.
@@ -179,7 +180,7 @@ fn createDependencies(
     sanitize: ThreadSanitizeMode,
     tracy_enabled: bool,
 ) Deps {
-    const dep_rocksdb = b.dependency("rocksdb", .{
+    const rocksdb_mod = b.dependency("rocksdb", .{
         .enable_zstd = true,
         .enable_lz4 = true,
         .target = target,
@@ -189,8 +190,7 @@ fn createDependencies(
             .small => .small,
         },
         .sanitize_thread = sanitize == .Full,
-    });
-    const rocksdb_mod = dep_rocksdb.module("bindings");
+    }).module("bindings");
     rocksdb_mod.single_threaded = false;
 
     const obj_mod = b.dependency("obj", .{
@@ -198,11 +198,10 @@ fn createDependencies(
         .optimize = optimize,
     }).module("obj");
 
-    const tracy = b.dependency("tracy", .{
+    const tracy_mod = b.dependency("tracy", .{
         .target = target,
         .optimize = optimize,
-    });
-    const tracy_mod = tracy.module("tracy");
+    }).module("tracy");
     const tracy_defs: tracy_options.Defs = .{
         .TRACY_ENABLE = tracy_enabled,
         .TRACY_ON_DEMAND = true,
@@ -231,11 +230,8 @@ fn createDependencies(
     });
     const dvui_mod = dvui_dep.module("dvui");
 
-    const vulkan_headers = b.dependency("vulkan_headers", .{});
-    const registry = vulkan_headers.path("registry/vk.xml");
-    const vk_gen = b.dependency("vulkan", .{}).artifact("vulkan-zig-generator");
-    const vk_generate_cmd = b.addRunArtifact(vk_gen);
-    vk_generate_cmd.addFileArg(registry);
+    const vk_generate_cmd = b.addRunArtifact(b.dependency("vulkan", .{}).artifact("vulkan-zig-generator"));
+    vk_generate_cmd.addFileArg(b.dependency("vulkan_headers", .{}).path("registry/vk.xml"));
     const vulkan_zig_mod = b.addModule("vk", .{
         .root_source_file = vk_generate_cmd.addOutputFileArg("vk.zig"),
     });

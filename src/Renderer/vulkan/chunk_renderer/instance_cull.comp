@@ -3,51 +3,47 @@
 #include "meshlet.glsl"
 #include "occlusion.glsl"
 
-// Culls whole instances for one view and phase, then splits each survivor's visible
-// directions into batches of up to 32 meshlets for the task shader. Early: opaque
-// instances visible last frame. Late: everything still visible against this frame's
-// pyramid, opaque into the late list and transparent into the transparent list.
+// Culls whole instances for one view and phase, then splits each survivor's visible directions into batches of up to 32 meshlets for the task shader.
 
 layout(local_size_x = 64) in;
 
 // Appends the instance's batches for every direction in `direction_mask`.
-void emitBatches(View view, uint list_index, uint instance_index, Instance instance, uint direction_mask, uint flags) {
-    uint batch_total = 0u;
+void emitBatches(uint list_index, uint instance_index, Instance instance, uint direction_mask, uint flags) {
+    // Direction ranges are contiguous, so a running start walks them once for the total.
+    uint batch_total = 0u, start = 0u;
     for (uint direction = 0u; direction < 6u; direction++) {
-        if ((direction_mask & (1u << direction)) == 0u) continue;
-        uvec2 range = directionRange(instance, direction);
-        batch_total += (range.y - range.x + batch_meshlets - 1u) / batch_meshlets;
+        uint end = directionEnd(instance, direction);
+        if ((direction_mask & (1u << direction)) != 0u) batch_total += (end - start + batch_meshlets - 1u) / batch_meshlets;
+        start = end;
     }
     if (batch_total == 0u) return;
 
     ListBuffer lists = pc.globals.lists;
+    // Reserve the whole run up front so a dropped tail past `capacity` cannot reuse a slot.
     uint slot = atomicAdd(lists.items[list_index].count, batch_total);
     uint capacity = lists.items[list_index].capacity;
     uint base = lists.items[list_index].base;
     if (slot + batch_total > capacity) atomicAdd(pc.globals.stats.stats.batch_overflow, 1u);
 
     BatchBuffer batches = pc.globals.batches;
+    start = 0u;
     for (uint direction = 0u; direction < 6u; direction++) {
-        if ((direction_mask & (1u << direction)) == 0u) continue;
-        uvec2 range = directionRange(instance, direction);
-        for (uint first = range.x; first < range.y; first += batch_meshlets) {
-            if (slot >= capacity) return;
-            uint count = min(batch_meshlets, range.y - first);
-            batches.items[base + slot] = uvec2(instance_index, first | ((count - 1u) << batch_count_shift) | flags);
-            slot++;
-        }
+        uint end = directionEnd(instance, direction);
+        if ((direction_mask & (1u << direction)) != 0u)
+            for (uint first = start; first < end; first += batch_meshlets, slot++) {
+                if (slot >= capacity) return;
+                batches.items[base + slot] = uvec2(instance_index, first | ((min(batch_meshlets, end - first) - 1u) << batch_count_shift) | flags);
+            }
+        start = end;
     }
 }
 
-// Directions whose faces can face the camera: a +x face lies on a plane at least half a
-// block inside the box's min side, so the camera must be past that plane.
+// Directions whose faces can face the camera: a +x face lies half a block inside the min side.
 uint facingDirections(vec3 box_min, vec3 box_max, float scale) {
-    uint mask = 0u;
-    for (uint axis = 0u; axis < 3u; axis++) {
-        if (box_min[axis] + scale < 0.0) mask |= 1u << (axis * 2u);
-        if (box_max[axis] - scale > 0.0) mask |= 1u << (axis * 2u + 1u);
-    }
-    return mask;
+    // Axis a's bits are 2a (min side) and 2a+1 (max side). Compare every axis at once.
+    uvec3 low = uvec3(lessThan(box_min + vec3(scale), vec3(0.0)));
+    uvec3 high = uvec3(greaterThan(box_max - vec3(scale), vec3(0.0)));
+    return low.x | (low.y << 2u) | (low.z << 4u) | (high.x << 1u) | (high.y << 3u) | (high.z << 5u);
 }
 
 void main() {
@@ -57,13 +53,17 @@ void main() {
     if (instance.meshlet_count == 0u) return;
 
     View view = pc.globals.views[pc.view];
-    bool shadow = (view.flags & view_shadow) != 0u;
-    bool occlusion = (view.flags & view_occlusion) != 0u;
+    bool shadow = (view.flags & view_shadow) != 0u, occlusion = (view.flags & view_occlusion) != 0u;
     bool transparent = (instance.flags & instance_transparent) != 0u;
     float scale = instance.origin_scale.w;
     if ((shadow || pc.phase == phase_early) && transparent) return;
     // Chunks too small for a cascade's texels never reach its shadow map.
     if (shadow && scale * float(chunk_size) < view.eye.w) return;
+
+    // Shadow views keep no instance history, so every early pass tries every instance.
+    bool visible_last_frame = shadow || pc.globals.instance_visibility.words[instance_index] != 0u;
+    // The early pass emits only instances visible last frame, before the frustum test.
+    if (pc.phase == phase_early && occlusion && !visible_last_frame) return;
 
     // Faces sit on block faces, so the mesh spans [origin - 0.5, origin + 31.5] blocks.
     vec3 relative = instance.origin_scale.xyz - view.eye.xyz;
@@ -74,16 +74,12 @@ void main() {
         return;
     }
 
-    // Shadow views keep no instance history: every early pass tries every instance and
-    // the per-meshlet bits pick what to draw.
-    bool visible_last_frame = shadow || pc.globals.instance_visibility.words[instance_index] != 0u;
     uint directions = view.direction_mask;
     // Transparent volumes need their back faces: the OIT pass integrates entry minus exit.
     if (!shadow && !transparent) directions &= facingDirections(box_min, box_max, scale);
 
     if (pc.phase == phase_early) {
-        if (occlusion && !visible_last_frame) return;
-        emitBatches(view, view.early_list, instance_index, instance, directions, 0u);
+        emitBatches(view.early_list, instance_index, instance, directions, 0u);
         return;
     }
 
@@ -94,10 +90,12 @@ void main() {
         return;
     }
     if (transparent) {
-        emitBatches(view, view.transparent_list, instance_index, instance, directions, 0u);
+        emitBatches(view.transparent_list, instance_index, instance, directions, 0u);
         return;
     }
     // Without occlusion the early pass already drew every opaque meshlet.
     if (!occlusion) return;
-    emitBatches(view, view.late_list, instance_index, instance, directions, visible_last_frame ? batch_drawn_early : 0u);
+    // list_finalize marks a list that dropped batches, so a partial early pass cannot claim the mark.
+    bool drew_early = visible_last_frame && pc.globals.lists.items[view.early_list].pad0 == 0u;
+    emitBatches(view.late_list, instance_index, instance, directions, drew_early ? batch_drawn_early : 0u);
 }

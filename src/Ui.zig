@@ -14,7 +14,6 @@ const Game = @import("Game.zig");
 const Key = @import("Key.zig");
 const utils = @import("libs/utils.zig");
 const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
-const ShadowConfig = Csm.ShadowConfig;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const generator_loader = @import("world/generator_loader.zig");
@@ -94,7 +93,7 @@ worlds_path: []const u8,
 textures: Textures,
 ui_window: *dvui.Window,
 running: *std.atomic.Value(bool),
-config_section_states: std.AutoHashMap(u64, bool),
+config_section_states: std.AutoHashMap(usize, bool),
 new_game: NewGameState = .{},
 
 /// World awaiting deletion confirmation, owned by the Ui allocator.
@@ -108,10 +107,8 @@ world_list_dirty: bool = true,
 config_dirty: bool = false,
 
 menu_state: struct {
-    /// The full-screen page drawn over the game view. `.game` shows no page, and only
-    /// it takes gameplay input, since an open page covers the game view.
-    /// Settings carries whether a game is open behind it. The inventory carries the
-    /// slot the cursor picked up, so closing it drops the pick.
+    /// The full-screen page over the game view. Only `.game` takes gameplay input.
+    /// `.settings` carries whether a game is open, `.inventory` the picked-up slot.
     page: union(enum) { game, main, settings: bool, newgame, esc, inventory: ?GridSlot } = .main,
     /// Preferences live beside the page so navigation never resets them.
     debug_info: bool = true,
@@ -175,7 +172,7 @@ pub const Textures = struct {
         const missing_pixels: [4]u8 = .{ 255, 0, 255, 255 };
         var textures: Textures = .{
             .menu_background = menu_background,
-            .missing_item = try backend.textureCreate(@ptrCast(&missing_pixels), .{ .width = 1, .height = 1, .format = .rgba_32, .interpolation = .nearest }),
+            .missing_item = try backend.textureCreate(&missing_pixels, .{ .width = 1, .height = 1, .format = .rgba_32, .interpolation = .nearest }),
         };
         for (std.enums.values(Item.ItemType)) |item_type| {
             const filename = try allocator.print("{s}.png", .{@tagName(item_type)});
@@ -194,7 +191,7 @@ pub const Textures = struct {
     }
 
     fn createTexture(backend: dvui.Backend, image: zignal.Image(zignal.Rgba(u8)), interpolation: dvui.enums.TextureInterpolation) !dvui.Texture {
-        return backend.textureCreate(@ptrCast(image.asBytes().ptr), .{
+        return backend.textureCreate(image.asBytes().ptr, .{
             .width = @intCast(image.cols),
             .height = @intCast(image.rows),
             .format = .rgba_32,
@@ -539,9 +536,9 @@ fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, in_game: bo
     self.config_dirty = self.config_dirty or config_changed;
 }
 
-const settings_root_id: u64 = 0x73657474696e6773;
+const settings_root_id: usize = 0x73657474696e6773;
 
-fn settingsId(path: []const u8) u64 {
+fn settingsId(path: []const u8) usize {
     return configId(settings_root_id, path);
 }
 
@@ -552,21 +549,21 @@ const section_header_style: dvui.Options = .{
 };
 
 /// Draws a toggle header and returns whether its section draws open on this frame.
-fn sectionHeader(self: *Ui, id: u64, default_open: bool, style: dvui.Options, comptime fmt: []const u8, args: anytype) bool {
+fn sectionHeader(self: *Ui, id: usize, default_open: bool, style: dvui.Options, comptime fmt: []const u8, args: anytype) bool {
     const expanded = self.config_section_states.get(id) orelse default_open;
     var title_buffer: [300]u8 = undefined;
     const marker: []const u8 = if (expanded) "[-] " else "[+] ";
     const title = std.mem.print(&title_buffer, "{s}" ++ fmt, .{marker} ++ args) catch unreachable;
-    if (!dvui.button(@src(), title, .{}, style.override(.{ .expand = .horizontal, .id_extra = @intCast(id) }))) return expanded;
+    if (!dvui.button(@src(), title, .{}, style.override(.{ .expand = .horizontal, .id_extra = id }))) return expanded;
     self.config_section_states.put(id, !expanded) catch |err| std.log.warn("Ui: config section state store failed: {any}", .{err});
     return false;
 }
 
 /// Indented, framed container for a config section or array item.
-fn configBox(src: std.lang.SourceLocation, id: u64, color_fill: dvui.ColorOrGradient, padding: dvui.Rect) *dvui.BoxWidget {
+fn configBox(src: std.lang.SourceLocation, id: usize, color_fill: dvui.ColorOrGradient, padding: dvui.Rect) *dvui.BoxWidget {
     return dvui.box(src, .{ .dir = .vertical }, .{
         .expand = .horizontal,
-        .id_extra = @intCast(id),
+        .id_extra = id,
         .background = true,
         .color_fill = color_fill,
         .margin = .{ .x = 12, .w = 12 },
@@ -574,52 +571,52 @@ fn configBox(src: std.lang.SourceLocation, id: u64, color_fill: dvui.ColorOrGrad
     });
 }
 
-fn settingsSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8, id: u64, default_open: bool) ?*dvui.BoxWidget {
+fn settingsSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8, id: usize, default_open: bool) ?*dvui.BoxWidget {
     return self.collapsibleSection(src, label, id, default_open, 8);
 }
 
 /// Draws a toggle header and returns the open section's box, or null when collapsed.
-fn collapsibleSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8, id: u64, default_open: bool, padding_y: f32) ?*dvui.BoxWidget {
+fn collapsibleSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8, id: usize, default_open: bool, padding_y: f32) ?*dvui.BoxWidget {
     if (!self.sectionHeader(id, default_open, section_header_style, "{s}", .{label})) return null;
     return configBox(src, id, solid(24, 40, 28, 255), .{ .x = 16, .w = 16, .y = padding_y, .h = padding_y });
 }
 
-fn configSliderInt(name: []const u8, value: anytype, spec: generator_api.Spec, min: f64, max: f64, id: u64) void {
+fn configSliderInt(name: []const u8, value: anytype, spec: generator_api.Spec, min: f64, max: f64, id: usize) void {
     var float_value: f32 = @floatFromInt(value.*);
     if (!configSlider(name, &float_value, spec, min, max, id)) return;
     if (@typeInfo(@TypeOf(value.*)).int.signedness == .unsigned and float_value < 0) return;
     value.* = @intFromFloat(float_value);
 }
 
-fn settingsInterval(name: []const u8, value: *u64, id: u64) void {
+fn settingsInterval(name: []const u8, value: *u64, id: usize) void {
     configTextNumber(u64, name, value, id);
     value.* = @max(value.*, 1);
 }
 
-fn settingsCheckbox(label: []const u8, value: *bool, id: u64) void {
+fn settingsCheckbox(label: []const u8, value: *bool, id: usize) void {
     const row = configRow(label, id);
     defer row.deinit();
-    _ = dvui.checkbox(@src(), value, "", .{ .id_extra = @intCast(configId(id, "value")) });
+    _ = dvui.checkbox(@src(), value, "", .{ .id_extra = configId(id, "value") });
 }
 
-fn settingsEnum(label: []const u8, comptime T: type, value: *T, id: u64) void {
+fn settingsEnum(label: []const u8, comptime T: type, value: *T, id: usize) void {
     const row = configRow(label, id);
     defer row.deinit();
     _ = dvui.dropdownEnum(@src(), T, .{ .choice = value }, .{ .null_selectable = false }, .{
-        .id_extra = @intCast(configId(id, "value")),
+        .id_extra = configId(id, "value"),
         .expand = .horizontal,
     });
 }
 
-fn settingsSubheading(label: []const u8, id: u64) void {
+fn settingsSubheading(label: []const u8, id: usize) void {
     dvui.labelNoFmt(@src(), label, .{}, .{
-        .id_extra = @intCast(id),
+        .id_extra = id,
         .font = .{ .size = 16 },
         .padding = .{ .y = 8, .h = 2 },
     });
 }
 
-fn settingsComponents(label: []const u8, names: []const []const u8, values: []f32, min: f64, max: f64, id: u64) void {
+fn settingsComponents(label: []const u8, names: []const []const u8, values: []f32, min: f64, max: f64, id: usize) void {
     for (values, names) |*value, name| {
         var label_buffer: [96]u8 = undefined;
         const component_label = std.mem.print(&label_buffer, "{s} {s}", .{ label, name }) catch unreachable;
@@ -627,18 +624,17 @@ fn settingsComponents(label: []const u8, names: []const []const u8, values: []f3
     }
 }
 
-fn settingsColor(label: []const u8, color: *[4]f32, id: u64) void {
+fn settingsColor(label: []const u8, color: *[4]f32, id: usize) void {
     settingsComponents(label, &.{ "Red", "Green", "Blue", "Alpha" }, color, 0, 1, id);
 }
 
-fn settingsVector(label: []const u8, vector: *[4]f32, id: u64) void {
+fn settingsVector(label: []const u8, vector: *[4]f32, id: usize) void {
     settingsComponents(label, &.{ "X", "Y", "Z" }, vector[0..3], -1, 1, id);
 }
 
-/// Draws one widget per `.{ label, field }` row, picked by the type of `target.field`.
-/// Number rows add `min, max` and draw a slider. Arrays draw as colors. Each row's id is
-/// `configId(parent_id, prefix ++ field)`.
-fn drawFields(target: anytype, parent_id: u64, comptime prefix: []const u8, comptime rows: anytype) void {
+/// Draws one widget per `.{ label, field }` row, picked by the field's type. Number rows
+/// add `min, max`. Each row's id is `configId(parent_id, prefix ++ field)`.
+fn drawFields(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
     inline for (rows) |row| {
         const value = &@field(target, row[1]);
         const id = configId(parent_id, prefix ++ row[1]);
@@ -653,7 +649,7 @@ fn drawFields(target: anytype, parent_id: u64, comptime prefix: []const u8, comp
     }
 }
 
-fn drawAdvancedSkySettings(sky: *SkyConfig, root_id: u64) void {
+fn drawAdvancedSkySettings(sky: *SkyConfig, root_id: usize) void {
     settingsSubheading("Sky Colors", configId(root_id, "colors"));
     drawFields(sky, root_id, "", .{
         .{ "Sun Color", "sun_color" },
@@ -686,7 +682,7 @@ fn drawAdvancedSkySettings(sky: *SkyConfig, root_id: u64) void {
     drawFields(sky, root_id, "", .{.{ "Star Pattern Seed", "star_seed", 0, 1000 }});
 }
 
-fn drawAdvancedShadowSettings(shadow: *ShadowConfig, root_id: u64) void {
+fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
     settingsSubheading("Cascade Distribution", configId(root_id, "distribution"));
     drawFields(shadow, root_id, "", .{
         .{ "Depth Format", "depth_format" },
@@ -696,8 +692,8 @@ fn drawAdvancedShadowSettings(shadow: *ShadowConfig, root_id: u64) void {
 
     settingsSubheading("Tile Cache", configId(root_id, "tiles"));
     drawFields(shadow, root_id, "", .{
-        .{ "Tile Size (texels)", "shadow_tile_size", 64, 2048 },
-        .{ "Redraw Budget (ms)", "shadow_budget_ms", 0.1, 16 },
+        .{ "Tile Size (texels)", "shadow_tile_size", min_shadow_tile_size, 2048 },
+        .{ "Redraw Budget (ms)", "shadow_budget_ms", min_shadow_budget_ms, 16 },
     });
 
     settingsSubheading("Sun Tracking", configId(root_id, "relatch"));
@@ -945,7 +941,7 @@ fn bindingRow(self: *Ui, action: Key.Action, uses: *const ButtonUses) bool {
     for (std.enums.values(Key.Binding.Which)) |which| {
         changed = self.bindingSlot(.{ .action = action, .which = which }, binding.slot(which), uses, configId(id, @tagName(which))) or changed;
     }
-    if (dvui.button(@src(), "Reset", .{}, .{ .id_extra = @intCast(configId(id, "reset")), .gravity_y = 0.5 })) {
+    if (dvui.button(@src(), "Reset", .{}, .{ .id_extra = configId(id, "reset"), .gravity_y = 0.5 })) {
         binding.* = Key.Keymap.get(.{}, action);
         changed = true;
     }
@@ -953,19 +949,19 @@ fn bindingRow(self: *Ui, action: Key.Action, uses: *const ButtonUses) bool {
 }
 
 /// Draws a slot button that waits for a press when clicked, plus its clear button. Returns true when the user clears the slot.
-fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?wio.Button, uses: *const ButtonUses, id: u64) bool {
-    const column = dvui.box(@src(), .{ .dir = .horizontal }, .{ .id_extra = @intCast(id), .min_size_content = .width(binding_column_width), .gravity_y = 0.5 });
+fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?wio.Button, uses: *const ButtonUses, id: usize) bool {
+    const column = dvui.box(@src(), .{ .dir = .horizontal }, .{ .id_extra = id, .min_size_content = .width(binding_column_width), .gravity_y = 0.5 });
     defer column.deinit();
     var name_buffer: [64]u8 = undefined;
     const text = if (std.meta.eql(self.key_capture, slot)) "Press a key..." else if (button.*) |bound| titleCase(@tagName(bound), &name_buffer) else "Unbound";
     const conflict = if (button.*) |bound| uses.get(bound) > 1 else false;
     if (dvui.button(@src(), text, .{}, .{
-        .id_extra = @intCast(id),
+        .id_extra = id,
         .expand = .horizontal,
         .gravity_y = 0.5,
         .color_fill = if (conflict) .red else null,
     })) self.key_capture = slot;
-    if (!dvui.button(@src(), "x", .{}, .{ .id_extra = @intCast(configId(id, "clear")), .gravity_y = 0.5 })) return false;
+    if (!dvui.button(@src(), "x", .{}, .{ .id_extra = configId(id, "clear"), .gravity_y = 0.5 })) return false;
     button.* = null;
     return true;
 }
@@ -1033,23 +1029,21 @@ fn drawRenderSettings(self: *Ui, allocator: std.mem.Allocator, options: *Game.Op
     }
 }
 
-const min_shadow_tile_size = 16;
-/// Keeps the redraw budget positive; the renderer always draws one due tile anyway.
-const min_shadow_budget_ms = 0.01;
+const min_shadow_tile_size = 64;
+/// Keeps the redraw budget positive, since the renderer draws one due tile anyway.
+const min_shadow_budget_ms = 0.1;
 
 fn normalizeSettings(options: *Game.Options) void {
     const render_options = &options.render_options;
     options.lowest_level = std.math.clamp(options.lowest_level, -8, 24);
-    options.highest_level = @max(std.math.clamp(options.highest_level, 1, 24), options.lowest_level);
+    options.highest_level = @max(std.math.clamp(options.highest_level, 0, 24), options.lowest_level);
     options.lod_overlap = std.math.clamp(options.lod_overlap, -4, 8);
     const shadow = &render_options.shadow;
     shadow.lowest_shadow_level = std.math.clamp(shadow.lowest_shadow_level, -4, 24);
     shadow.cascade_count = std.math.clamp(shadow.cascade_count, 1, Csm.max_cascades);
     shadow.shadow_tile_size = @max(shadow.shadow_tile_size, min_shadow_tile_size);
     shadow.shadow_budget_ms = @max(shadow.shadow_budget_ms, min_shadow_budget_ms);
-    shadow.relatch_min_frames = @max(shadow.relatch_min_frames, 1);
-    shadow.relatch_max_frames = @max(shadow.relatch_max_frames, shadow.relatch_min_frames);
-    shadow.relatch_lambda = std.math.clamp(shadow.relatch_lambda, 0, 1);
+    // Csm.relatchIntervals sanitizes the relatch trio, its only reader.
     render_options.sky.star_brightness_min = std.math.clamp(render_options.sky.star_brightness_min, 0, 1);
     render_options.sky.star_brightness_max = @max(std.math.clamp(render_options.sky.star_brightness_max, 0, 1), render_options.sky.star_brightness_min);
 }
@@ -1073,9 +1067,8 @@ fn bottomColumn() *dvui.BoxWidget {
     return dvui.box(@src(), .{ .dir = .vertical }, .{ .gravity_x = 0.5, .gravity_y = 1.0, .margin = .{ .y = 12 } });
 }
 
-/// The main grid right above the hotbar, over a dimmed game view. Clicking a slot
-/// picks it up and clicking another moves it there (see `Item.moveStack`), across
-/// both grids. `held` only names the slot, so closing the page can never lose an item.
+/// The main grid above the hotbar, over a dimmed game view. Clicking moves a stack
+/// between grids (`Item.moveStack`). `held` names a slot, so closing loses nothing.
 fn inventoryMenu(self: *Ui, held: *?GridSlot) void {
     {
         const backdrop = dvui.overlay(@src(), .{ .expand = .both, .background = true, .color_fill = solid(0, 0, 0, 120) });
@@ -1125,7 +1118,7 @@ fn gridPanel(self: *Ui, grid: EntityTypes.Player.Grid, held: ?*?GridSlot) void {
             }
             const item = self.gridSlot(here).* orelse continue;
             self.itemIcon(item);
-            // Like Minecraft, names only show on the open page while the cursor is empty.
+            // Like Minecraft, names only appear on the open page while the cursor is empty.
             if (held) |pick| if (pick.* == null) itemTooltip(slot.data(), item.item_type);
         }
     }
@@ -1142,7 +1135,7 @@ fn itemTooltip(slot: *const dvui.WidgetData, item_type: Item.ItemType) void {
     dvui.tooltip(@src(), .{ .active_rect = slot.borderRectScale().r, .delay = 0 }, "{s}", .{name}, .{});
 }
 
-/// Display name from an item tag. Each snake_case or PascalCase word starts
+/// Name shown for an item tag. Each snake_case or PascalCase word starts
 /// uppercase, and a space goes between words ("fine_grass" -> "Fine Grass", "PlaceRod" -> "Place Rod").
 fn itemName(comptime tag: []const u8) []const u8 {
     var name: []const u8 = "";
@@ -1323,13 +1316,13 @@ fn saveGeneratorConfig(self: *Ui, allocator: std.mem.Allocator, io: std.Io, game
     try generator.saveConfig(allocator, io, config_dir, config);
 }
 
-const newgame_spawn_id: u64 = 0x7370776e6366673f;
+const newgame_spawn_id: usize = 0x7370776e6366673f;
 
-fn newgameSpawnId(path: []const u8) u64 {
+fn newgameSpawnId(path: []const u8) usize {
     return configId(newgame_spawn_id, path);
 }
 
-fn spawnFloatRow(label: []const u8, value: f64, id: u64) f64 {
+fn spawnFloatRow(label: []const u8, value: f64, id: usize) f64 {
     var as_f32: f32 = @floatCast(value);
     configTextNumber(f32, label, &as_f32, id);
     return as_f32;
@@ -1514,7 +1507,7 @@ fn deleteWorldDialog(self: *Ui, io: std.Io, allocator: std.mem.Allocator, name: 
     if (!canceled and dvui.button(@src(), "Delete", .{}, .{ .margin = .all(8), .color_fill = .red })) {
         self.delete_world_name = null;
         defer allocator.free(name);
-        // A failed delete can leave a stale entry, so refresh the list on every path.
+        // A failed removal can leave a stale entry, so refresh the list on every path.
         self.world_list_dirty = true;
         var worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{});
         defer worlds_folder.close(io);
@@ -1573,17 +1566,17 @@ fn drawConfigTree(self: *Ui, allocator: std.mem.Allocator, tree: *generator_api.
     drawParams(self, allocator, &tree.params, config_root_id);
 }
 
-const config_root_id: u64 = 0x7465727261696e;
+const config_root_id: usize = 0x7465727261696e;
 
-fn configId(parent_id: u64, name: []const u8) u64 {
-    return std.hash.Wyhash.hash(parent_id, name);
+fn configId(parent_id: usize, name: []const u8) usize {
+    return @intCast(std.hash.Wyhash.hash(parent_id, name));
 }
 
-fn configIndexId(parent_id: u64, index: usize) u64 {
-    return std.hash.Wyhash.hash(parent_id, std.mem.asBytes(&index));
+fn configIndexId(parent_id: usize, index: usize) usize {
+    return @intCast(std.hash.Wyhash.hash(parent_id, std.mem.asBytes(&index)));
 }
 
-fn drawParams(self: *Ui, allocator: std.mem.Allocator, params: *[]generator_api.Param, parent_id: u64) void {
+fn drawParams(self: *Ui, allocator: std.mem.Allocator, params: *[]generator_api.Param, parent_id: usize) void {
     for (params.*) |*param| drawParam(self, allocator, param, configId(parent_id, param.name));
 }
 
@@ -1597,7 +1590,7 @@ fn paramVisible(param: *const generator_api.Param) bool {
     };
 }
 
-fn drawParam(self: *Ui, allocator: std.mem.Allocator, param: *generator_api.Param, id: u64) void {
+fn drawParam(self: *Ui, allocator: std.mem.Allocator, param: *generator_api.Param, id: usize) void {
     if (!paramVisible(param)) return;
 
     var label_buffer: [256]u8 = undefined;
@@ -1613,20 +1606,20 @@ fn drawParam(self: *Ui, allocator: std.mem.Allocator, param: *generator_api.Para
         .i32 => configSliderInt(label, &param.value.i32, param.spec, -100, 100, id),
         .u32 => configSliderInt(label, &param.value.u32, param.spec, 0, 100, id),
         .u64 => configTextNumber(u64, label, &param.value.u64, id),
-        .bool => _ = dvui.checkbox(@src(), &param.value.bool, label, .{ .id_extra = @intCast(id) }),
+        .bool => _ = dvui.checkbox(@src(), &param.value.bool, label, .{ .id_extra = id }),
         .string => configTextString(allocator, label, &param.value.string, id),
         .choice => configChoiceDropdown(label, param.spec, &param.value.choice, id),
     }
     if (param.spec.description.len == 0) return;
     dvui.labelNoFmt(@src(), param.spec.description, .{}, .{
-        .id_extra = @intCast(id),
+        .id_extra = id,
         .color_fill = solid(160, 180, 160, 255),
         .font = .{ .size = 11 },
         .padding = .{ .x = 8, .w = 8 },
     });
 }
 
-fn drawArray(self: *Ui, allocator: std.mem.Allocator, name: []const u8, array: *generator_api.Array, id: u64) void {
+fn drawArray(self: *Ui, allocator: std.mem.Allocator, name: []const u8, array: *generator_api.Array, id: usize) void {
     if (!self.sectionHeader(id, true, section_header_style, "{s} ({d})", .{ name, array.items.len })) return;
 
     const contents = configBox(@src(), configId(id, "contents"), solid(16, 24, 16, 255), .{ .x = 8, .w = 8, .y = 4, .h = 4 });
@@ -1643,13 +1636,13 @@ fn drawArray(self: *Ui, allocator: std.mem.Allocator, name: []const u8, array: *
         const item_box = configBox(@src(), configId(item_id, "contents"), solid(24, 40, 28, 255), .{ .x = 12, .w = 12, .y = 4, .h = 4 });
         defer item_box.deinit();
         if (item.value == .group) drawParams(self, allocator, &item.value.group.params, item_id);
-        if (dvui.button(@src(), "Remove", .{}, .{ .id_extra = @intCast(configId(item_id, "remove")) })) {
+        if (dvui.button(@src(), "Remove", .{}, .{ .id_extra = configId(item_id, "remove") })) {
             generator_api.arrayRemove(allocator, array, i);
             break;
         }
     }
 
-    if (dvui.button(@src(), "Add item", .{}, .{ .id_extra = @intCast(configId(id, "add")), .margin = .{ .y = 6 } })) generator_api.arrayAdd(allocator, array) catch |err| std.log.warn("Ui: adding array item failed: {any}", .{err});
+    if (dvui.button(@src(), "Add item", .{}, .{ .id_extra = configId(id, "add"), .margin = .{ .y = 6 } })) generator_api.arrayAdd(allocator, array) catch |err| std.log.warn("Ui: adding array item failed: {any}", .{err});
 }
 
 /// Writes `source` with underscores as spaces and each word capitalized, truncated to `buffer`.
@@ -1667,32 +1660,32 @@ fn defaultSectionExpanded(name: []const u8) bool {
 }
 
 /// Horizontal row with the fixed-width label every config widget shares.
-fn configRow(name: []const u8, id: u64) *dvui.BoxWidget {
-    const row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .id_extra = @intCast(configId(id, "row")), .padding = .{ .y = 3, .h = 3 } });
-    dvui.labelNoFmt(@src(), name, .{}, .{ .id_extra = @intCast(id), .min_size_content = .width(240), .gravity_y = 0.5 });
+fn configRow(name: []const u8, id: usize) *dvui.BoxWidget {
+    const row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .id_extra = configId(id, "row"), .padding = .{ .y = 3, .h = 3 } });
+    dvui.labelNoFmt(@src(), name, .{}, .{ .id_extra = id, .min_size_content = .width(240), .gravity_y = 0.5 });
     return row;
 }
 
-fn configSlider(name: []const u8, value: *f32, spec: generator_api.Spec, default_min: f64, default_max: f64, id: u64) bool {
+fn configSlider(name: []const u8, value: *f32, spec: generator_api.Spec, default_min: f64, default_max: f64, id: usize) bool {
     const row = configRow(name, id);
     defer row.deinit();
     const min: f32 = @floatCast(spec.min orelse default_min);
     const max: f32 = @floatCast(spec.max orelse default_max);
     const step: ?f32 = if (spec.step) |s| @floatCast(s) else null;
-    return dvui.sliderEntry(@src(), null, .{ .value = value, .min = min, .max = max, .interval = step }, .{ .id_extra = @intCast(id), .expand = .horizontal });
+    return dvui.sliderEntry(@src(), null, .{ .value = value, .min = min, .max = max, .interval = step }, .{ .id_extra = id, .expand = .horizontal });
 }
 
 /// Draws a labeled text entry over `buffer` and returns the text the user typed.
-fn configTextRow(name: []const u8, buffer: []u8, id: u64) []u8 {
+fn configTextRow(name: []const u8, buffer: []u8, id: usize) []u8 {
     const row = configRow(name, id);
     defer row.deinit();
-    var widget = dvui.textEntry(@src(), .{ .text = .{ .buffer = buffer }, .placeholder = name }, .{ .id_extra = @intCast(id), .expand = .horizontal });
+    var widget = dvui.textEntry(@src(), .{ .text = .{ .buffer = buffer }, .placeholder = name }, .{ .id_extra = id, .expand = .horizontal });
     defer widget.deinit();
     return widget.textGet();
 }
 
 /// Numeric text field that writes `value` only when the text parses within range.
-fn configTextNumber(comptime T: type, name: []const u8, value: *T, id: u64) void {
+fn configTextNumber(comptime T: type, name: []const u8, value: *T, id: usize) void {
     const row = configRow(name, id);
     defer row.deinit();
     // Finite bounds reject overflowing float input such as "1e99".
@@ -1702,10 +1695,10 @@ fn configTextNumber(comptime T: type, name: []const u8, value: *T, id: u64) void
         .placeholder = name,
         .min = if (is_float) -std.math.floatMax(T) else null,
         .max = if (is_float) std.math.floatMax(T) else null,
-    }, .{ .id_extra = @intCast(id), .expand = .horizontal });
+    }, .{ .id_extra = id, .expand = .horizontal });
 }
 
-fn configTextString(allocator: std.mem.Allocator, name: []const u8, value: *[]const u8, id: u64) void {
+fn configTextString(allocator: std.mem.Allocator, name: []const u8, value: *[]const u8, id: usize) void {
     var buffer: [256]u8 = undefined;
     const cur_len = @min(value.len, buffer.len - 1);
     @memcpy(buffer[0..cur_len], value.*[0..cur_len]);
@@ -1717,11 +1710,11 @@ fn configTextString(allocator: std.mem.Allocator, name: []const u8, value: *[]co
     value.* = new_value;
 }
 
-fn configChoiceDropdown(name: []const u8, spec: generator_api.Spec, choice: *usize, id: u64) void {
+fn configChoiceDropdown(name: []const u8, spec: generator_api.Spec, choice: *usize, id: usize) void {
     const row = configRow(name, id);
     defer row.deinit();
     if (choice.* >= spec.entries.len and spec.entries.len > 0) choice.* = 0;
-    _ = dvui.dropdown(@src(), spec.entries, .{ .choice = choice }, .{}, .{ .id_extra = @intCast(id), .expand = .horizontal });
+    _ = dvui.dropdown(@src(), spec.entries, .{ .choice = choice }, .{}, .{ .id_extra = id, .expand = .horizontal });
 }
 
 test {
