@@ -9,6 +9,17 @@ pub const max_cascades = 31;
 pub const max_tiles_per_side = 16;
 /// A window must be wider than the drift band it moves by (`recenter_tiles` each way).
 pub const min_tiles_per_side = 2;
+/// Bounds of the shadow map side the settings allow.
+pub const min_map_size = 512;
+pub const max_map_size = 8192;
+pub const min_tile_size = 64;
+/// Keeps the redraw budget positive, since the renderer draws one due tile anyway.
+pub const min_budget_ms = 0.1;
+/// Memory the depth array may take. Over it, the settings trim the cascade count instead of
+/// letting the allocation fail. The default 4096 map with 12 cascades needs 832 MiB.
+pub const max_image_bytes = 1 << 30;
+/// Bytes per texel of the widest depth format `pickDepthFormat` may fall back to.
+const max_texel_bytes = 4;
 
 pub const Vec3f = @Vector(3, f32);
 pub const Vec3d = @Vector(3, f64);
@@ -81,6 +92,13 @@ pub const ShadowConfig = struct {
 
     pub fn cascadeCount(self: ShadowConfig) u32 {
         return @min(self.cascade_count, max_cascades);
+    }
+
+    /// The most cascades whose layers, plus the re-latch spare, fit `max_image_bytes`, at least one.
+    pub fn maxCascadesInBudget(self: ShadowConfig) u32 {
+        const map_texels: u64 = @max(self.tileGrid().map_texels, 1);
+        const layers = max_image_bytes / (map_texels * map_texels * max_texel_bytes);
+        return @intCast(std.math.clamp(layers -| 1, 1, max_cascades));
     }
 };
 
@@ -232,7 +250,8 @@ pub fn tileWorldSize(split_radius: f32, tiles_per_side: u32) f64 {
 
 /// The camera's position in tile units along the two window axes (depth is not needed).
 pub fn cameraTile(basis: LightBasis, view_pos: Vec3d, tile_world: f64) [2]f64 {
-    return .{ dot3d(view_pos, @floatCast(basis.right)) / tile_world, dot3d(view_pos, @floatCast(basis.up)) / tile_world };
+    const light = basis.project(view_pos);
+    return .{ light[0] / tile_world, light[1] / tile_world };
 }
 
 /// The window's first tile that centers it on the camera tile. Subtracting the half count as a float is exact for odd counts.
@@ -525,6 +544,13 @@ test "tileGrid sanitizes to whole power-of-two tiles" {
     // 3000 / 256 = 11 tiles rounds down to 8, so the map trims to 8 * 375.
     try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 375, .map_texels = 3000 }, (ShadowConfig{ .shadow_map_size = 3000, .shadow_tile_size = 256 }).tileGrid());
     try testing.expectEqual(@as(u32, max_tiles_per_side), (ShadowConfig{ .shadow_map_size = 8192, .shadow_tile_size = 64 }).tileGrid().tiles_per_side);
+}
+
+test "maxCascadesInBudget keeps the defaults and trims the largest map" {
+    const defaults: ShadowConfig = .{};
+    try testing.expect(defaults.maxCascadesInBudget() >= defaults.cascade_count);
+    // 8192² texels × 4 bytes is 256 MiB per layer: four layers, one of them the spare.
+    try testing.expectEqual(@as(u32, 3), (ShadowConfig{ .shadow_map_size = max_map_size }).maxCascadesInBudget());
 }
 
 test "sunDayFromSunDir mirrors the shader gate" {

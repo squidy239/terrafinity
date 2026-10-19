@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const tracy = @import("tracy");
 
@@ -43,15 +44,33 @@ pub const Generator = struct {
     pub const Params = struct {
         /// The host fills a null seed before create. Every noise seed derives from it.
         seed: ?u64 = null,
-        terrain_noise: Noise.Noise(f32),
-        terrain_noise2: Noise.Noise(f32),
-        cave_noise: Noise.Noise(f32),
-        terrain_min: i32,
-        terrain_max: i32,
-        caveness: f32,
-        scale: f32,
-        caves: bool,
-        trees: bool,
+        terrain_noise: Noise.Noise(f32) = .{
+            .seed = 0,
+            .noise_type = .perlin,
+            .frequency = 0.00008,
+            .fractal_type = .none,
+            .octaves = 1,
+        },
+        terrain_noise2: Noise.Noise(f32) = .{
+            .seed = -2735234,
+            .noise_type = .perlin,
+            .frequency = 0.0002,
+            .fractal_type = .ridged,
+            .octaves = 12,
+        },
+        cave_noise: Noise.Noise(f32) = .{
+            .seed = 0,
+            .noise_type = .simplex_smooth,
+            .fractal_type = .none,
+            .frequency = 0.009,
+            .octaves = 1,
+        },
+        terrain_min: i32 = -512,
+        terrain_max: i32 = 512,
+        caveness: f32 = 0.4,
+        scale: f32 = 1.0,
+        caves: bool = false,
+        trees: bool = true,
 
         fn setSeeds(self: *Params, seed: u64) void {
             self.terrain_noise.seed ^= @bitCast(std.hash.Murmur2_32.hashUint64(seed +% 1));
@@ -59,35 +78,7 @@ pub const Generator = struct {
             self.cave_noise.seed ^= @bitCast(std.hash.Murmur2_32.hashUint64(seed +% 3));
         }
 
-        pub const default: Params = .{
-            .terrain_noise = Noise.Noise(f32){
-                .seed = 0,
-                .noise_type = .perlin,
-                .frequency = 0.00008,
-                .fractal_type = .none,
-                .octaves = 1,
-            },
-            .cave_noise = Noise.Noise(f32){
-                .seed = 0,
-                .noise_type = .simplex_smooth,
-                .fractal_type = .none,
-                .frequency = 0.009,
-                .octaves = 1,
-            },
-            .terrain_noise2 = Noise.Noise(f32){
-                .seed = -2735234,
-                .noise_type = .perlin,
-                .frequency = 0.0002,
-                .fractal_type = .ridged,
-                .octaves = 12,
-            },
-            .terrain_min = -512,
-            .terrain_max = 512,
-            .caveness = 0.4,
-            .caves = false,
-            .trees = true,
-            .scale = 1.0,
-        };
+        pub const default: Params = .{};
     };
 
     pub fn init(allocator: std.mem.Allocator, max_cache_bytes: usize, params: Params, seed: u64) !Generator {
@@ -417,7 +408,8 @@ pub const generator_api_vtable: generator_api.GeneratorApi = .{
 };
 
 comptime {
-    @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
+    // Test binaries link several generators, so only non-test builds export the shared symbol.
+    if (!builtin.is_test) @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
 }
 
 test "proposeSpawn is deterministic and plausible" {

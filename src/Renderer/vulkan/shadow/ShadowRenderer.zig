@@ -62,6 +62,7 @@ pub const ShadowParams = extern struct {
 comptime {
     if (@sizeOf(CascadeParams) != 112) @compileError("CascadeParams size mismatch with shadow.glsl");
     if (@offsetOf(CascadeParams, "valid") != 80) @compileError("CascadeParams.valid offset mismatch with shadow.glsl");
+    if (max_tiles > @bitSizeOf(@FieldType(CascadeParams, "valid"))) @compileError("CascadeParams.valid cannot hold every tile of the largest grid");
     if (@offsetOf(ShadowParams, "cascade_count") != 112 * Csm.max_cascades) @compileError("ShadowParams.cascade_count offset mismatch with shadow.glsl");
     if (@sizeOf(ShadowParams) != 112 * Csm.max_cascades + 48) @compileError("ShadowParams size mismatch with shadow.glsl");
 }
@@ -154,6 +155,9 @@ image_grid: ?Csm.TileGrid = null,
 /// Bumped on depth format or bias change, so the chunk renderer rebuilds its shadow pipeline.
 pipeline_version: u32 = 0,
 config_applied: Csm.ShadowConfig = .{},
+/// The config whose image last failed to allocate. `recreate` skips it until the config
+/// changes, so a failed allocation does not stall and retry every frame.
+config_failed: ?Csm.ShadowConfig = null,
 
 compare_sampler: vk.Sampler = .null_handle,
 param_buffers: [VulkanContext.max_frames_in_flight][]align(16) u8 = @splat(&.{}),
@@ -227,6 +231,8 @@ pub fn deinit(self: *ShadowRenderer) void {
 pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_recreate" });
     defer zone.end();
+    if (self.config_failed) |failed| if (std.meta.eql(failed, config)) return;
+    self.config_failed = null;
     const want_image = config.enabled and config.cascadeCount() > 0 and config.shadow_map_size > 0;
     const grid = config.tileGrid();
     const applied = self.config_applied;
@@ -242,8 +248,9 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
         applied.min_chunk_texels != config.min_chunk_texels or
         applied.lowest_shadow_level != config.lowest_shadow_level;
     if (!pipeline_same) self.pipeline_version +%= 1;
-    // Waits before taking the config, so a failed wait keeps `image_grid` true to it.
-    if (!image_same) try self.vk_ctx.waitSubmittedFrames();
+    // Waits before taking the config, so a failed wait keeps `image_grid` true to it. A version
+    // bump also needs the wait: the next recording destroys the shadow pipeline it retires.
+    if (!image_same or !pipeline_same) try self.vk_ctx.waitSubmittedFrames();
     self.config_applied = config;
     if (image_same) {
         if (raster_changed) self.markValidTilesDirty();
@@ -256,7 +263,10 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
     self.pipeline_version +%= 1;
     if (!want_image) return;
 
-    errdefer self.destroyShadowImage();
+    errdefer {
+        self.destroyShadowImage();
+        self.config_failed = config;
+    }
     try self.createShadowImage(io, grid.map_texels, config.cascadeCount() + 1);
     self.tile_pyramid = try self.pyramid.createMips(io, .{ .width = grid.tile_texels, .height = grid.tile_texels }, .max);
     self.image_grid = grid;
@@ -583,7 +593,7 @@ fn scheduleTiles(self: *ShadowRenderer, config: Csm.ShadowConfig, grid: Grid, vi
 
     var spent_ms: f32 = 0;
     for (candidates.drainDescending()) |candidate| {
-        // Recording a tile (two full-instance culls, a pyramid build, barriers) costs CPU time
+        // Recording a tile (a late full-instance cull, a pyramid build, barriers) costs CPU time
         // the GPU timestamp cannot see, so the estimate floors here. Without the floor a burst
         // of dirtied tiles draws ~budget/initial-cost tiles and spikes the frame on the CPU.
         const tile_cost_ms = @max(self.tile_cost_ms[candidate.cascade], min_tile_cost_ms);
@@ -633,9 +643,7 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, vi
             .flags = .{ .occlusion = false, .shadow = true },
             .direction_mask = Csm.sunFacingDirections(state.basis.forward),
             .visibility_bit = 1 + candidate.cascade,
-            .early_list = 0,
-            .late_list = 0,
-            .transparent_list = 0,
+            .lists = @splat(0),
         },
     };
 }
@@ -745,7 +753,6 @@ pub fn recordTilePyramid(self: *ShadowRenderer, cmd: vk.CommandBuffer, tile_slot
         .view = self.layer_views[tile.layer],
         .layout = .shader_read_only_optimal,
         .offset = .{ @intCast(area.offset.x), @intCast(area.offset.y) },
-        .extent = area.extent,
         .reduce = .max,
     });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(self.image, range, .shader_read_only_optimal, .depth_stencil_attachment_optimal, .{ .compute_shader = true }, .{ .shader_read = true }, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true }))[0..1]);

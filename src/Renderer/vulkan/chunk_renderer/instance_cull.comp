@@ -3,7 +3,7 @@
 #include "meshlet.glsl"
 #include "occlusion.glsl"
 
-// Culls whole instances for one view and phase, then splits each survivor's visible directions into batches of up to 32 meshlets for the task shader.
+// Culls whole instances for one phase of consecutive views. It splits each survivor's visible directions into batches of up to 32 meshlets for the task shader.
 
 layout(local_size_x = 64) in;
 
@@ -19,7 +19,7 @@ void emitBatches(uint list_index, uint instance_index, Instance instance, uint d
     if (batch_total == 0u) return;
 
     ListBuffer lists = pc.globals.lists;
-    // Reserve the whole run up front so a dropped tail past `capacity` cannot reuse a slot.
+    // Reserve the whole run: clamping it would hide the overflow from list_finalize.
     uint slot = atomicAdd(lists.items[list_index].count, batch_total);
     uint capacity = lists.items[list_index].capacity;
     uint base = lists.items[list_index].base;
@@ -52,7 +52,8 @@ void main() {
     Instance instance = pc.globals.instances.items[instance_index];
     if (instance.meshlet_count == 0u) return;
 
-    View view = pc.globals.views[pc.view];
+    // One dispatch row per view: a shadow early pass culls every tile of the frame at once.
+    View view = pc.globals.views[pc.view + gl_WorkGroupID.y];
     bool shadow = (view.flags & view_shadow) != 0u, occlusion = (view.flags & view_occlusion) != 0u;
     bool transparent = (instance.flags & instance_transparent) != 0u;
     float scale = instance.origin_scale.w;
@@ -60,8 +61,9 @@ void main() {
     // Chunks too small for a cascade's texels never reach its shadow map.
     if (shadow && scale * float(chunk_size) < view.eye.w) return;
 
-    // Shadow views keep no instance history, so every early pass tries every instance.
-    bool visible_last_frame = shadow || pc.globals.instance_visibility.words[instance_index] != 0u;
+    // Each view keeps instance history in its visibility bit, like the meshlet header word.
+    uint history_bit = 1u << view.visibility_bit;
+    bool visible_last_frame = (pc.globals.instance_visibility.words[instance_index] & history_bit) != 0u;
     // The early pass emits only instances visible last frame, before the frustum test.
     if (pc.phase == phase_early && occlusion && !visible_last_frame) return;
 
@@ -70,7 +72,8 @@ void main() {
     vec3 box_min = relative - vec3(0.5 * scale);
     vec3 box_max = relative + vec3((float(chunk_size) - 0.5) * scale);
     if (!boxInFrustum(view, box_min, box_max)) {
-        if (!shadow && pc.phase == phase_early) atomicAdd(pc.globals.stats.stats.frustum_culled, 1u);
+        // Counted in the late pass: it tests every instance, while the early pass skips those hidden last frame.
+        if (!shadow && pc.phase != phase_early) atomicAdd(pc.globals.stats.stats.frustum_culled, 1u);
         return;
     }
 
@@ -78,24 +81,32 @@ void main() {
     // Transparent volumes need their back faces: the OIT pass integrates entry minus exit.
     if (!shadow && !transparent) directions &= facingDirections(box_min, box_max, scale);
 
+    uint tile_bit = 1u << view.shadow_slot;
     if (pc.phase == phase_early) {
-        emitBatches(view.early_list, instance_index, instance, directions, 0u);
+        emitBatches(view.lists[phase_early], instance_index, instance, directions, 0u);
+        if (shadow && occlusion) atomicOr(pc.globals.shadow_early_tiles.words[instance_index], tile_bit);
         return;
     }
 
     bool occluded = occlusion && hizOccluded(view, box_min, box_max);
-    if (occlusion && !shadow) pc.globals.instance_visibility.words[instance_index] = occluded ? 0u : 1u;
+    // Views share the word, so only a changed bit pays for an atomic.
+    if (occlusion && visible_last_frame == occluded) {
+        if (occluded) atomicAnd(pc.globals.instance_visibility.words[instance_index], ~history_bit);
+        else atomicOr(pc.globals.instance_visibility.words[instance_index], history_bit);
+    }
     if (occluded) {
         if (!shadow) atomicAdd(pc.globals.stats.stats.occluded_instances, 1u);
         return;
     }
     if (transparent) {
-        emitBatches(view.transparent_list, instance_index, instance, directions, 0u);
+        emitBatches(view.lists[phase_transparent], instance_index, instance, directions, 0u);
         return;
     }
     // Without occlusion the early pass already drew every opaque meshlet.
     if (!occlusion) return;
     // list_finalize marks a list that dropped batches, so a partial early pass cannot claim the mark.
-    bool drew_early = visible_last_frame && pc.globals.lists.items[view.early_list].pad0 == 0u;
-    emitBatches(view.late_list, instance_index, instance, directions, drew_early ? batch_drawn_early : 0u);
+    // Earlier tiles of a cascade rewrite its history bit between a tile's early and late passes, so a tile asks its early pass instead.
+    bool emitted_early = shadow ? (pc.globals.shadow_early_tiles.words[instance_index] & tile_bit) != 0u : visible_last_frame;
+    bool drew_early = emitted_early && pc.globals.lists.items[view.lists[phase_early]].pad0 == 0u;
+    emitBatches(view.lists[phase_late], instance_index, instance, directions, drew_early ? batch_drawn_early : 0u);
 }

@@ -48,10 +48,10 @@ struct View {
     // Directions that can face the view at all (shadow views cull by light direction).
     uint direction_mask;
     uint visibility_bit;
-    uint early_list;
-    uint late_list;
-    uint transparent_list;
-    uint pad0;
+    // List index per phase.
+    uint lists[3];
+    // Shadow views: the tile's bit index in shadow_early_tiles.
+    uint shadow_slot;
     uint pad1;
     uint pad2;
 };
@@ -116,8 +116,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     StatsBuffer stats;
     uint instance_count;
     uint pad0;
-    uint pad1;
-    uint pad2;
+    // One word per instance slot, cleared each frame: bit shadow_slot marks that the tile's early pass emitted it.
+    WordBuffer shadow_early_tiles;
     View views[];
 };
 

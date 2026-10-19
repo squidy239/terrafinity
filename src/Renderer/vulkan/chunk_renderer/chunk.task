@@ -40,7 +40,8 @@ uint testMeshlet(View view, uvec2 batch, uint meshlet) {
     boundsRange(bounds, low, high);
 
     // A meshlet smaller than the cascade's smallest casting chunk only adds noise, like whole chunks below it.
-    if (shadow && float(max(max(high.x, high.y), high.z) - min(min(low.x, low.y), low.z) + 1u) * scale < view.eye.w) return 0u;
+    uvec3 extent = high - low + 1u;
+    if (shadow && float(max(max(extent.x, extent.y), extent.z)) * scale < view.eye.w) return 0u;
 
     HeaderInfo header = headerInfo(words.words[header_word + 2u]);
     uint face_count = header.face_count;
@@ -66,7 +67,7 @@ uint testMeshlet(View view, uvec2 batch, uint meshlet) {
 
 void main() {
     View view = pc.globals.views[pc.view];
-    uint list_index = pc.phase == phase_early ? view.early_list : (pc.phase == phase_late ? view.late_list : view.transparent_list);
+    uint list_index = view.lists[pc.phase];
     ListBuffer lists = pc.globals.lists;
     uint batch_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     bool batch_valid = batch_index < lists.items[list_index].count;

@@ -43,7 +43,7 @@ pub const OitCompositor = struct {
     descriptor_set: vk.DescriptorSet = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
 
-    pub fn init(_: std.mem.Allocator, vk_ctx: *VulkanContext) !OitCompositor {
+    pub fn init(vk_ctx: *VulkanContext) !OitCompositor {
         return .{
             .dev = vk_ctx.dev,
             .vk_ctx = vk_ctx,
@@ -137,7 +137,7 @@ pub const OitCompositor = struct {
     /// Inputs for one fullscreen composition into the swapchain image.
     pub const CompositionContext = struct {
         cmd_buffer: vk.CommandBuffer,
-        extent: vk.Extent2D,
+        color_image: vk.Image,
         output_image: vk.Image,
         output_view: vk.ImageView,
         frame_idx: u32,
@@ -147,19 +147,17 @@ pub const OitCompositor = struct {
         /// Day/night light factor for the scatter color. See volumeScatterLight.
         scatter_light: f32,
         swapchain_old_layout: vk.ImageLayout,
-        /// Written with the final present layout when non-null.
-        swapchain_layout_ptr: ?*vk.ImageLayout,
     };
 
-    /// Draws the fullscreen composition of the opaque color and OIT targets into the swapchain.
-    pub fn recordCompositionPass(self: *OitCompositor, ctx: CompositionContext, color_image: vk.Image) void {
+    /// Draws the fullscreen composition of the opaque color and OIT targets into the swapchain, leaving it in the present layout.
+    pub fn recordCompositionPass(self: *OitCompositor, ctx: CompositionContext) void {
         const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordCompositionPass" });
         defer zone.end();
         const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "oit_composition" });
         defer gpu_zone.end();
 
         var pre_comp_barriers: [5]vk.ImageMemoryBarrier2 = undefined;
-        const read_images: [4]vk.Image = .{ color_image, self.accum.image, self.reveal.image, self.volume_weight.image };
+        const read_images: [4]vk.Image = .{ ctx.color_image, self.accum.image, self.reveal.image, self.volume_weight.image };
         for (pre_comp_barriers[0..4], read_images) |*barrier, image| {
             barrier.* = core.makeImageBarrier2(image, .color_attachment_optimal, .shader_read_only_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true }, color_aspect);
         }
@@ -181,10 +179,10 @@ pub const OitCompositor = struct {
         core.pipelineBarrier(ctx.cmd_buffer, self.dev, vk.ImageMemoryBarrier2, &pre_comp_barriers);
 
         const swapchain_attachment = core.renderingAttachmentColor(ctx.output_view, .dont_care, .{ 0.0, 0.0, 0.0, 0.0 });
-        self.dev.cmdBeginRendering(ctx.cmd_buffer, &core.renderingInfo(ctx.extent, &.{swapchain_attachment}, null));
+        self.dev.cmdBeginRendering(ctx.cmd_buffer, &core.renderingInfo(self.vk_ctx.swapchain_extent, &.{swapchain_attachment}, null));
 
         self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.composition_pipeline);
-        core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, null);
+        core.setDynamicState(self.dev, ctx.cmd_buffer, self.vk_ctx.swapchain_extent, .{}, null);
 
         const push: CompositionPushConstants = .{ .scatter_enabled = ctx.scatter_enabled, .scatter_light = ctx.scatter_light };
         self.dev.cmdPushConstants(ctx.cmd_buffer, self.composition_layout, .{ .fragment = true }, 0, @sizeOf(CompositionPushConstants), &push);
@@ -194,8 +192,6 @@ pub const OitCompositor = struct {
 
         self.dev.cmdEndRendering(ctx.cmd_buffer);
         core.pipelineBarrier(ctx.cmd_buffer, self.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(ctx.output_image, .color_attachment_optimal, .present_src_khr, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color_attachment_output = true }, .{}, color_aspect))[0..1]);
-
-        if (ctx.swapchain_layout_ptr) |ptr| ptr.* = .present_src_khr;
     }
 };
 

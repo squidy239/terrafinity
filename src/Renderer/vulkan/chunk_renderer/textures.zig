@@ -12,6 +12,9 @@ const Block = @import("../../../world/Block.zig").Block;
 
 const visible_block_count = Block.visible_count;
 
+/// Every pack texture loads as unorm.
+const texture_format: vk.Format = .r8g8b8a8_unorm;
+
 /// Visible block names in Block declaration order (filtered by isVisible); the order is a contract for BlockMaterialsZon's materials.zon schema.
 pub const visible_block_names: [visible_block_count][]const u8 = blk: {
     var names: [visible_block_count][]const u8 = undefined;
@@ -28,7 +31,6 @@ const Texture = struct {
     image: vk.Image = .null_handle,
     memory: vk.DeviceMemory = .null_handle,
     view: vk.ImageView = .null_handle,
-    num_mip_levels: u16 = 0,
 };
 
 /// One texture file found in the pack directory, owned by the loader until upload ends.
@@ -42,27 +44,15 @@ const StageAccess = struct {
     access: vk.AccessFlags2,
 };
 
-const Transition = struct {
-    src: StageAccess,
-    dst: StageAccess,
-};
-
-fn transitionFor(old: vk.ImageLayout, new: vk.ImageLayout) Transition {
-    return switch (old) {
-        .undefined => switch (new) {
-            .transfer_dst_optimal => .{ .src = .{ .stage = .{}, .access = .{} }, .dst = .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_write = true } } },
-            .transfer_src_optimal => .{ .src = .{ .stage = .{}, .access = .{} }, .dst = .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_read = true } } },
-            else => unreachable,
-        },
-        .transfer_dst_optimal => switch (new) {
-            .transfer_src_optimal => .{ .src = .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_write = true } }, .dst = .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_read = true } } },
-            .shader_read_only_optimal => .{ .src = .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_write = true } }, .dst = .{ .stage = .{ .fragment_shader = true }, .access = .{ .shader_read = true } } },
-            else => unreachable,
-        },
-        .transfer_src_optimal => switch (new) {
-            .shader_read_only_optimal => .{ .src = .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_read = true } }, .dst = .{ .stage = .{ .fragment_shader = true }, .access = .{ .shader_read = true } } },
-            else => unreachable,
-        },
+/// The stage and access that produced (or will consume) a layout, so a barrier can be built
+/// from the two layouts alone. A layout that is neither a transfer target nor sampled by the
+/// fragment stage never appears in this file's transitions.
+fn stageAccess(layout: vk.ImageLayout) StageAccess {
+    return switch (layout) {
+        .undefined => .{ .stage = .{}, .access = .{} },
+        .transfer_dst_optimal => .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_write = true } },
+        .transfer_src_optimal => .{ .stage = .{ .all_transfer = true }, .access = .{ .transfer_read = true } },
+        .shader_read_only_optimal => .{ .stage = .{ .fragment_shader = true }, .access = .{ .shader_read = true } },
         else => unreachable,
     };
 }
@@ -76,7 +66,6 @@ pub const Services = struct {
 
 pub const TextureManager = struct {
     services: Services,
-    gamma_correction: bool,
     sampler: vk.Sampler = .null_handle,
     textures: std.enums.EnumArray(Block, Texture) = .initFill(.{}),
     default_texture: Texture = .{},
@@ -84,8 +73,8 @@ pub const TextureManager = struct {
     descriptor_pool: vk.DescriptorPool = .null_handle,
     descriptor_set: vk.DescriptorSet = .null_handle,
 
-    pub fn init(services: Services, gamma_correction: bool) TextureManager {
-        return .{ .services = services, .gamma_correction = gamma_correction };
+    pub fn init(services: Services) TextureManager {
+        return .{ .services = services };
     }
 
     pub fn loadTextures(self: *TextureManager, io: std.Io, allocator: std.mem.Allocator, selected_pack: []const u8) !void {
@@ -143,8 +132,6 @@ pub const TextureManager = struct {
 
         if (entries.items.len == 0) return error.NoTexturesFound;
 
-        const format: vk.Format = if (self.gamma_correction) .r8g8b8a8_srgb else .r8g8b8a8_unorm;
-
         const cmd = try self.services.single_time.begin();
         // `end` takes ownership of the command buffer whether or not it succeeds.
         var cmd_pending = true;
@@ -161,12 +148,12 @@ pub const TextureManager = struct {
         // 1x1 magenta fallback for blocks without a pack texture, batched into the same upload pass.
         {
             const default_pixels: [4]u8 = .{ 255, 0, 255, 255 };
-            const staging = try self.uploadSingleTexture(cmd, &self.default_texture, 1, 1, &default_pixels, format);
+            const staging = try self.uploadSingleTexture(cmd, &self.default_texture, 1, 1, &default_pixels);
             staging_slices.appendAssumeCapacity(staging);
         }
 
         for (entries.items) |entry| {
-            const staging = try self.uploadEntry(io, cmd, dir, allocator, entry, format);
+            const staging = try self.uploadEntry(io, cmd, dir, allocator, entry);
             staging_slices.appendAssumeCapacity(staging);
         }
 
@@ -174,19 +161,13 @@ pub const TextureManager = struct {
         cmd_pending = false;
         try end_err;
 
-        self.default_texture.view = try self.createTextureView(&self.default_texture, format);
-        for (entries.items) |entry| {
-            const tex = self.textures.getPtr(entry.block);
-            tex.view = try self.createTextureView(tex, format);
-        }
-
         try self.createDescriptorResources();
         std.log.info("Loaded {d} bindless textures", .{entries.items.len});
     }
 
     /// Loads one texture file into staging and returns the staging slice; the file handle,
     /// file contents, and decoded image are released on return, not at call-site scope end.
-    fn uploadEntry(self: *TextureManager, io: std.Io, cmd: vk.CommandBuffer, dir: std.Io.Dir, allocator: std.mem.Allocator, entry: TextureEntry, format: vk.Format) ![]u8 {
+    fn uploadEntry(self: *TextureManager, io: std.Io, cmd: vk.CommandBuffer, dir: std.Io.Dir, allocator: std.mem.Allocator, entry: TextureEntry) ![]u8 {
         const texture_file = try dir.openFile(io, entry.name, .{});
         defer texture_file.close(io);
 
@@ -201,7 +182,7 @@ pub const TextureManager = struct {
         const w: u32 = @intCast(loaded_img.cols);
         const h: u32 = @intCast(loaded_img.rows);
 
-        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), w, h, loaded_img.asBytes(), format);
+        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), w, h, loaded_img.asBytes());
     }
 
     fn createSampler(self: *TextureManager) !void {
@@ -216,9 +197,12 @@ pub const TextureManager = struct {
         });
     }
 
-    fn createTextureView(self: *TextureManager, tex: *Texture, format: vk.Format) !vk.ImageView {
-        var info = core.imageViewCreateInfo(tex.image, format, .{ .color = true });
-        info.subresource_range.level_count = tex.num_mip_levels;
+    /// A view over every mip the upload writes. Created with the image, since a view needs no
+    /// upload to exist and `uploadSingleTexture` would otherwise have to hand the mip count to
+    /// a later pass.
+    fn createView(self: *TextureManager, image: vk.Image, num_mip_levels: u16) !vk.ImageView {
+        var info = core.imageViewCreateInfo(image, texture_format, .{ .color = true });
+        info.subresource_range.level_count = num_mip_levels;
         return self.services.dev.createImageView(&info, &self.services.vk_ctx.vkalloc);
     }
 
@@ -291,7 +275,6 @@ pub const TextureManager = struct {
         width: u32,
         height: u32,
         rgba_data: []const u8,
-        format: vk.Format,
     ) ![]u8 {
         if (width == 0 or height == 0) return error.InvalidImageDimensions;
         const pixel_count = std.math.mul(vk.DeviceSize, width, height) catch return error.InvalidImageDimensions;
@@ -303,7 +286,7 @@ pub const TextureManager = struct {
             .extent = .{ .width = width, .height = height, .depth = 1 },
             .mip_levels = num_mip_levels,
             .array_layers = 1,
-            .format = format,
+            .format = texture_format,
             .tiling = .optimal,
             .initial_layout = .undefined,
             .usage = .{ .transfer_src = true, .transfer_dst = true, .sampled = true },
@@ -314,6 +297,8 @@ pub const TextureManager = struct {
         const image, const memory = try core.allocateImageWithMemory(self.services.vk_ctx, &image_info);
         errdefer self.services.dev.freeMemory(memory, &self.services.vk_ctx.vkalloc);
         errdefer self.services.dev.destroyImage(image, &self.services.vk_ctx.vkalloc);
+        const view = try self.createView(image, num_mip_levels);
+        errdefer self.services.dev.destroyImageView(view, &self.services.vk_ctx.vkalloc);
 
         const staging = try self.services.memory.cpuToGpu().alloc(u8, image_size);
         @memcpy(staging, rgba_data);
@@ -333,10 +318,7 @@ pub const TextureManager = struct {
 
         self.generateMipmaps(cmd, image, width, height, num_mip_levels);
 
-        tex.image = image;
-        tex.memory = memory;
-        tex.num_mip_levels = num_mip_levels;
-
+        tex.* = .{ .image = image, .memory = memory, .view = view };
         return staging;
     }
 
@@ -389,16 +371,17 @@ pub const TextureManager = struct {
         base_mip: u32,
         mip_count: u32,
     ) void {
-        const transition = transitionFor(old_layout, new_layout);
+        const src = stageAccess(old_layout);
+        const dst = stageAccess(new_layout);
         core.pipelineBarrier(cmd, self.services.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(
             image,
             .{ .aspect_mask = .{ .color = true }, .base_mip_level = base_mip, .level_count = mip_count, .base_array_layer = 0, .layer_count = 1 },
             old_layout,
             new_layout,
-            transition.src.stage,
-            transition.src.access,
-            transition.dst.stage,
-            transition.dst.access,
+            src.stage,
+            src.access,
+            dst.stage,
+            dst.access,
         ))[0..1]);
     }
 

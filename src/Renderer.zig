@@ -87,7 +87,6 @@ pub const AntiAliasing = enum {
 pub const RenderOptions = struct {
     fov: f32 = 90.0,
     day_length_sec: f32 = 60 * 5,
-    gamma_correction: bool = false,
     present_mode: VulkanContext.PresentMode = .mailbox,
     selected_pack: []const u8 = "default",
     inside_transparent: bool = false,

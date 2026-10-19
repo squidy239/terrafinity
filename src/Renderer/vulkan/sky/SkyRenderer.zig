@@ -7,6 +7,7 @@ const DeviceProxy = vk.DeviceProxy;
 const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
 const core = @import("../core.zig");
 const gpu = @import("../gpu.zig");
+const Csm = @import("../shadow/Csm.zig");
 
 const sky_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_vert_spv")));
 const sky_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_frag_spv")));
@@ -144,12 +145,6 @@ fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
     return .{ 0.0, @cos(radians), @sin(radians) };
 }
 
-/// Per-frame sky data: the GPU params plus the sun direction shared with chunk lighting.
-pub const FrameSky = struct {
-    params: SkyParams,
-    sun_dir: @Vector(3, f32),
-};
-
 /// Builds the per-frame sky params from the user config: the sun/moon directions and the
 /// camera basis. No matrix inversion — the projection's inverse reduces to two scalars
 /// (`tan_factor`, `tan_half`) because the view is a pure rotation about the origin.
@@ -160,7 +155,7 @@ pub fn assembleParams(
     aspect: f32,
     fov_radians: f32,
     day_length_sec: f32,
-) FrameSky {
+) SkyParams {
     const sun_dir = computeSunDirection(io, day_length_sec);
     var params = SkyParams.fromConfig(cfg);
     params.sun_dir = .{ sun_dir[0], sun_dir[1], sun_dir[2], 0.0 };
@@ -179,7 +174,7 @@ pub fn assembleParams(
     const sun_elev = sun_dir[1];
     params.sun_above_horizon = smoothstep(-0.01, 0.02, sun_elev);
     params.moon_above_horizon = smoothstep(-0.01, 0.02, -sun_elev);
-    params.day_factor = smoothstep(-0.1, 0.25, sun_elev);
+    params.day_factor = Csm.sunDayFromSunDir(sun_dir);
 
     const moon_dir: @Vector(3, f32) = -sun_dir;
     const phase = std.math.clamp(-dot3(moon_dir, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
@@ -189,13 +184,8 @@ pub fn assembleParams(
     params.moon_lit_bias = 2.0 * phase - 1.0;
 
     const world_up: @Vector(3, f32) = .{ 0.0, 1.0, 0.0 };
-    var side = cross3(camera_front, world_up);
-    if (dot3(side, side) == 0.0) {
-        // Front exactly parallel to world up: the scene's lookAtRH is degenerate here too,
-        // so any perpendicular axis is as good as another.
-        side = cross3(camera_front, .{ 0.0, 0.0, 1.0 });
-    }
-    side = normalize3(side);
+    // Matches `core.computeViewProjection`, so the sky turns with the scene at any pitch.
+    const side = normalize3(cross3(camera_front, world_up));
     const up = cross3(side, camera_front);
 
     const tan_half = @tan(fov_radians / 2.0);
@@ -204,7 +194,7 @@ pub fn assembleParams(
     params.camera_up = .{ up[0], up[1], up[2], 0.0 };
     params.tan_factor = aspect * tan_half;
     params.tan_half = tan_half;
-    return .{ .params = params, .sun_dir = sun_dir };
+    return params;
 }
 
 fn cross3(a: @Vector(3, f32), b: @Vector(3, f32)) @Vector(3, f32) {
@@ -383,7 +373,6 @@ pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "sky" });
     defer gpu_zone.end();
     const cmd_buffer = ctx.cmd_buffer;
-    const color_aspect: vk.ImageAspectFlags = .{ .color = true };
     const first_frame = ctx.frame_sequence == 0;
     const color_old_layout: vk.ImageLayout = if (first_frame) .undefined else .shader_read_only_optimal;
     const depth_old_layout: vk.ImageLayout = if (first_frame) .undefined else .depth_stencil_read_only_optimal;
@@ -402,11 +391,11 @@ pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     const use_msaa = ctx.msaa_color_view != null and ctx.color_resolve_view != null and ctx.msaa_sample_count > 1;
     const use_msaa_depth = ctx.msaa_depth_view != null and ctx.depth_resolve_view != null and ctx.msaa_sample_count > 1;
     var pre_barriers: [4]vk.ImageMemoryBarrier2 = undefined;
-    pre_barriers[0] = core.makeImageBarrier2(ctx.color_image, color_old_layout, .color_attachment_optimal, src_stage, color_src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, color_aspect);
+    pre_barriers[0] = core.makeImageBarrier2(ctx.color_image, color_old_layout, .color_attachment_optimal, src_stage, color_src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
     pre_barriers[1] = core.makeImageBarrier2(ctx.depth_image, depth_old_layout, .depth_stencil_attachment_optimal, src_stage, depth_src_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
     var barrier_count: usize = 2;
     if (use_msaa) {
-        pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.msaa_color_image.?, if (first_frame) .undefined else .color_attachment_optimal, .color_attachment_optimal, color_write_stage, color_write_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, color_aspect);
+        pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.msaa_color_image.?, if (first_frame) .undefined else .color_attachment_optimal, .color_attachment_optimal, color_write_stage, color_write_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
         barrier_count += 1;
     }
     if (use_msaa_depth) {
@@ -461,7 +450,7 @@ test "assembleParams ray matches the inverse view-projection" {
 
     for (fronts) |front| {
         const front_n = normalize3(front);
-        const frame_sky = assembleParams(std.testing.io, SkyConfig.default(), front_n, aspect, fov, 300.0);
+        const params = assembleParams(std.testing.io, SkyConfig.default(), front_n, aspect, fov, 300.0);
 
         const proj: zm.Mat4f = .{ .data = .{
             .{ inv_tan / aspect, 0.0, 0.0, 0.0 },
@@ -483,12 +472,12 @@ test "assembleParams ray matches the inverse view-projection" {
             const ref: @Vector(3, f32) = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
             const ref_dir = normalize3(ref);
 
-            const cf = frame_sky.params.camera_front;
-            const cs = frame_sky.params.camera_side;
-            const cu = frame_sky.params.camera_up;
+            const cf = params.camera_front;
+            const cs = params.camera_side;
+            const cu = params.camera_up;
             var basis: @Vector(3, f32) = .{ cf[0], cf[1], cf[2] };
-            basis += @as(@Vector(3, f32), .{ cs[0], cs[1], cs[2] }) * @as(@Vector(3, f32), @splat(ndc[0] * frame_sky.params.tan_factor));
-            basis -= @as(@Vector(3, f32), .{ cu[0], cu[1], cu[2] }) * @as(@Vector(3, f32), @splat(ndc[1] * frame_sky.params.tan_half));
+            basis += @as(@Vector(3, f32), .{ cs[0], cs[1], cs[2] }) * @as(@Vector(3, f32), @splat(ndc[0] * params.tan_factor));
+            basis -= @as(@Vector(3, f32), .{ cu[0], cu[1], cu[2] }) * @as(@Vector(3, f32), @splat(ndc[1] * params.tan_half));
             const basis_dir = normalize3(basis);
 
             // Vectors are not iterable in a `for` loop, so index the lanes.

@@ -92,7 +92,8 @@ key_capture: ?Key.Slot = null,
 worlds_path: []const u8,
 textures: Textures,
 ui_window: *dvui.Window,
-running: *std.atomic.Value(bool),
+/// The application loop runs while this is true. Quit and the window close event clear it.
+running: bool = true,
 config_section_states: std.AutoHashMap(usize, bool),
 new_game: NewGameState = .{},
 
@@ -105,17 +106,27 @@ world_list: std.ArrayList(FolderData) = .empty,
 world_list_dirty: bool = true,
 /// The frame saves settings edits when the menu closes, not on every edited frame.
 config_dirty: bool = false,
+/// Recent in-game frame times for the debug overlay's graph.
+frame_times: FrameTimes = .{},
+/// The Texture Pack row's text. It persists between frames and resets when the settings page closes.
+pack_entry: ?[256]u8 = null,
 
 menu_state: struct {
-    /// The full-screen page over the game view. Only `.game` takes gameplay input.
-    /// `.settings` carries whether a game is open, `.inventory` the picked-up slot.
+    /// The full-screen page over the game view. `.settings` carries whether a game is open,
+    /// `.inventory` the picked-up slot.
     page: union(enum) { game, main, settings: bool, newgame, esc, inventory: ?GridSlot } = .main,
     /// Preferences live beside the page so navigation never resets them.
     debug_info: bool = true,
 
-    pending_game_deinit: bool = false,
-    pending_world_recreate: bool = false,
+    /// Work main runs after it submits the frame. Buttons on different pages set it.
+    request: enum { none, game_deinit, world_recreate } = .none,
     terrain_developer_settings: bool = false,
+
+    /// Reports whether gameplay takes input and the mouse. Only the `.game` page does, and
+    /// only while the terrain developer window does not need the cursor.
+    pub fn playing(self: @This()) bool {
+        return self.page == .game and !self.terrain_developer_settings;
+    }
 
     /// Reports whether a game is open, behind a page or not.
     pub fn inGame(self: @This()) bool {
@@ -170,10 +181,12 @@ pub const Textures = struct {
         defer pack.dir.close(io);
 
         const missing_pixels: [4]u8 = .{ 255, 0, 255, 255 };
-        var textures: Textures = .{
-            .menu_background = menu_background,
-            .missing_item = try backend.textureCreate(&missing_pixels, .{ .width = 1, .height = 1, .format = .rgba_32, .interpolation = .nearest }),
+        const missing_item = backend.textureCreate(&missing_pixels, .{ .width = 1, .height = 1, .format = .rgba_32, .interpolation = .nearest }) catch |err| {
+            backend.textureDestroy(menu_background);
+            return err;
         };
+        var textures: Textures = .{ .menu_background = menu_background, .missing_item = missing_item };
+        errdefer textures.deinit(backend);
         for (std.enums.values(Item.ItemType)) |item_type| {
             const filename = try allocator.print("{s}.png", .{@tagName(item_type)});
             defer allocator.free(filename);
@@ -267,6 +280,8 @@ fn drawFrame(self: *Ui, io: std.Io, gpa: std.mem.Allocator, frame_time: std.Io.T
 
         const menu = &self.menu_state;
         if (menu.inGame()) {
+            // Recorded even while the overlay is hidden, so opening it shows recent history.
+            self.frame_times.record(dvui.secondsSinceLastFrame());
             if (menu.debug_info) self.debugInfo() catch |err| std.log.err("debugInfo failed: {}", .{err});
             _ = dvui.label(@src(), "+", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .color_fill = .transparent, .font = .{ .size = 32 } });
             if (menu.page != .inventory) self.hotbar();
@@ -285,6 +300,7 @@ fn drawFrame(self: *Ui, io: std.Io, gpa: std.mem.Allocator, frame_time: std.Io.T
     _ = try self.ui_window.end(.{});
     if (self.menu_state.page == .settings) return;
     self.key_capture = null;
+    self.pack_entry = null;
     if (!self.config_dirty) return;
     self.config_dirty = false;
     try self.config.save(io, self.config_path, self.config_lock);
@@ -396,11 +412,27 @@ fn escMenu(self: *Ui) void {
 
     if (dvui.button(@src(), "Quit", .{}, button_options)) {
         self.menu_state.leaveGame();
-        self.menu_state.pending_game_deinit = true;
+        self.menu_state.request = .game_deinit;
         // External changes may add or remove worlds, so refresh the list on entry.
         self.world_list_dirty = true;
     }
 }
+
+/// A ring of the last `capacity` frame times in milliseconds; `next` is the oldest entry.
+/// The graph's lowest y-axis top, one 60 Hz frame, so a smooth run does not magnify jitter.
+const min_graph_ms = 1000.0 / 60.0;
+
+const FrameTimes = struct {
+    const capacity = 240;
+
+    ms: [capacity]f64 = @splat(0),
+    next: usize = 0,
+
+    fn record(self: *FrameTimes, seconds: f32) void {
+        self.ms[self.next] = seconds * std.time.ms_per_s;
+        self.next = (self.next + 1) % capacity;
+    }
+};
 
 fn debugInfo(self: *Ui) !void {
     var fmt_buffer: [16000]u8 = undefined;
@@ -410,14 +442,12 @@ fn debugInfo(self: *Ui) !void {
     });
     defer box.deinit();
     const text = dvui.textLayout(@src(), .{}, .{
-        .gravity_y = 1.0,
         .padding = .{ .w = 32, .h = 32 },
         .background = true,
         .color_fill = solid(32, 32, 32, 128),
         .border = .all(8),
         .color_border = .green,
     });
-    defer text.deinit();
 
     const chunk_hits = self.game.world.chunks.hits();
     const chunk_misses = self.game.world.chunks.misses();
@@ -470,6 +500,43 @@ fn debugInfo(self: *Ui) !void {
         },
     );
     text.addText(str, .{ .background = false });
+    text.deinit();
+    self.frameTimeGraph();
+}
+
+/// Plots the recorded frame times, oldest on the left, so stalls show as spikes.
+fn frameTimeGraph(self: *Ui) void {
+    const times = &self.frame_times;
+    var xs: [FrameTimes.capacity]f64 = undefined;
+    var ys: [FrameTimes.capacity]f64 = undefined;
+    // The axes are rebuilt every frame, so dvui cannot keep an auto range: set both ends.
+    var max_ms: f64 = min_graph_ms;
+    for (&xs, &ys, 0..) |*x, *y, age| {
+        x.* = @floatFromInt(age);
+        y.* = times.ms[(times.next + age) % FrameTimes.capacity];
+        max_ms = @max(max_ms, y.*);
+    }
+    var x_axis: dvui.PlotWidget.Axis = .{ .min = 0, .max = FrameTimes.capacity - 1, .ticks = .{ .locations = .none } };
+    var y_axis: dvui.PlotWidget.Axis = .{ .name = "ms", .min = 0, .max = max_ms };
+    // Styled like the stats panel above it. The plot fills this box; sized directly, its data area gets no space.
+    const frame = dvui.box(@src(), .{}, .{
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 200 },
+        .margin = .{ .y = 16 },
+        .padding = .all(16),
+        .background = true,
+        .color_fill = solid(32, 32, 32, 128),
+        .border = .all(8),
+        .color_border = .green,
+    });
+    defer frame.deinit();
+    dvui.plotXY(@src(), .{
+        .plot_opts = .{ .title = "frame time", .x_axis = &x_axis, .y_axis = &y_axis },
+        .xs = &xs,
+        .ys = &ys,
+        .thick = 2,
+        .color = .green,
+    }, .{ .expand = .both, .background = false });
 }
 
 fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, in_game: bool) !void {
@@ -511,16 +578,15 @@ fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, in_game: bo
 
     dvui.labelNoFmt(@src(), "Settings", .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
     drawGeneralSettings(self, io, options);
-    drawRenderSettings(self, allocator, options);
+    drawRenderSettings(self, io, allocator, options);
 
-    normalizeSettings(options);
+    working_config.normalize();
 
     // eql matches slices by pointer, so share the pack slice and compare its content separately.
     var working_no_pack = working_config;
     working_no_pack.game_config.render_options.selected_pack = first_render.selected_pack;
     const config_changed = !std.meta.eql(first_config, working_no_pack) or !std.mem.eql(u8, first_render.selected_pack, options.render_options.selected_pack);
-    const swapchain_changed = first_render.gamma_correction != options.render_options.gamma_correction or
-        first_render.present_mode != options.render_options.present_mode or
+    const swapchain_changed = first_render.present_mode != options.render_options.present_mode or
         first_render.anti_aliasing != options.render_options.anti_aliasing;
     if (config_changed) {
         // The working pack moves into config below. Free it if the lock path exits early.
@@ -692,8 +758,8 @@ fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
 
     settingsSubheading("Tile Cache", configId(root_id, "tiles"));
     drawFields(shadow, root_id, "", .{
-        .{ "Tile Size (texels)", "shadow_tile_size", min_shadow_tile_size, 2048 },
-        .{ "Redraw Budget (ms)", "shadow_budget_ms", min_shadow_budget_ms, 16 },
+        .{ "Tile Size (texels)", "shadow_tile_size", Csm.min_tile_size, 2048 },
+        .{ "Redraw Budget (ms)", "shadow_budget_ms", Csm.min_budget_ms, 16 },
     });
 
     settingsSubheading("Sun Tracking", configId(root_id, "relatch"));
@@ -791,7 +857,7 @@ fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Alloca
         .margin = .{ .y = 12 },
         .padding = .{ .y = 12, .h = 12 },
     })) {
-        self.menu_state.pending_world_recreate = true;
+        self.menu_state.request = .world_recreate;
     }
     if (dvui.button(@src(), "Close", .{}, .{ .gravity_x = 0.5, .margin = .{ .y = 8 } })) {
         self.menu_state.terrain_developer_settings = false;
@@ -829,7 +895,8 @@ fn drawGeneralSettings(self: *Ui, io: std.Io, options: *Game.Options) void {
         defer section.deinit();
         dvui.labelNoFmt(@src(), "Shrinking a grid deletes the items that no longer fit.", .{}, .{ .font = .{ .size = 16 }, .color_text = .red, .padding = .{ .x = 8, .w = 8 } });
         drawFields(options, settings_root_id, "admin.", .{
-            .{ "Hotbar Width", "hotbar_width", 1, 16 },
+            // Wider hotbars would have columns no number key selects.
+            .{ "Hotbar Width", "hotbar_width", 1, Key.hotbar_slot_count },
             .{ "Hotbar Height", "hotbar_height", 1, 8 },
             .{ "Inventory Width", "inventory_width", 1, 16 },
             .{ "Inventory Height", "inventory_height", 1, 8 },
@@ -966,18 +1033,17 @@ fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?wio.Button, uses: *const But
     return true;
 }
 
-fn drawRenderSettings(self: *Ui, allocator: std.mem.Allocator, options: *Game.Options) void {
+fn drawRenderSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator, options: *Game.Options) void {
     const render_options = &options.render_options;
     if (self.settingsSection(@src(), "Rendering", settingsId("rendering"), true)) |section| {
         defer section.deinit();
         drawFields(render_options, settings_root_id, "rendering.", .{.{ "Field of View", "fov", 30, 150 }});
         configTextNumber(f32, "Day/Night Cycle Length (seconds)", &render_options.day_length_sec, settingsId("rendering.day_length_sec"));
         drawFields(render_options, settings_root_id, "rendering.", .{
-            .{ "Gamma Correction", "gamma_correction" },
             .{ "Presentation Mode", "present_mode" },
             .{ "Anti Aliasing", "anti_aliasing" },
         });
-        configTextString(allocator, "Texture Pack", &render_options.selected_pack, settingsId("rendering.selected_pack"));
+        self.texturePackField(io, allocator, &render_options.selected_pack);
         drawFields(render_options, settings_root_id, "rendering.", .{
             .{ "See Through Transparent Blocks", "inside_transparent" },
             .{ "Occlusion Culling", "occlusion_culling" },
@@ -1010,7 +1076,7 @@ fn drawRenderSettings(self: *Ui, allocator: std.mem.Allocator, options: *Game.Op
             .{ "Enabled", "enabled" },
             .{ "Cascade Count", "cascade_count", 1, Csm.max_cascades },
             .{ "Lowest Shadow Level", "lowest_shadow_level", -4, 24 },
-            .{ "Shadow Map Resolution", "shadow_map_size", 512, 8192 },
+            .{ "Shadow Map Resolution", "shadow_map_size", Csm.min_map_size, Csm.max_map_size },
             .{ "Shadow Distance", "max_shadow_distance", 1000, 250000 },
             .{ "Shadow Opacity", "shadow_strength", 0, 1 },
             .{ "Debug Cascade Colors", "debug_cascade_colors" },
@@ -1029,23 +1095,39 @@ fn drawRenderSettings(self: *Ui, allocator: std.mem.Allocator, options: *Game.Op
     }
 }
 
-const min_shadow_tile_size = 64;
-/// Keeps the redraw budget positive, since the renderer draws one due tile anyway.
-const min_shadow_budget_ms = 0.1;
+/// Edits the pack name in `pack_entry` and commits it to `selected_pack` only once it names a
+/// pack that opens, since the game loads the pack at startup and on every world load.
+fn texturePackField(self: *Ui, io: std.Io, allocator: std.mem.Allocator, selected_pack: *[]const u8) void {
+    if (self.pack_entry == null) {
+        self.pack_entry = @splat(0);
+        const entry = &self.pack_entry.?;
+        const len = @min(selected_pack.len, entry.len - 1);
+        @memcpy(entry[0..len], selected_pack.*[0..len]);
+    }
+    const entry = &self.pack_entry.?;
+    const id = settingsId("rendering.selected_pack");
+    const text = configTextRow("Texture Pack", entry, id);
+    if (std.mem.eql(u8, text, selected_pack.*)) return;
+    if (!packOpens(io, allocator, text)) {
+        dvui.labelNoFmt(@src(), "No texture pack with this name. The previous pack stays selected.", .{}, .{ .id_extra = id, .color_text = .red, .padding = .{ .x = 8, .w = 8 } });
+        return;
+    }
+    const pack_name = allocator.dupe(u8, text) catch |err| {
+        std.log.err("selecting texture pack failed: {any}", .{err});
+        return;
+    };
+    allocator.free(selected_pack.*);
+    selected_pack.* = pack_name;
+}
 
-fn normalizeSettings(options: *Game.Options) void {
-    const render_options = &options.render_options;
-    options.lowest_level = std.math.clamp(options.lowest_level, -8, 24);
-    options.highest_level = @max(std.math.clamp(options.highest_level, 0, 24), options.lowest_level);
-    options.lod_overlap = std.math.clamp(options.lod_overlap, -4, 8);
-    const shadow = &render_options.shadow;
-    shadow.lowest_shadow_level = std.math.clamp(shadow.lowest_shadow_level, -4, 24);
-    shadow.cascade_count = std.math.clamp(shadow.cascade_count, 1, Csm.max_cascades);
-    shadow.shadow_tile_size = @max(shadow.shadow_tile_size, min_shadow_tile_size);
-    shadow.shadow_budget_ms = @max(shadow.shadow_budget_ms, min_shadow_budget_ms);
-    // Csm.relatchIntervals sanitizes the relatch trio, its only reader.
-    render_options.sky.star_brightness_min = std.math.clamp(render_options.sky.star_brightness_min, 0, 1);
-    render_options.sky.star_brightness_max = @max(std.math.clamp(render_options.sky.star_brightness_max, 0, 1), render_options.sky.star_brightness_min);
+/// Reports whether `name` opens as a texture pack with both folders the game loads from.
+fn packOpens(io: std.Io, allocator: std.mem.Allocator, name: []const u8) bool {
+    inline for (.{ "items", "blocks" }) |subdir| {
+        const pack = utils.openPackDir(io, allocator, name, subdir) catch return false;
+        allocator.free(pack.path);
+        pack.dir.close(io);
+    }
+    return true;
 }
 
 const selected_slot_color = solid(90, 140, 220, 255);
@@ -1404,7 +1486,7 @@ fn sidebar(self: *Ui) void {
         self.menu_state.page = .{ .settings = false };
         return;
     }
-    if (dvui.button(@src(), "Quit", .{}, button_options.override(.{ .color_fill = .olive }))) self.running.store(false, .unordered);
+    if (dvui.button(@src(), "Quit", .{}, button_options.override(.{ .color_fill = .olive }))) self.running = false;
 }
 
 const FolderData = struct {
@@ -1457,7 +1539,11 @@ fn continueMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
         }
 
         if (dvui.button(@src(), "Delete", .{}, .{ .gravity_x = 0.0, .expand = .none, .margin = .{ .w = 8, .h = 4 }, .font = .{ .family = pixel_font }, .color_fill = .red, .corners = .all(2) })) {
-            if (self.delete_world_name) |old| allocator.free(old);
+            // Clear the field before the fallible dupe: on failure it must not name freed memory.
+            if (self.delete_world_name) |old| {
+                allocator.free(old);
+                self.delete_world_name = null;
+            }
             self.delete_world_name = try allocator.dupe(u8, item.name);
         }
     }

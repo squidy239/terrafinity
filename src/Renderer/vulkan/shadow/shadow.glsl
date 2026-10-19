@@ -86,54 +86,77 @@ bool shadowTileValid(ShadowCascade cascade, uvec2 tile) {
 // Precomputed golden-spiral tap offsets: radius * (cos, sin) of golden_angle * i, so the
 // per-fragment rotation is one 2x2 matrix instead of two transcendentals per tap.
 const vec2 pcf_disk[16] = vec2[16](
-    vec2(0.1767767, 0.0000000), vec2(-0.2257722, 0.2068258), vec2(0.0345581, -0.3937712), vec2(0.2845712, 0.3711728),
+    vec2(0.1767767, 0.0000000), vec2(0.2537302, 0.8089320), vec2(-0.7647459, -0.4431859), vec2(0.8971340, -0.1972324),
+    vec2(-0.5475069, 0.7787722), vec2(-0.2257722, 0.2068258), vec2(0.0345581, -0.3937712), vec2(0.2845712, 0.3711728),
     vec2(-0.5222232, -0.0923739), vec2(0.4946954, -0.3146847), vec2(-0.1654659, 0.6155250), vec2(-0.3155615, -0.6075944),
-    vec2(0.6846422, 0.2500302), vec2(-0.7122561, 0.2940090), vec2(0.3433545, -0.7337286), vec2(0.2537302, 0.8089320),
-    vec2(-0.7647459, -0.4431859), vec2(0.8971340, -0.1972324), vec2(-0.5475069, 0.7787722), vec2(-0.1264868, -0.9760897)
+    vec2(0.6846422, 0.2500302), vec2(-0.7122561, 0.2940090), vec2(0.3433545, -0.7337286), vec2(-0.1264868, -0.9760897)
 );
+// Probes that all agree end the kernel early, and most fragments are fully lit or fully shadowed.
+// They are the innermost tap and four outer taps (radius 0.85 to 0.95), one per quadrant.
+const int pcf_probe_count = 5;
 
-// Averages the comparison over a 16-sample rotated golden-spiral kernel, or one sample when the
-// kernel is sub-texel. Returns -1.0 with no valid depth for p, 1.0 when p lies outside the depth range.
-float sampleShadowCascade(int cascade_index, vec3 p) {
+// Where p lands in one cascade's map, ready for comparison taps.
+struct ShadowLookup {
+    vec2 window_uv;
+    vec2 wrap_uv;
+    // The kernel radius in uv. Blur radius is in world blocks, so the penumbra matches across cascades.
+    float pcf_uv;
+    float layer;
+    float depth;
+};
+
+// Returns false with no valid depth for p.
+bool lookupShadowCascade(int cascade_index, vec3 p, out ShadowLookup lookup) {
     ShadowCascade cascade = shadow_params.cascades[cascade_index];
     float map_texels = float(shadow_params.map_texels);
     vec2 texel_pos = vec2(dot(p, cascade.right.xyz) + cascade.right.w, dot(p, cascade.up.xyz) + cascade.up.w) / cascade.texel;
-    if (any(lessThan(texel_pos, vec2(0.0))) || any(greaterThanEqual(texel_pos, vec2(map_texels)))) return -1.0;
+    if (any(lessThan(texel_pos, vec2(0.0))) || any(greaterThanEqual(texel_pos, vec2(map_texels)))) return false;
 
     uvec2 wrap = uvec2(cascade.wrap_x, cascade.wrap_y);
     uvec2 tile = (uvec2(texel_pos) / shadow_params.tile_texels + wrap) % shadow_params.tiles_per_side;
-    if (!shadowTileValid(cascade, tile)) return -1.0;
+    if (!shadowTileValid(cascade, tile)) return false;
 
+    // p outside the depth range is lit: depth 0 passes the less-or-equal comparison everywhere.
     float depth = (dot(p, cascade.forward.xyz) + cascade.forward.w) * cascade.inv_depth_range;
-    if (depth < 0.0 || depth > 1.0) return 1.0;
+    lookup.depth = depth < 0.0 || depth > 1.0 ? 0.0 : depth;
+    lookup.window_uv = texel_pos / map_texels;
+    lookup.wrap_uv = vec2(wrap * shadow_params.tile_texels) / map_texels;
+    // The comparison filter resolves only texel-scale tap separation, so a kernel that fits
+    // inside one texel (a far cascade's texels are huge) collapses to its center.
+    lookup.pcf_uv = shadow_params.blur_radius < cascade.texel ? 0.0 : shadow_params.blur_radius / (cascade.texel * map_texels);
+    lookup.layer = float(cascade.layer);
+    return true;
+}
 
+float shadowTap(ShadowLookup lookup, vec2 offset) {
     // The repeating sampler carries taps across a layer edge like the window wraps.
-    vec2 window_uv = texel_pos / map_texels;
-    vec2 wrap_uv = vec2(wrap * shadow_params.tile_texels) / map_texels;
-    vec2 edge_uv = vec2(0.5 / map_texels);
+    vec2 edge_uv = vec2(0.5 / float(shadow_params.map_texels));
+    vec2 uv = clamp(lookup.window_uv + offset * lookup.pcf_uv, edge_uv, 1.0 - edge_uv) + lookup.wrap_uv;
+    return texture(shadow_map, vec4(uv, lookup.layer, lookup.depth));
+}
 
-    // The comparison filter resolves only texel-scale tap separation. When the whole kernel fits
-    // inside one texel (a far cascade's texels are huge) the taps are redundant, so one sample
-    // carries the result and the hash and rotation are skipped.
-    if (shadow_params.blur_radius < cascade.texel) {
-        vec2 uv = clamp(window_uv, edge_uv, 1.0 - edge_uv) + wrap_uv;
-        return texture(shadow_map, vec4(uv, float(cascade.layer), depth));
+// Averages a rotated golden-spiral kernel whose taps each read `near` or, with probability
+// `blend`, `far`, so a cascade cross-fade costs one kernel instead of two.
+float shadowKernel(ShadowLookup near, ShadowLookup far, float blend) {
+    // A collapsed near kernel costs one tap unless a blended far kernel needs the disk.
+    if (near.pcf_uv == 0.0 && (blend == 0.0 || far.pcf_uv == 0.0)) {
+        float near_tap = shadowTap(near, vec2(0.0));
+        return blend == 0.0 ? near_tap : mix(near_tap, shadowTap(far, vec2(0.0)), blend);
     }
 
-    // Blur radius is in world blocks, so the penumbra matches across cascades.
-    float pcf_uv = shadow_params.blur_radius / (cascade.texel * map_texels);
-
-    // The disk offsets rotate per fragment.
-    float rotation = shadowHash(gl_FragCoord.xy + float(cascade_index) * 31.0) * 6.283185307179586;
+    // The disk rotation and each tap's cascade vary per fragment.
+    float rotation = shadowHash(gl_FragCoord.xy) * 6.283185307179586;
     float cr = cos(rotation);
     float sr = sin(rotation);
     mat2 rotation_matrix = mat2(cr, sr, -sr, cr);
+    float dither = shadowHash(gl_FragCoord.xy + 31.0);
 
     float shadow = 0.0;
     for (int i = 0; i < pcf_disk.length(); i++) {
-        vec2 offset = rotation_matrix * pcf_disk[i] * pcf_uv;
-        vec2 uv = clamp(window_uv + offset, edge_uv, 1.0 - edge_uv) + wrap_uv;
-        shadow += texture(shadow_map, vec4(uv, float(cascade.layer), depth));
+        if (i == pcf_probe_count && (shadow == 0.0 || shadow == float(pcf_probe_count))) return shadow / float(pcf_probe_count);
+        // A golden-ratio sequence spreads each cascade's share of taps evenly over the disk.
+        bool use_far = fract(dither + float(i) * 0.6180339887) < blend;
+        shadow += shadowTap(use_far ? far : near, rotation_matrix * pcf_disk[i]);
     }
     return shadow / float(pcf_disk.length());
 }
@@ -148,30 +171,37 @@ float sampleShadow(vec3 pos_rel, vec3 normal, float ndotl) {
     float d = length(pos_rel);
     if (d >= shadow_params.fade_end) return 1.0;
 
-    int cascade = shadowCascadeIndexDist(d);
+    // A face turned from the sun lies behind its own block's lit face, so it needs no taps.
+    float factor = 0.0;
+    if (ndotl > 0.0) {
+        int cascade = shadowCascadeIndexDist(d);
 
-    // Outward-normal bias so the surface's own texel does not self-shadow. The divisor adds
-    // more bias for grazing surfaces. The bias comes from the classified cascade, so a coarser
-    // fallback may self-shadow slightly.
-    float texel = shadow_params.cascades[cascade].texel;
-    float bias = min(shadow_params.normal_bias_scale * texel / max(ndotl, 0.2), texel * 3.0);
-    vec3 p = pos_rel - normal * bias;
+        // Outward-normal bias so the surface's own texel does not self-shadow. The divisor adds
+        // more bias for grazing surfaces. The bias comes from the classified cascade, so a coarser
+        // fallback may self-shadow slightly.
+        float texel = shadow_params.cascades[cascade].texel;
+        float bias = min(shadow_params.normal_bias_scale * texel / max(ndotl, 0.2), texel * 3.0);
+        vec3 p = pos_rel - normal * bias;
 
-    float factor = sampleShadowCascade(cascade, p);
-    while (factor < 0.0 && cascade < count - 1) {
-        cascade++;
-        factor = sampleShadowCascade(cascade, p);
-    }
-    if (factor < 0.0) return 1.0;
+        ShadowLookup near;
+        bool found = lookupShadowCascade(cascade, p, near);
+        while (!found && cascade < count - 1) {
+            cascade++;
+            found = lookupShadowCascade(cascade, p, near);
+        }
+        if (!found) return 1.0;
 
-    // Cross-fade with the next cascade around each split so the texel-size change does not
-    // show a seam. Skipped at blend 0, where smoothstep's edges would coincide.
-    if (cascade < count - 1 && shadow_params.blend_fraction > 0.0) {
-        float split = shadow_params.cascades[cascade].split_radius;
-        float band = split * shadow_params.blend_fraction;
-        float t = smoothstep(split - band, split, d);
-        float next_factor = t > 0.0 ? sampleShadowCascade(cascade + 1, p) : -1.0;
-        if (next_factor >= 0.0) factor = mix(factor, next_factor, t);
+        // Cross-fade with the next cascade around each split so the texel-size change does not
+        // show a seam. Skipped at blend 0, where smoothstep's edges would coincide.
+        float blend = 0.0;
+        ShadowLookup far = near;
+        if (cascade < count - 1 && shadow_params.blend_fraction > 0.0) {
+            float split = shadow_params.cascades[cascade].split_radius;
+            float band = split * shadow_params.blend_fraction;
+            blend = smoothstep(split - band, split, d);
+            if (blend > 0.0 && !lookupShadowCascade(cascade + 1, p, far)) blend = 0.0;
+        }
+        factor = shadowKernel(near, far, blend);
     }
 
     // Far fade: beyond the last split the map only covers the sphere, so fade to lit.

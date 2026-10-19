@@ -32,20 +32,25 @@ pub const Mips = struct {
     memory: vk.DeviceMemory = .null_handle,
     full_view: vk.ImageView = .null_handle,
     mip_views: []vk.ImageView = &.{},
-    width: u32 = 0,
-    height: u32 = 0,
+    /// The exact depth extent every build reduces into mip 0.
+    source_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
+
+    /// Mip `mip` is the source halved `mip + 1` times.
+    pub fn mipExtent(self: Mips, mip: usize) vk.Extent2D {
+        return .{ .width = @max(1, self.source_extent.width >> @intCast(mip + 1)), .height = @max(1, self.source_extent.height >> @intCast(mip + 1)) };
+    }
 
     pub fn size(self: Mips) [2]f32 {
-        return .{ @floatFromInt(self.width), @floatFromInt(self.height) };
+        const extent = self.mipExtent(0);
+        return .{ @floatFromInt(extent.width), @floatFromInt(extent.height) };
     }
 };
 
-/// The depth region a build reduces into mip 0.
+/// The depth region a build reduces into mip 0; its extent is the pyramid's `source_extent`.
 pub const Source = struct {
     view: vk.ImageView,
     layout: vk.ImageLayout,
     offset: [2]u32 = .{ 0, 0 },
-    extent: vk.Extent2D,
     reduce: Reduce,
 };
 
@@ -73,7 +78,6 @@ build_pipeline: vk.Pipeline = .null_handle,
 
 /// The main view's pyramid, sized for the depth buffer.
 main: Mips = .{},
-depth_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
 
 pub fn init(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, single_time: *core.SingleTime) !DepthPyramid {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.init" });
@@ -131,26 +135,23 @@ pub fn deinit(self: *DepthPyramid) void {
 pub fn recreate(self: *DepthPyramid, io: std.Io, depth_extent: vk.Extent2D) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recreate" });
     defer zone.end();
-    if (self.main.image != .null_handle and std.meta.eql(depth_extent, self.depth_extent)) return;
+    if (self.main.mip_views.len != 0 and std.meta.eql(depth_extent, self.main.source_extent)) return;
 
     self.destroyMips(&self.main);
-    self.depth_extent = depth_extent;
     self.main = try self.createMips(io, depth_extent, .min);
     std.log.info("DepthPyramid.recreate: pyramid image {any}", .{self.main.image});
 }
 
 /// Creates a pyramid for `source_extent`, every mip cleared to `reduce`'s far plane.
 pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, reduce: Reduce) !Mips {
-    var mips: Mips = .{
-        .width = @max(1, source_extent.width / 2),
-        .height = @max(1, source_extent.height / 2),
-    };
+    var mips: Mips = .{ .source_extent = source_extent };
     errdefer self.destroyMips(&mips);
-    const mip_count = std.math.log2_int(u32, @max(mips.width, mips.height)) + 1;
+    const extent = mips.mipExtent(0);
+    const mip_count = std.math.log2_int(u32, @max(extent.width, extent.height)) + 1;
 
     const image_info: vk.ImageCreateInfo = .{
         .image_type = .@"2d",
-        .extent = .{ .width = mips.width, .height = mips.height, .depth = 1 },
+        .extent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
         .mip_levels = mip_count,
         .array_layers = 1,
         .format = .r32_sfloat,
@@ -200,7 +201,7 @@ pub fn imageInfo(self: *const DepthPyramid, mips: Mips) vk.DescriptorImageInfo {
 
 /// Records a full pyramid build from `source`. Every write is visible to the culls.
 pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, source: Source) void {
-    if (mips.image == .null_handle or mips.mip_views.len == 0) return;
+    if (mips.mip_views.len == 0) return;
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recordBuild" });
     defer zone.end();
 
@@ -216,9 +217,8 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
         // general, so a memory barrier replaces an image barrier.
         if (mip > 0) core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true });
 
-        // Mip `mip`'s source extent is the original shifted right `mip` times.
-        const src_size: vk.Extent2D = .{ .width = @max(1, source.extent.width >> @intCast(mip)), .height = @max(1, source.extent.height >> @intCast(mip)) };
-        const dst_size: vk.Extent2D = .{ .width = @max(1, src_size.width / 2), .height = @max(1, src_size.height / 2) };
+        const src_size = if (mip == 0) mips.source_extent else mips.mipExtent(mip - 1);
+        const dst_size = mips.mipExtent(mip);
         const src_view = if (mip == 0) source.view else mips.mip_views[mip - 1];
         self.pushBuildSet(cmd, src_view, if (mip == 0) source.layout else .general, dst_view);
 

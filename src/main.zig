@@ -14,12 +14,12 @@ const Key = @import("Key.zig");
 pub const SpatialHash = @import("libs/spatial_hash.zig").SpatialHash;
 const utils = @import("libs/utils.zig");
 const Renderer = @import("Renderer.zig");
+const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
 const Ui = @import("Ui.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 pub const generator_loader = @import("world/generator_loader.zig");
 
 pub fn main(init: std.process.Init) !void {
-    var running: std.atomic.Value(bool) = .init(true);
     const gpa = init.gpa;
     const io = init.io;
 
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     defer vk_ctx.deinit(io);
 
     vk_ctx.setExtentFromWindow(input.window_size);
-    try vk_ctx.createSwapchainLocked(io, false, config.game_config.render_options.present_mode);
+    try vk_ctx.createSwapchainLocked(io, config.game_config.render_options.present_mode);
 
     var backend = try dvui.backend.init(.{
         .io = io,
@@ -98,10 +98,9 @@ pub fn main(init: std.process.Init) !void {
         .keymap = &keymap,
         .keymap_path = keymap_path,
         .worlds_path = worlds_path,
-        .running = &running,
         .config_section_states = .init(gpa),
         .ui_window = &ui_window,
-        .textures = try .load(io, gpa, ui_window.backend, config.game_config.render_options.selected_pack),
+        .textures = try loadTextures(io, gpa, ui_window.backend, &config.game_config.render_options.selected_pack),
     };
     defer ui.deinit(gpa);
     defer if (ui.menu_state.inGame()) game.deinit(io);
@@ -124,10 +123,10 @@ pub fn main(init: std.process.Init) !void {
     var screenshot_after = options.screenshot_after;
     var exit_on_screenshot = false;
 
-    while (running.load(.unordered)) {
+    while (ui.running) {
         wio.update();
         // Captured before the escape toggle, so gameplay input follows the page the events arrived on.
-        const playing = ui.menu_state.page == .game;
+        const playing = ui.menu_state.playing();
         try handleEvents(io, &input, &backend, &window, &events, &ui);
         // The previous frame's text focus still holds here, since dvui resets it in `begin`.
         const action_set = input.buttons.takeActions(&keymap, ui_window.textInputRequested() != null);
@@ -137,7 +136,6 @@ pub fn main(init: std.process.Init) !void {
 
         if (options.test_play) |timeout| if (elapsed_s >= timeout) {
             std.log.info("Test play timeout reached", .{});
-            running.store(false, .unordered);
             break;
         };
 
@@ -185,27 +183,22 @@ pub fn main(init: std.process.Init) !void {
             else => std.log.err("present failed: {}", .{err}),
         };
 
-        const screenshot_saved = vk_ctx.savePendingScreenshot(io, gpa) catch |err| saved: {
-            std.log.err("Failed to save screenshot: {any}", .{err});
-            break :saved false;
-        };
-        if (screenshot_saved and exit_on_screenshot) {
+        vk_ctx.startPendingScreenshotSave(io, gpa);
+        if (vk_ctx.pollScreenshotSave(io) and exit_on_screenshot) {
             std.log.info("Auto screenshot completed, exiting", .{});
-            running.store(false, .unordered);
             break;
         }
 
-        if (ui.menu_state.pending_game_deinit) {
-            ui.menu_state.pending_game_deinit = false;
-            vk_ctx.deviceWaitIdleLocked(io) catch |err| std.log.err("failed to wait for device idle before game deinit: {any}", .{err});
-            game.deinit(io);
-            vk_ctx.swapchain_needs_recreate = true;
+        switch (ui.menu_state.request) {
+            .none => {},
+            .game_deinit => {
+                vk_ctx.deviceWaitIdleLocked(io) catch |err| std.log.err("failed to wait for device idle before game deinit: {any}", .{err});
+                game.deinit(io);
+                vk_ctx.swapchain_needs_recreate = true;
+            },
+            .world_recreate => recreateWorld(io, gpa, &ui),
         }
-
-        if (ui.menu_state.pending_world_recreate) {
-            ui.menu_state.pending_world_recreate = false;
-            recreateWorld(io, gpa, &ui, &generators);
-        }
+        ui.menu_state.request = .none;
 
         tracy.frameMark(null);
     }
@@ -227,7 +220,29 @@ pub const Config = struct {
             else => return err,
         };
         defer file.close(io);
-        return utils.loadZon(Config, io, file, allocator, allocator);
+        var config = try utils.loadZon(Config, io, file, allocator, allocator);
+        config.normalize();
+        return config;
+    }
+
+    /// Clamps values that would crash or exhaust memory into the ranges the settings page allows.
+    /// The config load and the settings page run it.
+    pub fn normalize(self: *Config) void {
+        const game_config = &self.game_config;
+        const render_options = &game_config.render_options;
+        game_config.lowest_level = std.math.clamp(game_config.lowest_level, -8, 24);
+        game_config.highest_level = @max(std.math.clamp(game_config.highest_level, 0, 24), game_config.lowest_level);
+        game_config.lod_overlap = std.math.clamp(game_config.lod_overlap, -4, 8);
+        const shadow = &render_options.shadow;
+        shadow.lowest_shadow_level = std.math.clamp(shadow.lowest_shadow_level, -4, 24);
+        shadow.shadow_tile_size = @max(shadow.shadow_tile_size, Csm.min_tile_size);
+        shadow.shadow_map_size = std.math.clamp(shadow.shadow_map_size, Csm.min_map_size, Csm.max_map_size);
+        // maxCascadesInBudget counts layers of the trimmed map, so both sizes must be final.
+        shadow.cascade_count = std.math.clamp(shadow.cascade_count, 1, shadow.maxCascadesInBudget());
+        shadow.shadow_budget_ms = @max(shadow.shadow_budget_ms, Csm.min_budget_ms);
+        // Csm.relatchIntervals sanitizes the relatch trio, its only reader.
+        render_options.sky.star_brightness_min = std.math.clamp(render_options.sky.star_brightness_min, 0, 1);
+        render_options.sky.star_brightness_max = @max(std.math.clamp(render_options.sky.star_brightness_max, 0, 1), render_options.sky.star_brightness_min);
     }
 
     pub fn save(self: *const Config, io: std.Io, path: []const u8, config_lock: *std.Io.RwLock) !void {
@@ -281,6 +296,22 @@ fn pollInitialSize(events: *wio.EventQueue) wio.Size {
     return Input.default_size;
 }
 
+/// Loads the selected pack's menu textures. A pack that fails to load switches `selected_pack`
+/// to the default pack, so a bad name cannot keep the game from starting.
+fn loadTextures(io: std.Io, gpa: std.mem.Allocator, backend: dvui.Backend, selected_pack: *[]const u8) !Ui.Textures {
+    const default_pack = "default";
+    return Ui.Textures.load(io, gpa, backend, selected_pack.*) catch |err| {
+        if (std.mem.eql(u8, selected_pack.*, default_pack)) return err;
+        std.log.err("texture pack \"{s}\" failed to load ({any}), using \"{s}\"", .{ selected_pack.*, err, default_pack });
+        const pack_name = try gpa.dupe(u8, default_pack);
+        errdefer gpa.free(pack_name);
+        const textures: Ui.Textures = try .load(io, gpa, backend, default_pack);
+        gpa.free(selected_pack.*);
+        selected_pack.* = pack_name;
+        return textures;
+    };
+}
+
 fn surfaceLost(err: anyerror) anyerror {
     std.log.err("Vulkan surface lost; windowing-layer surface recreation is not implemented", .{});
     return err;
@@ -329,19 +360,19 @@ fn recreateSwapchain(io: std.Io, ui: *Ui, render_options: Renderer.RenderOptions
     if (ui.menu_state.inGame()) {
         try ui.game.renderer.recreateSwapchain(io);
     } else {
-        try vk_ctx.createSwapchainLocked(io, render_options.gamma_correction, render_options.present_mode);
+        try vk_ctx.createSwapchainLocked(io, render_options.present_mode);
     }
     vk_ctx.swapchain_needs_recreate = false;
 }
 
 /// Rebuilds the terrain world. A failure that closes the game also leaves it in the menu.
-fn recreateWorld(io: std.Io, gpa: std.mem.Allocator, ui: *Ui, generators: *generator_loader.Registry) void {
+fn recreateWorld(io: std.Io, gpa: std.mem.Allocator, ui: *Ui) void {
     ui.vk_ctx.deviceWaitIdleLocked(io) catch |err| {
         std.log.err("could not wait for the GPU before terrain recreation: {any}", .{err});
         ui.terrain_recreate_error = @errorName(err);
         return;
     };
-    ui.game.recreateWorld(io, gpa, ui.vk_ctx, generators) catch |err| {
+    ui.game.recreateWorld(io, gpa, ui.vk_ctx, ui.generators) catch |err| {
         std.log.err("terrain world recreation failed: {any}", .{err});
         ui.terrain_recreate_error = @errorName(err);
         switch (err) {
@@ -373,7 +404,7 @@ const Input = struct {
 };
 
 fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, win: *wio.Window, events: *wio.EventQueue, ui: *Ui) !void {
-    const playing = ui.menu_state.page == .game;
+    const playing = ui.menu_state.playing();
     if (playing) win.enableRelativeMouse(.{ .unaccelerated = true }) else win.disableRelativeMouse();
 
     while (events.pop()) |event| {
@@ -387,7 +418,7 @@ fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, win: *wio.Win
                 input.buttons.releaseAll();
                 ui.key_capture = null;
             },
-            .close => ui.running.store(false, .unordered),
+            .close => ui.running = false,
             .scroll_vertical => |scroll| if (playing) try ui.game.handleScroll(io, scroll),
             .mouse_relative => |mouse| if (playing and (mouse.x != 0 or mouse.y != 0)) ui.game.handleMouseMotion(io, mouse),
             .size_logical => |size| input.logical_size = size,

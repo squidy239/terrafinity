@@ -119,6 +119,9 @@ pub const Item = struct {
     }
 };
 
+/// The actions `Item.use` reacts to. A frame without any of them has no use to run.
+pub const use_actions: Key.ActionSet = .initMany(&.{ .use_item_primary, .use_item_secondary, .use_item_tertiary });
+
 /// A copy of the inputs and player state for one `Item.use`, taken on the frame
 /// thread so the use can run on another task.
 pub const UseContext = struct {

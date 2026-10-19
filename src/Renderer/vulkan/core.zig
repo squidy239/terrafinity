@@ -4,25 +4,23 @@ const tracy = @import("tracy");
 const vk = @import("vulkan");
 
 const DeviceProxy = vk.DeviceProxy;
-const Frustum = @import("Frustum.zig").Frustum;
 const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
 
 const near_plane: f32 = 0.01;
 
 pub const fullscreen_triangle_vertices: u32 = 3;
 
-/// View-projection and frustum of an origin-eye camera looking along the unit vector `front`.
-pub fn computeViewProjection(front: @Vector(3, f32), aspect: f32, fov_radians: f32) struct { projview: @Vector(16, f32), frustum: Frustum } {
-    // lookAtRH normalizes front × up (zero for a straight-up view): swap the up axis only there.
-    const up: @Vector(3, f32) = if (@abs(front[1]) > 1.0 - 1e-4) .{ 0, 0, 1 } else .{ 0, 1, 0 };
+/// View-projection of an origin-eye camera looking along the unit vector `front`.
+/// `front` must not be vertical: the camera's right axis is front × world up, which the sky shares.
+pub fn computeViewProjection(front: @Vector(3, f32), aspect: f32, fov_radians: f32) @Vector(16, f32) {
+    std.debug.assert(front[0] != 0 or front[2] != 0);
     const view = zm.matrix.Mat4f.lookAtRH(
         .{ .data = @Vector(3, f32){ 0, 0, 0 } },
         .{ .data = front },
-        .{ .data = up },
+        .{ .data = @Vector(3, f32){ 0, 1, 0 } },
     );
     const projection = makeInfReversedZProjRh(fov_radians, aspect, near_plane);
-    const projview: @Vector(16, f32) = @bitCast(projection.multiply(view).data);
-    return .{ .projview = projview, .frustum = Frustum.extractFrustumPlanes(projview) };
+    return @bitCast(projection.multiply(view).data);
 }
 
 fn makeInfReversedZProjRh(fov_y_radians: f32, aspect_w_by_h: f32, z_near: f32) zm.Mat4f {
@@ -917,6 +915,24 @@ pub fn createFrameDescriptorPool(dev: DeviceProxy, allocator: std.mem.Allocator,
 
     const layouts: [VulkanContext.max_frames_in_flight]vk.DescriptorSetLayout = @splat(layout);
     try dev.allocateDescriptorSets(&.{ .descriptor_pool = pool.*, .descriptor_set_count = @intCast(num_frames), .p_set_layouts = &layouts }, sets.*.ptr);
+}
+
+test "computeViewProjection right axis follows yaw at any pitch" {
+    const yaws: [4]f32 = .{ 0, 37, 145, 290 };
+    const pitches: [5]f32 = .{ -89.9, -60, 0, 89, 89.9 };
+    for (yaws) |yaw_degrees| {
+        const yaw = std.math.degreesToRadians(yaw_degrees);
+        for (pitches) |pitch_degrees| {
+            const pitch = std.math.degreesToRadians(pitch_degrees);
+            const front: @Vector(3, f32) = .{ @sin(yaw) * @cos(pitch), @sin(pitch), @cos(yaw) * @cos(pitch) };
+            const projview = computeViewProjection(front, 1.6, std.math.degreesToRadians(90.0));
+            // Row 0 is the right axis scaled by the projection: it must not roll as the view nears vertical.
+            const right: @Vector(3, f32) = .{ projview[0], projview[1], projview[2] };
+            const unit_right = right / @as(@Vector(3, f32), @splat(@sqrt(@reduce(.Add, right * right))));
+            const expected: @Vector(3, f32) = .{ -@cos(yaw), 0, @sin(yaw) };
+            for (@as([3]f32, expected), @as([3]f32, unit_right)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+        }
+    }
 }
 
 test "VulkanBackingAllocator alloc and free both pools" {

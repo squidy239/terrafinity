@@ -28,31 +28,40 @@ pub const FractalTerrainGenerator = struct {
         const gen = tracy.Zone.begin(.{ .src = @src() });
         defer gen.end();
 
-        const block_scale: i64 = @intFromFloat(ChunkPos.toScale(chunk_pos.level));
-        const chunk_span: i64 = ChunkSize * block_scale;
-        const chunk_min_y: i64 = @as(i64, chunk_pos.position[1]) * chunk_span;
+        const level = chunk_pos.level;
+        // Distance in blocks to the voxel above; a sub-block voxel checks the next block up.
+        const block_scale: i64 = if (level >= 0) @as(i64, 1) << @intCast(level) else 1;
+        const chunk_voxel_pos = @as(@Vector(3, i64), chunk_pos.position) * @as(@Vector(3, i64), @splat(ChunkSize));
+        const chunk_min_y = blockCoord(chunk_voxel_pos, level)[1];
+        const chunk_end_y = blockCoord(chunk_voxel_pos + @as(@Vector(3, i64), @splat(ChunkSize)), level)[1];
 
         // Chunks above the ceiling are open sky.
         if (chunk_min_y > self.params.terrainmax) return blocks.mergeUniform(.air);
         // Chunks below the floor are solid rock.
-        if (chunk_min_y + chunk_span < self.params.terrainmin) return blocks.mergeUniform(.stone);
+        if (chunk_end_y < self.params.terrainmin) return blocks.mergeUniform(.stone);
 
         var block_grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
         const gen_terra = tracy.Zone.begin(.{ .src = @src(), .name = "Gen3DSierpinskiBlocks" });
 
-        const chunk_block_pos = @as(@Vector(3, i64), chunk_pos.position) * @as(@Vector(3, i64), @splat(ChunkSize));
         const cell_size = self.cellSize();
         for (&block_grid, 0..) |*plane, x| {
             for (plane, 0..) |*row, y| {
                 for (row, 0..) |*block, z| {
                     const local: @Vector(3, i64) = .{ @intCast(x), @intCast(y), @intCast(z) };
-                    block.* = self.blockAt((chunk_block_pos + local) * @as(@Vector(3, i64), @splat(block_scale)), block_scale, cell_size);
+                    block.* = self.blockAt(blockCoord(chunk_voxel_pos + local, level), block_scale, cell_size);
                 }
             }
         }
         gen_terra.end();
 
         if (Chunk.getUniform(&block_grid)) |block| blocks.mergeUniform(block) else blocks.mergeGrid(&block_grid, grid_buffer);
+    }
+
+    /// Level-0 block containing voxel `voxel` of `level`. Finer levels floor to the block
+    /// they subdivide, so their detail chunks stay as fine as the fractal itself.
+    inline fn blockCoord(voxel: @Vector(3, i64), level: i32) @Vector(3, i64) {
+        if (level >= 0) return voxel * @as(@Vector(3, i64), @splat(@as(i64, 1) << @intCast(level)));
+        return voxel >> @splat(@intCast(-level));
     }
 
     fn blockAt(self: *const FractalTerrainGenerator, pos: @Vector(3, i64), block_scale: i64, cell_size: i64) Block {
@@ -206,4 +215,26 @@ comptime {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "Fractal sub-block chunks subdivide the level-0 blocks" {
+    var gen: FractalTerrainGenerator = .{ .params = .default, .seed = 0 };
+    var coarse_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
+    var coarse: Chunk.Encoding = .{ .uniform = .air };
+    gen.genChunk(std.testing.io, &coarse, .{ .level = 0, .position = @splat(0) }, &coarse_buffer);
+    coarse.toGrid(&coarse_buffer);
+
+    for ([_]u6{ 1, 2 }) |shift| {
+        var fine_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
+        var fine: Chunk.Encoding = .{ .uniform = .air };
+        gen.genChunk(std.testing.io, &fine, .{ .level = -@as(i32, shift), .position = @splat(0) }, &fine_buffer);
+        try std.testing.expect(fine == .grid);
+        for (fine.grid, 0..) |plane, x| {
+            for (plane, 0..) |row, y| {
+                for (row, 0..) |block, z| {
+                    try std.testing.expectEqual(coarse_buffer[x >> shift][y >> shift][z >> shift], block);
+                }
+            }
+        }
+    }
 }

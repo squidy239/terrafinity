@@ -87,7 +87,7 @@ cmd_buffers: [max_frames_in_flight]vk.CommandBuffer = undefined,
 image_acquired_semaphores: [max_frames_in_flight]vk.Semaphore = @splat(.null_handle),
 
 swapchain: vk.SwapchainKHR = .null_handle,
-swapchain_format: vk.Format = .b8g8r8a8_srgb,
+swapchain_format: vk.Format = .b8g8r8a8_unorm,
 swapchain_images: []SwapchainImage = &.{},
 swapchain_extent: vk.Extent2D = .{ .width = 800, .height = 600 },
 // The frame loop thread owns these flags, like every other swapchain field.
@@ -115,8 +115,12 @@ vkalloc: vk.AllocationCallbacks,
 screenshot_staging: ?ScreenshotStaging = null,
 /// Set by `requestScreenshot`; the next UI pass records the copy.
 screenshot_request: ?ScreenshotResolution = null,
-/// Set when a submitted frame copies the swapchain image; `savePendingScreenshot` saves it.
+/// Set when a frame records the copy; `startPendingScreenshotSave` hands it to `screenshot_save`.
 pending_screenshot: ?PendingScreenshot = null,
+/// The background PNG save; frame-thread owned, reaped by `pollScreenshotSave`.
+screenshot_save: ?std.Io.Future(bool) = null,
+/// Set by the save task as it finishes, so the frame thread reaps it without blocking.
+screenshot_save_done: std.atomic.Value(bool) = .init(false),
 
 /// One swapchain image and the resources indexed by its image index.
 pub const SwapchainImage = struct {
@@ -515,6 +519,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 }
 
 pub fn deinit(self: *VulkanContext, io: std.Io) void {
+    self.stopScreenshotSave(io);
     // Lock order is transfer then graphics, like deviceWaitIdleLocked: a transfer submit holds only
     // the transfer mutex and may be blocked on the graphics mutex, so taking the graphics mutex
     // first would deadlock deviceWaitIdle against a submit that is not queued yet.
@@ -574,7 +579,7 @@ fn destroySwapchainImages(self: *VulkanContext, images: []const SwapchainImage) 
 
 /// Creates the swapchain, or replaces it when a recreation is requested. Without a request,
 /// an existing swapchain stays, so a renderer init reuses the swapchain of the menu.
-pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, gamma_correction: bool, present_mode: PresentMode) !void {
+pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: PresentMode) !void {
     if (self.swapchain_extent.width == 0 or self.swapchain_extent.height == 0) {
         return error.InvalidWindowSize;
     }
@@ -601,7 +606,7 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, gamma_correction:
         return;
     }
 
-    const surface_format = try self.chooseSurfaceFormat(gamma_correction);
+    const surface_format = try self.chooseSurfaceFormat();
     const vk_present_mode = try self.choosePresentMode(present_mode);
 
     const min_for_mode: u32 = switch (vk_present_mode) {
@@ -664,15 +669,12 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, gamma_correction:
     self.swapchain_needs_recreate = false;
 }
 
-/// Returns the first preferred format that the surface supports, else the first surface format.
-fn chooseSurfaceFormat(self: *VulkanContext, gamma_correction: bool) !vk.SurfaceFormatKHR {
+/// Returns the first preferred UNORM format that the surface supports, else the first surface format.
+fn chooseSurfaceFormat(self: *VulkanContext) !vk.SurfaceFormatKHR {
     const surface_formats = try self.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(self.pdev, self.surface, self.allocator);
     defer self.allocator.free(surface_formats);
 
-    const preferred_formats: [2]vk.Format = if (gamma_correction)
-        .{ .b8g8r8a8_srgb, .r8g8b8a8_srgb }
-    else
-        .{ .b8g8r8a8_unorm, .r8g8b8a8_unorm };
+    const preferred_formats: [2]vk.Format = .{ .b8g8r8a8_unorm, .r8g8b8a8_unorm };
     for (preferred_formats) |preferred| {
         for (surface_formats) |surface_format| {
             if (surface_format.format == preferred) return surface_format;
@@ -872,7 +874,10 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
         // alone is insufficient because VkPipelineStageFlags2 access scopes only include
         // explicitly specified stages, and the present engine read barriers span multiple stages.
         .{ .semaphore = self.image_acquired_semaphores[ctx.frame_index], .value = 0, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
-        .{ .semaphore = self.transfer_semaphore, .value = current_transfer_val, .stage_mask = .{ .vertex_attribute_input = true }, .device_index = 0 },
+        // The chunk shaders read uploaded face data in the compute, task, and mesh stages
+        // (the in-frame face-buffer barrier narrows the dependency to those reads), so the
+        // wait must cover every stage: no chunk pipeline has a vertex input stage any more.
+        .{ .semaphore = self.transfer_semaphore, .value = current_transfer_val, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
         .{ .semaphore = self.graphics_timeline_semaphore, .value = prev_graphics_val, .stage_mask = .{ .top_of_pipe = true }, .device_index = 0 },
     };
 
@@ -982,12 +987,31 @@ fn destroyScreenshotStaging(self: *VulkanContext) void {
     self.screenshot_staging = null;
 }
 
+/// Bytes per texel of the swapchain formats the screenshot path can save, or null.
+/// `savePendingScreenshot` swizzles BGRA and hands RGBA straight to zignal, so only 8-bit
+/// RGBA/BGRA formats work; a wider texel would also overrun the staging buffer.
+fn screenshotBytesPerTexel(format: vk.Format) ?u32 {
+    return switch (format) {
+        .b8g8r8a8_srgb, .b8g8r8a8_unorm, .r8g8b8a8_srgb, .r8g8b8a8_unorm => 4,
+        else => null,
+    };
+}
+
 /// Records the requested screenshot copy of `image`, which also moves `image` to present layout.
 /// Returns false and records nothing when no screenshot is requested.
 pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image, extent: vk.Extent2D) !bool {
     const resolution = self.screenshot_request orelse return false;
     self.screenshot_request = null;
-    const buffer = try self.ensureScreenshotStaging(@as(vk.DeviceSize, extent.width) * extent.height * 4);
+    // The running save reads the staging buffer, so a second shot would overwrite it.
+    if (self.screenshot_save != null or self.pending_screenshot != null) {
+        std.log.warn("Screenshot skipped: the previous screenshot is still saving", .{});
+        return false;
+    }
+    const bytes_per_texel = screenshotBytesPerTexel(self.swapchain_format) orelse {
+        std.log.err("Screenshot unsupported for swapchain format {s}", .{@tagName(self.swapchain_format)});
+        return error.UnsupportedScreenshotFormat;
+    };
+    const buffer = try self.ensureScreenshotStaging(@as(vk.DeviceSize, extent.width) * extent.height * bytes_per_texel);
     const to_transfer = core.makeImageBarrier2(image, .color_attachment_optimal, .transfer_src_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .copy = true }, .{ .transfer_read = true }, .{ .color = true });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&to_transfer)[0..1]);
     const region: vk.BufferImageCopy = .{ .buffer_offset = 0, .buffer_row_length = 0, .buffer_image_height = 0, .image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 }, .image_offset = .{ .x = 0, .y = 0, .z = 0 }, .image_extent = .{ .width = extent.width, .height = extent.height, .depth = 1 } };
@@ -998,40 +1022,98 @@ pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, im
     return true;
 }
 
-/// Waits for the submitted copy, then saves the pending screenshot as a PNG.
-/// Returns false when no screenshot is pending. A failed save discards the screenshot.
-pub fn savePendingScreenshot(self: *VulkanContext, io: std.Io, allocator: std.mem.Allocator) !bool {
-    const pending = self.pending_screenshot orelse return false;
+/// Hands the pending screenshot to a background save task; call after the copy's frame is submitted.
+/// The frame thread never waits for the GPU copy or the encode, which take seconds at 8K in Debug.
+pub fn startPendingScreenshotSave(self: *VulkanContext, io: std.Io, allocator: std.mem.Allocator) void {
+    const pending = self.pending_screenshot orelse return;
     self.pending_screenshot = null;
-    // A failed wait leaves the staging contents undefined, so the save does not run.
-    try self.waitSubmittedFrames();
-
     const native = pending.extent;
-    const target = pending.resolution.targetExtent(native);
+    const job: ScreenshotJob = .{
+        .vk_ctx = self,
+        .allocator = allocator,
+        .frame_number = self.frame_number.load(.acquire),
+        .pixels = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * 4],
+        .bgra = self.swapchain_format == .b8g8r8a8_srgb or self.swapchain_format == .b8g8r8a8_unorm,
+        .native = native,
+        .target = pending.resolution.targetExtent(native),
+    };
+    self.screenshot_save_done.store(false, .monotonic);
+    self.screenshot_save = io.concurrent(saveScreenshot, .{ io, job }) catch io.async(saveScreenshot, .{ io, job });
+}
+
+/// Reaps a finished save task without blocking. Returns true once per successfully written screenshot.
+pub fn pollScreenshotSave(self: *VulkanContext, io: std.Io) bool {
+    if (!self.screenshot_save_done.load(.acquire)) return false;
+    var future = self.screenshot_save orelse return false;
+    self.screenshot_save = null;
+    return future.await(io);
+}
+
+/// Cancels and awaits a running save task, which reads the staging buffer.
+fn stopScreenshotSave(self: *VulkanContext, io: std.Io) void {
+    var future = self.screenshot_save orelse return;
+    self.screenshot_save = null;
+    _ = future.cancel(io);
+}
+
+/// What the save task needs, copied on the frame thread. `pixels` points into the staging
+/// buffer, which no copy overwrites while the task runs.
+const ScreenshotJob = struct {
+    vk_ctx: *VulkanContext,
+    allocator: std.mem.Allocator,
+    frame_number: u64,
+    pixels: []u8,
+    bgra: bool,
+    native: vk.Extent2D,
+    target: vk.Extent2D,
+};
+
+/// Waits for the copy's frame, then writes the PNG. Logs failures and returns whether the file was written.
+fn saveScreenshot(io: std.Io, job: ScreenshotJob) bool {
+    defer job.vk_ctx.screenshot_save_done.store(true, .release);
+    writeScreenshot(io, job) catch |err| {
+        std.log.err("Failed to save screenshot: {any}", .{err});
+        return false;
+    };
+    return true;
+}
+
+fn writeScreenshot(io: std.Io, job: ScreenshotJob) !void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "saveScreenshot" });
+    defer zone.end();
+    const start: std.Io.Timestamp = .now(io, .awake);
+    // A failed wait leaves the staging contents undefined, so the save does not run.
+    try job.vk_ctx.waitFrame(job.frame_number);
+    const copied: std.Io.Timestamp = .now(io, .awake);
     try std.Io.Dir.cwd().createDirPath(io, "screenshots");
     // In-place BGRA->RGBA swizzle for the BGRA swapchain formats only: the r8g8b8a8
     // fallback already stores the bytes in the order zignal writes out.
-    const src_bytes = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * 4];
-    if (self.swapchain_format == .b8g8r8a8_srgb or self.swapchain_format == .b8g8r8a8_unorm) {
-        for (std.mem.bytesAsSlice([4]u8, src_bytes)) |*pixel| std.mem.swap(u8, &pixel[0], &pixel[2]);
-    }
+    if (job.bgra) for (std.mem.bytesAsSlice([4]u8, job.pixels)) |*pixel| std.mem.swap(u8, &pixel[0], &pixel[2]);
+    const swizzled: std.Io.Timestamp = .now(io, .awake);
     const Image = zignal.Image(zignal.Rgba(u8));
-    const src_img: Image = .initFromBytes(native.height, native.width, src_bytes);
+    const src_img: Image = .initFromBytes(job.native.height, job.native.width, job.pixels);
 
     var path_buf: [256]u8 = undefined;
     const ts = std.Io.Timestamp.now(io, .real).toSeconds();
-    const path = try std.mem.print(&path_buf, "screenshots/screenshot_{d}_{d}x{d}.png", .{ ts, target.width, target.height });
-    if (std.meta.eql(target, native)) {
-        try src_img.save(io, allocator, path);
+    const path = try std.mem.print(&path_buf, "screenshots/screenshot_{d}_{d}x{d}.png", .{ ts, job.target.width, job.target.height });
+    var resized = swizzled;
+    if (std.meta.eql(job.target, job.native)) {
+        try src_img.save(io, job.allocator, path);
     } else {
-        const dst_bytes = try allocator.alloc(u8, @as(usize, target.width) * target.height * 4);
-        defer allocator.free(dst_bytes);
-        const dst_img: Image = .initFromBytes(target.height, target.width, dst_bytes);
-        src_img.resize(io, allocator, dst_img, .bilinear);
-        try dst_img.save(io, allocator, path);
+        const dst_bytes = try job.allocator.alloc(u8, @as(usize, job.target.width) * job.target.height * 4);
+        defer job.allocator.free(dst_bytes);
+        const dst_img: Image = .initFromBytes(job.target.height, job.target.width, dst_bytes);
+        src_img.resize(io, job.allocator, dst_img, .bilinear);
+        resized = .now(io, .awake);
+        try dst_img.save(io, job.allocator, path);
     }
-    std.log.info("Screenshot saved: {s}", .{path});
-    return true;
+    std.log.info("Screenshot saved: {s} (copy wait {d} ms, swizzle {d} ms, resize {d} ms, encode {d} ms)", .{
+        path,
+        start.durationTo(copied).toMilliseconds(),
+        copied.durationTo(swizzled).toMilliseconds(),
+        swizzled.durationTo(resized).toMilliseconds(),
+        resized.untilNow(io, .awake).toMilliseconds(),
+    });
 }
 
 /// Vulkan host allocation callbacks backed by a Zig allocator. A header before each block records its layout.
@@ -1126,5 +1208,5 @@ test "VulkanRenderer mesh upload" {
     const neighbor_faces: [6]Chunk.Encoding.Face = @splat(.{ .uniform = .air });
 
     const chunk_pos: World.ChunkPos = .{ .level = 0, .position = .{ 0, 0, 0 } };
-    try iface.addChunk(std.testing.io, chunk_pos, .{ .grid = &grid }, &neighbor_faces);
+    try iface.addChunk(std.testing.io, chunk_pos, .{ .grid = &grid }, &neighbor_faces, .stream);
 }

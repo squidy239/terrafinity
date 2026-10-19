@@ -13,20 +13,21 @@ const uint max_total_group_count = 1u << 22u, spill_group_count = 1u << 15u;
 void finalizeList(uint list_index) {
     ListBuffer lists = pc.globals.lists;
     ListState list = lists.items[list_index];
-    uint raw = list.count;
+    uint requested = list.count;
     // A dispatch covers neither more batches than the list holds nor more workgroups than one dispatch may hold.
-    list.count = min(min(raw, list.capacity), max_total_group_count);
+    list.count = min(min(requested, list.capacity), max_total_group_count);
     list.group_x = list.count > max_group_count ? spill_group_count : list.count;
     list.group_y = list.count == 0u ? 0u : (list.count + list.group_x - 1u) / list.group_x;
     list.group_z = 1u;
     // The cull reserved batches past the dispatch without drawing them, so the late cull withholds the drawn-early flag.
-    list.pad0 = raw > list.count ? 1u : 0u;
+    list.pad0 = requested > list.count ? 1u : 0u;
     lists.items[list_index] = list;
 }
 
 void main() {
-    View view = pc.globals.views[pc.view];
-    if (pc.phase == phase_early) { finalizeList(view.early_list); return; }
-    if ((view.flags & view_shadow) == 0u) finalizeList(view.transparent_list);
-    finalizeList(view.late_list);
+    // One workgroup per view, matching the cull's dispatch rows.
+    View view = pc.globals.views[pc.view + gl_WorkGroupID.x];
+    if (pc.phase == phase_early) { finalizeList(view.lists[phase_early]); return; }
+    if ((view.flags & view_shadow) == 0u) finalizeList(view.lists[phase_transparent]);
+    finalizeList(view.lists[phase_late]);
 }

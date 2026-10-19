@@ -84,18 +84,9 @@ pub fn build(b: *std.Build) void {
         const generator = b.addLibrary(.{
             .name = kind_name ++ "_generator",
             .linkage = .dynamic,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/generator_root.zig"),
-                .target = target,
-                .optimize = optimize,
-                .sanitize_thread = sanitize_thread,
-            }),
+            .root_module = createGeneratorModule(b, &deps, target, optimize, sanitize_thread, kind),
             .use_llvm = use_llvm,
         });
-        const generator_options = b.addOptions();
-        generator_options.addOption(GeneratorKind, "generator", kind);
-        generator.root_module.addOptions("generator_select", generator_options);
-        configureModule(&deps, generator.root_module);
         exe.step.dependOn(&b.addInstallFileWithDir(
             generator.getEmittedBin(),
             .{ .custom = "generators" },
@@ -137,10 +128,12 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
+    const test_filters = b.option([]const []const u8, "test_filter", "Only run tests whose name contains the given substrings") orelse &.{};
+
     const tests = b.addTest(.{
         .root_module = root_module,
         .use_llvm = use_llvm,
-        .filters = b.option([]const []const u8, "test_filter", "Only run tests whose name contains the given substrings") orelse &.{},
+        .filters = test_filters,
     });
 
     tests.root_module.addCSourceFile(.{
@@ -152,12 +145,44 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addInstallArtifact(tests, .{}).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    // Generator tests are only reachable from generator_root.zig, which the exe never imports.
+    inline for (comptime std.enums.values(GeneratorKind)) |kind| {
+        const generator_tests = b.addTest(.{
+            .root_module = createGeneratorModule(b, &deps, target, optimize, sanitize_thread, kind),
+            .use_llvm = use_llvm,
+            .filters = test_filters,
+        });
+        test_step.dependOn(&b.addRunArtifact(generator_tests).step);
+    }
+
     const bench = b.addTest(.{ .root_module = root_module, .use_llvm = use_llvm, .filters = &.{"benchmark mesh"} });
     b.step("bench", "Run mesher benchmarks").dependOn(&b.addRunArtifact(bench).step);
 }
 
 /// Each kind builds `<kind>_generator`, installed as `<kind>.generator` and embedded as `<kind>_generator_bin`.
 const GeneratorKind = enum { terrain, planet, voxelgame, sponge, fractal };
+
+/// Root module for one generator: `generator_root.zig` with that kind's `generator_select` options.
+fn createGeneratorModule(
+    b: *std.Build,
+    deps: *const Deps,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    sanitize_thread: bool,
+    kind: GeneratorKind,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/generator_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
+    });
+    const generator_options = b.addOptions();
+    generator_options.addOption(GeneratorKind, "generator", kind);
+    mod.addOptions("generator_select", generator_options);
+    configureModule(deps, mod);
+    return mod;
+}
 
 const Deps = struct {
     rocksdb: *std.Build.Module,

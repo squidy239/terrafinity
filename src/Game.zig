@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 
@@ -59,6 +60,10 @@ save_future: TaskFuture(saveFuture) = null,
 entity_update_is_running: std.atomic.Value(bool) = .init(false),
 entity_drain_future: TaskFuture(updateEntities) = null,
 
+/// Set while an item use runs. Use actions fire every frame they are held, so a frame
+/// skips its use until the previous one finishes instead of piling up edits.
+item_use_is_running: std.atomic.Value(bool) = .init(false),
+
 group: std.Io.Group = .init,
 /// The next frame handles this error and closes the game.
 deferred_error: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(@intFromError(error.NoError)),
@@ -67,6 +72,8 @@ options: *Options,
 options_lock: *std.Io.RwLock,
 
 last_frametime: std.Io.Timestamp,
+/// The thread that runs `frame`. Group tasks lower the priority of every other thread they run on.
+frame_thread: std.Thread.Id,
 
 debug_menu: struct {
     fps: f32 = 0,
@@ -228,6 +235,7 @@ pub fn init(
     generators: *generator_loader.Registry,
 ) !void {
     game.* = .{
+        .frame_thread = std.Thread.getCurrentId(),
         .last_frametime = .now(io, .awake),
         .game_arena = .init(allocator),
         .options = game_options,
@@ -621,12 +629,41 @@ fn handleErrors(self: *@This()) !void {
 }
 
 fn groupAsync(self: *Game, io: std.Io, function: anytype, args: anytype) void {
-    const wrapper = struct {
-        fn handler(game: *Game, fn_args: @TypeOf(args)) Io.Cancelable!void {
+    self.group.async(io, GroupTask(function, @TypeOf(args)).run, .{ self, args });
+}
+
+/// Like `groupAsync`, but a full pool spawns a thread instead of running the task inline,
+/// so a long task started by the frame never stalls it.
+fn groupConcurrent(self: *Game, io: std.Io, function: anytype, args: anytype) void {
+    const run = GroupTask(function, @TypeOf(args)).run;
+    self.group.concurrent(io, run, .{ self, args }) catch self.group.async(io, run, .{ self, args });
+}
+
+fn GroupTask(comptime function: anytype, comptime Args: type) type {
+    return struct {
+        fn run(game: *Game, fn_args: Args) Io.Cancelable!void {
+            if (std.Thread.getCurrentId() != game.frame_thread) lowerWorkerPriority();
             @call(.always_inline, function, fn_args) catch |err| return game.deferError(err);
         }
     };
-    self.group.async(io, wrapper.handler, .{ self, args });
+}
+
+/// Nice value of the worker threads that run group tasks.
+const worker_nice = 10;
+
+/// Lowers the calling worker thread's priority once. Chunk loads keep every core busy while
+/// streaming, and at equal priority the scheduler preempts the frame thread for milliseconds
+/// at a time. Workers still use every idle core. Linux only: elsewhere this does nothing.
+fn lowerWorkerPriority() void {
+    if (builtin.os.tag != .linux) return;
+    const thread = struct {
+        threadlocal var lowered = false;
+    };
+    if (thread.lowered) return;
+    thread.lowered = true;
+    // With PRIO_PROCESS, `who = 0` names the calling thread, not the whole process. Failure only keeps the default priority.
+    const prio_process = 0;
+    _ = std.os.linux.syscall3(.setpriority, prio_process, 0, worker_nice);
 }
 
 /// Hands a background task's error to the next frame. Cancellation passes through.
@@ -641,12 +678,15 @@ pub fn handleMouseMotion(self: *@This(), io: std.Io, mouse_motion: wio.Position)
     defer z.end();
     const view_dir_diff = @Vector(2, f32){ mouse_motion.y, mouse_motion.x } * @as(@Vector(2, f32), @splat(self.snapshotOptions(io).mouse_sensitivity));
 
-    const small_f32 = 0.00001;
-
     const view_direction = &self.player().view_direction;
     view_direction.* -= @Vector(3, f32){ view_dir_diff[0], view_dir_diff[1], 0 };
-    view_direction[0] = std.math.clamp(view_direction[0], -90 + small_f32, 90 - small_f32);
+    view_direction[0] = std.math.clamp(view_direction[0], -max_pitch_degrees, max_pitch_degrees);
+    // Unbounded yaw loses f32 precision after many turns.
+    view_direction[1] = @mod(view_direction[1], 360);
 }
+
+/// Short of vertical, so the camera's right axis (front × world up) never vanishes or flips sign.
+const max_pitch_degrees: f32 = 89.9;
 
 pub fn handleScroll(self: *@This(), io: std.Io, scroll: f32) !void {
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "handleScroll" });
@@ -671,6 +711,9 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
     if (actions.contains(.spawn_explosive)) self.spawnExplosive(io) catch |err|
         std.log.err("error spawning explosive: {any}", .{err});
     const item = self.player().selectedItem() orelse return;
+    if (actions.intersectWith(Item.use_actions).count() == 0) return;
+    if (self.item_use_is_running.load(.acquire)) return;
+    self.item_use_is_running.store(true, .release);
     const use: Item.UseContext = .{
         .actions = actions.*,
         .player_pos = self.player().body.pos,
@@ -678,7 +721,8 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
         .sphere_size = options.sphere_size,
         .sphere_block = options.sphere_block,
     };
-    self.groupAsync(io, itemAction, .{ self, io, item, use });
+    // An edit can take tens of milliseconds, too long to run inline on the frame thread.
+    self.groupConcurrent(io, itemAction, .{ self, io, item, use });
 }
 
 fn spawnExplosive(self: *@This(), io: std.Io) !void {
@@ -700,6 +744,7 @@ fn spawnExplosive(self: *@This(), io: std.Io) !void {
 fn itemAction(self: *@This(), io: std.Io, item: Item.Item, use: Item.UseContext) !void {
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "itemAction" });
     defer z.end();
+    defer self.item_use_is_running.store(false, .release);
     var editor: World.Editor = .{ .world = &self.world, .temp_allocator = self.allocator };
     defer editor.clear();
     try item.use(&editor, use);

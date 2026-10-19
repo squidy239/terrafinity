@@ -81,19 +81,20 @@ vec3 drawStars(vec3 dir) {
     return col;
 }
 
-vec3 drawSun(vec3 dir, vec3 sdir) {
+vec3 drawSun(vec3 dir) {
     // The sun term is a product of a frame-constant horizon factor, so a below-horizon sun
     // contributes nothing: skip the disc and the (expensive) glow exponent for those pixels.
     float above_horizon = sky.sun_above_horizon;
     if (above_horizon <= 0.0) return vec3(0.0);
-    float cos_a = dot(dir, sdir);
+    float cos_a = dot(dir, sky.sun_dir.xyz);
     float ang = acos(clamp(cos_a, -1.0, 1.0));
     float disc = 1.0 - smoothstep(sky.sun_angular_radius * 0.9, sky.sun_angular_radius, ang);
     float glow = pow(max(cos_a, 0.0), max(sky.sun_glow_power, 1.0));
     return (sky.sun_color.xyz * disc + sky.sun_glow_color.xyz * glow) * sky.sun_intensity * above_horizon;
 }
 
-vec3 drawMoon(vec3 dir, vec3 mdir) {
+vec3 drawMoon(vec3 dir) {
+    vec3 mdir = sky.moon_dir.xyz;
     float above_horizon = sky.moon_above_horizon;
     if (above_horizon <= 0.0) return vec3(0.0);
     float ang = acos(clamp(dot(dir, mdir), -1.0, 1.0));
@@ -108,7 +109,7 @@ vec3 drawMoon(vec3 dir, vec3 mdir) {
     return sky.moon_color.xyz * disc * lit * sky.moon_phase * above_horizon;
 }
 
-vec3 drawPlanets(vec3 dir, vec3 sdir) {
+vec3 drawPlanets(vec3 dir) {
     vec3 col = vec3(0.0);
     int n = min(int(sky.planet_count), 4);
     for (int i = 0; i < n; i++) {
@@ -119,19 +120,19 @@ vec3 drawPlanets(vec3 dir, vec3 sdir) {
         if (above_horizon <= 0.0) continue;
         float ang = acos(clamp(dot(dir, pdir), -1.0, 1.0));
         float disc = 1.0 - smoothstep(sky.planet_radii[i] * 0.9, sky.planet_radii[i], ang);
-        float illum = clamp(dot(pdir, sdir) * 0.5 + 0.5, 0.0, 1.0);
+        float illum = clamp(dot(pdir, sky.sun_dir.xyz) * 0.5 + 0.5, 0.0, 1.0);
         col += sky.planet_colors[i].xyz * disc * (0.2 + 0.8 * illum) * above_horizon;
     }
     return col;
 }
 
-vec3 gradient(vec3 dir, vec3 sdir, float day_factor) {
+vec3 gradient(vec3 dir) {
     float h = dir.y;
     float h_up = clamp(h, 0.0, 1.0);
     vec3 day_col = mix(sky.horizon_color.xyz, sky.zenith_color.xyz, pow(h_up, 1.0 / max(sky.transition_power, 0.001)));
     day_col = mix(day_col, sky.ground_color.xyz, 1.0 - smoothstep(-0.2, 0.0, h));
 
-    float sun_elev = sdir.y;
+    float sun_elev = sky.sun_dir.y;
     float twilight = 1.0 - smoothstep(0.02, 0.4, abs(sun_elev));
 
     // h_up^1.5 and the sun terms below are integer/half exponents: multiply them out
@@ -139,12 +140,12 @@ vec3 gradient(vec3 dir, vec3 sdir, float day_factor) {
     vec3 night_col = mix(vec3(0.012, 0.016, 0.03), vec3(0.05, 0.08, 0.17), h_up * sqrt(h_up));
     night_col = mix(night_col, vec3(0.008, 0.008, 0.012), 1.0 - smoothstep(-0.1, 0.0, h));
 
-    vec3 col = mix(night_col, day_col, day_factor);
+    vec3 col = mix(night_col, day_col, sky.day_factor);
 
     // Scatter tint hugs the horizon when the sun is low (dusk/dawn).
     float sun_down = max(0.0, 1.0 - sun_elev);
     float sun_horizon = sun_down * sun_down;
-    float sun_dot = max(dot(dir, sdir), 0.0);
+    float sun_dot = max(dot(dir, sky.sun_dir.xyz), 0.0);
     float sun_dot2 = sun_dot * sun_dot;
     float halo = sun_dot2 * sun_dot2 * sun_dot2 * sun_dot2;
     col += sky.sun_scatter.xyz * sun_horizon * twilight * 0.45;
@@ -156,15 +157,11 @@ void main() {
     vec2 ndc = out_uv * 2.0 - 1.0;
     vec3 dir = normalize(sky.camera_front.xyz + sky.camera_side.xyz * (ndc.x * sky.tan_factor) - sky.camera_up.xyz * (ndc.y * sky.tan_half));
 
-    vec3 sdir = sky.sun_dir.xyz;
-    vec3 mdir = sky.moon_dir.xyz;
-    float day_factor = sky.day_factor;
-
-    vec3 col = gradient(dir, sdir, day_factor);
-    if (day_factor < 1.0) col += drawStars(dir) * (1.0 - day_factor);
-    col += drawSun(dir, sdir);
-    col += drawMoon(dir, mdir);
-    col += drawPlanets(dir, sdir);
+    vec3 col = gradient(dir);
+    if (sky.day_factor < 1.0) col += drawStars(dir) * (1.0 - sky.day_factor);
+    col += drawSun(dir);
+    col += drawMoon(dir);
+    col += drawPlanets(dir);
 
     col *= sky.exposure;
     out_color = vec4(col, 1.0);

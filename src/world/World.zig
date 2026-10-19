@@ -519,7 +519,9 @@ pub const Editor = struct {
             for (sides_changed) |sides| {
                 const chunk_pos = it.next().?.key_ptr.*;
                 for (sides, std.enums.values(Chunk.Encoding.FaceRotation)) |changed, rotation| {
-                    if (changed) try remesh_neighbors.put(chunk_pos.offset(rotation), {});
+                    const neighbor = chunk_pos.offset(rotation);
+                    // An edited neighbor already remeshes after every merge, so it needs no second pass.
+                    if (changed and !self.edit_buffer.contains(neighbor)) try remesh_neighbors.put(neighbor, {});
                 }
             }
         }

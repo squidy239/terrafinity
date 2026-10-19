@@ -434,7 +434,6 @@ pub const MeshBuffer = struct {
     /// Byte offset of the mesh's region in the face buffer; a multiple of 4.
     byte_offset: vk.DeviceSize,
     byte_count: vk.DeviceSize,
-    meshlet_count: u32,
     direction_ends: [meshlet.direction_count]u16,
     gpu_index: u32,
 
@@ -891,12 +890,13 @@ pub const View = extern struct {
     flags: Flags,
     /// Face directions that can face the view at all.
     direction_mask: u32,
-    /// Bit of the meshlet visibility word this view records into.
+    /// Bit of the meshlet and instance visibility words this view records into.
     visibility_bit: u32,
-    early_list: u32,
-    late_list: u32,
-    transparent_list: u32,
-    _pad: [3]u32 = @splat(0),
+    /// List index per `Phase`.
+    lists: [3]u32,
+    /// Shadow views: the tile's bit in `MeshletScene.shadow_early_tiles`.
+    shadow_slot: u32 = 0,
+    _pad: [2]u32 = @splat(0),
 
     pub const Flags = packed struct(u32) {
         occlusion: bool,
@@ -940,7 +940,8 @@ pub const Globals = extern struct {
     lists: u64,
     stats: u64,
     instance_count: u32,
-    _pad: [3]u32 = @splat(0),
+    _pad: u32 = 0,
+    shadow_early_tiles: u64,
 };
 
 /// Push constants shared by every meshlet pipeline stage. Mirrors meshlet.glsl.
@@ -958,10 +959,10 @@ comptime {
     // Pin every size and field offset against meshlet.glsl; a same-size field reorder keeps @sizeOf valid.
     const mirrors = .{
         .{ Instance, 48, .{ .{ "origin_scale", 0 }, .{ "data_word", 16 }, .{ "meshlet_count", 20 }, .{ "flags", 24 }, .{ "direction_ends", 28 }, .{ "_pad", 40 } } },
-        .{ View, 224, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "early_list", 200 }, .{ "late_list", 204 }, .{ "transparent_list", 208 }, .{ "_pad", 212 } } },
+        .{ View, 224, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "shadow_slot", 212 }, .{ "_pad", 216 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "_pad", 24 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 64, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 } } },
+        .{ Globals, 64, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_early_tiles", 56 } } },
         .{ PushConstants, 32, .{ .{ "globals", 0 }, .{ "view", 8 }, .{ "phase", 12 }, .{ "sun", 16 } } },
     };
     for (mirrors) |mirror| {
@@ -977,7 +978,7 @@ pub const max_shadow_tiles = 32;
 pub const max_views = 1 + max_shadow_tiles;
 pub const main_view: u32 = 0;
 
-/// Main view's three lists, then early/late regions the shadow tiles reuse one after another.
+/// Main view's three lists, then the shadow early region the tiles split and the late region they reuse one after another.
 const BatchRegion = enum(u32) { main_early, main_late, main_transparent, shadow_early, shadow_late };
 const batch_region_count = std.enums.values(BatchRegion).len;
 pub const list_count = 3 + 2 * max_shadow_tiles;
@@ -1040,13 +1041,16 @@ pub const MeshletScene = struct {
     /// One past the highest slot that may hold a live instance.
     max_allocated_index: u32 = 0,
 
-    /// One u32 per slot: nonzero when the instance passed the main view's last late cull.
+    /// One u32 per slot: bit `View.visibility_bit` is set when the instance passed that view's last late cull.
+    /// A second run of one u32 per slot follows: `shadow_early_tiles`, see `shadowEarlyTilesRange`.
     instance_visibility: []align(cull_buffer_alignment.toByteUnits()) u32 = &.{},
     instance_visibility_buffer: vk.Buffer = .null_handle,
     /// Byte offset of `instance_visibility` within its backing VkBuffer.
     instance_visibility_offset: vk.DeviceSize = 0,
-    /// True when the visibility buffer holds garbage; the next frame zero-fills it before the early cull.
-    instance_visibility_needs_clear: bool = true,
+    /// The frame number that recorded the visibility buffer's zero-fill, or null while a fresh
+    /// buffer holds garbage. The frame number advances only when a frame is submitted, so a match
+    /// means the frame that recorded the fill was abandoned, and the next frame must record it again.
+    instance_visibility_clear_frame: ?u64 = null,
 
     frames: [VulkanContext.max_frames_in_flight]FrameResources = @splat(.{}),
     /// Batches each list region holds.
@@ -1081,7 +1085,7 @@ pub const MeshletScene = struct {
     fn allocInstanceBuffers(self: *MeshletScene, capacity: usize) !void {
         const instances = try self.memory.cpuToGpu().alignedAlloc(Instance, cull_buffer_alignment, capacity);
         errdefer self.memory.cpuToGpu().free(instances);
-        const visibility = try self.memory.gpuOnly().alignedAlloc(u32, cull_buffer_alignment, capacity);
+        const visibility = try self.memory.gpuOnly().alignedAlloc(u32, cull_buffer_alignment, 2 * capacity);
         // Only the tail is uninitialized; the prefix is overwritten wholesale below.
         @memset(instances[self.instances.len..], .inactive);
         @memcpy(instances[0..self.instances.len], self.instances);
@@ -1094,7 +1098,14 @@ pub const MeshletScene = struct {
         const visibility_info = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, visibility.ptr);
         self.instance_visibility_buffer = visibility_info.buffer;
         self.instance_visibility_offset = visibility_info.offset;
-        self.instance_visibility_needs_clear = true;
+        self.instance_visibility_clear_frame = null;
+    }
+
+    /// Byte offset and size, within `instance_visibility_buffer`, of the per-frame words whose bit
+    /// `View.shadow_slot` is set when that shadow tile's early pass emitted the instance.
+    pub fn shadowEarlyTilesRange(self: *const MeshletScene) struct { offset: vk.DeviceSize, size: vk.DeviceSize } {
+        const size = @as(vk.DeviceSize, self.instances.len) * @sizeOf(u32);
+        return .{ .offset = self.instance_visibility_offset + size, .size = size };
     }
 
     fn allocFrame(self: *MeshletScene, batch_capacity: u32) !FrameResources {
@@ -1133,7 +1144,7 @@ pub const MeshletScene = struct {
         self.instances[mesh.gpu_index] = .{
             .origin_scale = .{ origin[0], origin[1], origin[2], scale },
             .data_word = @intCast(mesh.byte_offset / @sizeOf(u32)),
-            .meshlet_count = mesh.meshlet_count,
+            .meshlet_count = mesh.direction_ends[meshlet.direction_count - 1],
             .flags = .{ .transparent = transparent },
             .direction_ends = Instance.packDirectionEnds(mesh.direction_ends),
         };
@@ -1216,9 +1227,11 @@ pub const MeshletScene = struct {
         const frame = &self.frames[frame_idx];
         // Both addresses derive from the buffer handles, so no copy is stored to go stale.
         const device_address = bufferAddress(self.dev, frame.device_buffer) + frame.device_offset;
+        const visibility_address = bufferAddress(self.dev, self.instance_visibility_buffer);
         const globals: Globals = .{
             .instances = self.instances_address,
-            .instance_visibility = bufferAddress(self.dev, self.instance_visibility_buffer) + self.instance_visibility_offset,
+            .instance_visibility = visibility_address + self.instance_visibility_offset,
+            .shadow_early_tiles = visibility_address + self.shadowEarlyTilesRange().offset,
             .faces = faces_address,
             .batches = device_address + @sizeOf(FrameCounters),
             .lists = device_address + @offsetOf(FrameCounters, "lists"),
@@ -1234,14 +1247,22 @@ pub const MeshletScene = struct {
         @memcpy(self.frames[frame_idx].globals[offset..][0..@sizeOf(View)], std.mem.asBytes(&view));
     }
 
-    /// Zero counters and every list empty, each pointing at its batch region.
-    pub fn initialCounters(self: *const MeshletScene) FrameCounters {
+    /// Zero counters and every list empty, each pointing at its batch region. The frame's
+    /// `shadow_tiles` split the shadow early region, since one dispatch culls them all;
+    /// an overflowing early list only moves its draws to the late pass.
+    pub fn initialCounters(self: *const MeshletScene, shadow_tiles: u32) FrameCounters {
         var counters: FrameCounters = .{ .lists = undefined };
         for (&counters.lists, 0..) |*list, index| {
             const region: BatchRegion = if (index < 3)
                 @fromBackingInt(@intCast(index))
             else if ((index - 3) % 2 == 0) .shadow_early else .shadow_late;
             list.* = .{ .base = @backingInt(region) * self.batch_capacity, .capacity = self.batch_capacity };
+        }
+        const early_capacity = self.batch_capacity / @max(shadow_tiles, 1);
+        for (0..@min(shadow_tiles, max_shadow_tiles)) |tile| {
+            const list = &counters.lists[shadowLists(@intCast(tile))[0]];
+            list.base += @as(u32, @intCast(tile)) * early_capacity;
+            list.capacity = early_capacity;
         }
         return counters;
     }
@@ -1330,17 +1351,18 @@ test "GpuRegionAllocator exact fit beats an earlier larger gap" {
 }
 
 test "MeshBuffer batchCount rounds each direction up" {
-    const mesh: MeshBuffer = .{ .byte_offset = 0, .byte_count = 0, .meshlet_count = 70, .direction_ends = .{ 1, 1, 33, 65, 66, 70 }, .gpu_index = 0 };
+    const mesh: MeshBuffer = .{ .byte_offset = 0, .byte_count = 0, .direction_ends = .{ 1, 1, 33, 65, 66, 70 }, .gpu_index = 0 };
     try std.testing.expectEqual(@as(u32, 1 + 0 + 1 + 1 + 1 + 1), mesh.batchCount());
 }
 
 test "initialCounters point every list at its region" {
     var scene: MeshletScene = undefined;
     scene.batch_capacity = 100;
-    const lists = scene.initialCounters().lists;
+    const lists = scene.initialCounters(4).lists;
     for (mainLists(), [3]u32{ 0, 100, 200 }) |list, base| try std.testing.expectEqual(base, lists[list].base);
-    const tile_lists = shadowLists(max_shadow_tiles - 1);
-    try std.testing.expectEqual(@as(u32, 300), lists[tile_lists[0]].base);
+    const tile_lists = shadowLists(3);
+    try std.testing.expectEqual(@as(u32, 375), lists[tile_lists[0]].base);
+    try std.testing.expectEqual(@as(u32, 25), lists[tile_lists[0]].capacity);
     try std.testing.expectEqual(@as(u32, 400), lists[tile_lists[1]].base);
 }
 

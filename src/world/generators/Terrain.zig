@@ -826,21 +826,23 @@ pub const DefaultGenerator = struct {
         carveCavesApply(chunk_blocks, float_pos, one_d_scale, gen_params, &cave_values);
     }
 
-    /// Coarse coordinates for mixed H/V lattices. X/Z fill once since only the Y row varies per slab.
+    /// Mixed H/V lattice in the interpolator's layout: z is the outer slab, then the Y node, then H X nodes.
     fn sampleCaveGridMixed(comptime H: usize, comptime V: usize, grid_origin: @Vector(3, f32), one_d_scale: f32, gen_params: *const Params, grid_flat: *[H * V * H]f32) void {
         const x_spacing = one_d_scale / @as(f32, H - 1);
         const y_spacing = one_d_scale / @as(f32, V - 1);
-        var xs: [H * H]f32 = undefined;
-        var zs: [H * H]f32 = undefined;
-        for (0..H) |c| {
-            for (0..H) |a| {
-                xs[c * H + a] = grid_origin[0] + @as(f32, @floatFromInt(a)) * x_spacing;
-                zs[c * H + a] = grid_origin[2] + @as(f32, @floatFromInt(c)) * x_spacing;
+        var xs: [V * H]f32 = undefined;
+        var ys: [V * H]f32 = undefined;
+        var zs: [V * H]f32 = undefined;
+        for (0..V) |y| {
+            const y_coord = grid_origin[1] + @as(f32, @floatFromInt(y)) * y_spacing;
+            for (0..H) |x| {
+                xs[y * H + x] = grid_origin[0] + @as(f32, @floatFromInt(x)) * x_spacing;
+                ys[y * H + x] = y_coord;
             }
         }
-        for (0..V) |j| {
-            var ys: [H * H]f32 = @splat(grid_origin[1] + @as(f32, @floatFromInt(j)) * y_spacing);
-            gen_params.cave_noise.fillNoise3DGrid(grid_flat[j * H * H ..][0 .. H * H], &xs, &ys, &zs);
+        for (0..H) |z| {
+            zs = @splat(grid_origin[2] + @as(f32, @floatFromInt(z)) * x_spacing);
+            gen_params.cave_noise.fillNoise3DGrid(grid_flat[z * V * H ..][0 .. V * H], &xs, &ys, &zs);
         }
     }
 
@@ -848,7 +850,9 @@ pub const DefaultGenerator = struct {
     fn carveCavesDirect(chunk_blocks: *[ChunkSize][ChunkSize][ChunkSize]Block, float_pos: @Vector(3, f32), grid_origin: @Vector(3, f32), one_d_scale: f32, gen_params: *const Params) void {
         const cave_noise_zone = tracy.Zone.begin(.{ .src = @src(), .name = "caveNoise" });
         defer cave_noise_zone.end();
-        const spacing = one_d_scale / @as(f32, ChunkSize - 1);
+        // One sample per voxel spans a chunk exactly, matching `real_y` and the coarse
+        // lattices; one span less would duplicate the neighbor's first voxel on the edge.
+        const spacing = one_d_scale / @as(f32, ChunkSize);
         const apply_zone = tracy.Zone.begin(.{ .src = @src(), .name = "caveApply" });
         defer apply_zone.end();
         for (0..ChunkSize) |j| {
@@ -1323,7 +1327,9 @@ pub const DefaultGenerator = struct {
             try editor.placeBlock(.leaves, pos + @Vector(3, i64){ 0, 1, 0 }, level);
             return;
         }
-        const sphere = Sphere(f32).init(@floatFromInt(pos + @Vector(3, i64){ 0, @ceil(diameter / 2.0), 0 }), diameter);
+        // The center sits half a diameter up, so a radius of half the diameter rests the canopy on `pos`.
+        const radius = diameter / 2.0;
+        const sphere = Sphere(f32).init(@floatFromInt(pos + @Vector(3, i64){ 0, @ceil(radius), 0 }), radius);
         _ = try editor.placeSamplerShape(.leaves, sphere, level);
     }
 };
@@ -1372,7 +1378,8 @@ pub const generator_api_vtable: generator_api.GeneratorApi = .{
 };
 
 comptime {
-    @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
+    // Test binaries link several generators, so only non-test builds export the shared symbol.
+    if (!builtin.is_test) @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
 }
 
 const field_specs = .{
@@ -1942,6 +1949,36 @@ test "cave densities carve without crashing" {
             }
         }
         try std.testing.expect(carved > 0);
+    }
+}
+
+test "mixed cave lattice lays out nodes for the interpolator" {
+    // `MultilinearInterpolator` reads axis 1 (Y) fastest, so a mixed H/V lattice must
+    // store Z as the outer slab: index = z * V * H + y * H + x.
+    var params = DefaultGenerator.Params.default;
+    params.seed = 42;
+    params.setSeeds(42);
+    const origin: @Vector(3, f32) = .{ 1.3, -2.5, 4.25 };
+    const one_d_scale: f32 = 0.7;
+    inline for ([_][2]usize{ .{ 16, 4 }, .{ 4, 16 }, .{ 8, 2 } }) |hv| {
+        const H = hv[0];
+        const V = hv[1];
+        var grid: [H * V * H]f32 = undefined;
+        DefaultGenerator.sampleCaveGridMixed(H, V, origin, one_d_scale, &params, &grid);
+        const x_spacing = one_d_scale / @as(f32, H - 1);
+        const y_spacing = one_d_scale / @as(f32, V - 1);
+        for (0..V) |y| {
+            for (0..H) |z| {
+                for (0..H) |x| {
+                    const expected = params.cave_noise.genNoise3D(
+                        origin[0] + @as(f32, @floatFromInt(x)) * x_spacing,
+                        origin[1] + @as(f32, @floatFromInt(y)) * y_spacing,
+                        origin[2] + @as(f32, @floatFromInt(z)) * x_spacing,
+                    );
+                    try std.testing.expectApproxEqAbs(expected, grid[z * V * H + y * H + x], 1e-5);
+                }
+            }
+        }
     }
 }
 

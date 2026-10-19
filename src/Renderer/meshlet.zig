@@ -75,12 +75,15 @@ pub fn paletteWords(count: usize) usize {
 /// One packed mesh ready for upload.
 pub const Mesh = struct {
     words: std.ArrayList(u32) = .empty,
-    meshlet_count: u32 = 0,
     /// Exclusive header end per direction: direction d spans `direction_ends[d - 1] .. direction_ends[d]`.
     direction_ends: [direction_count]u16 = @splat(0),
 
     pub fn deinit(self: *Mesh, allocator: std.mem.Allocator) void {
         self.words.deinit(allocator);
+    }
+
+    pub fn meshletCount(self: *const Mesh) u32 {
+        return self.direction_ends[direction_count - 1];
     }
 
     pub fn byteCount(self: *const Mesh) usize {
