@@ -765,6 +765,7 @@ fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
         .{ "Relatch Distribution", "relatch_lambda", 0, 1 },
         .{ "Nearest Relatch (frames)", "relatch_min_frames", 1, 4096 },
         .{ "Farthest Relatch (frames)", "relatch_max_frames", 1, 16384 },
+        .{ "Min Sun Movement (texels)", "light_step_texels", 0, 16 },
     });
 
     settingsSubheading("Shadow Filtering", configId(root_id, "filtering"));
@@ -772,6 +773,7 @@ fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
         .{ "Cascade Blend", "cascade_blend", 0, 1 },
         .{ "Outer Fade", "last_cascade_fade", 0, 1 },
         .{ "Blur Radius (blocks)", "blur_radius", 0, 32 },
+        .{ "Pixelation (blocks)", "shadow_pixel_size", 0, 1 },
         .{ "Normal Bias", "normal_bias_scale", 0, 16 },
     });
 

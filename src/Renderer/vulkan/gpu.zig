@@ -886,9 +886,7 @@ pub const View = extern struct {
     visibility_bit: u32,
     /// List index per `Phase`.
     lists: [3]u32,
-    /// Shadow views: the tile's bit in `MeshletScene.shadow_early_tiles`.
-    shadow_slot: u32 = 0,
-    _pad: [2]u32 = @splat(0),
+    _pad: [3]u32 = @splat(0),
 
     pub const Flags = packed struct(u32) {
         occlusion: bool,
@@ -933,7 +931,7 @@ pub const Globals = extern struct {
     stats: u64,
     instance_count: u32,
     _pad: u32 = 0,
-    shadow_early_tiles: u64,
+    shadow_history: u64,
 };
 
 /// Push constants shared by every meshlet pipeline stage. Mirrors meshlet.glsl.
@@ -951,10 +949,10 @@ comptime {
     // Pin every size and field offset against meshlet.glsl. A same-size field reorder keeps @sizeOf valid.
     const mirrors = .{
         .{ Instance, 48, .{ .{ "origin_scale", 0 }, .{ "data_word", 16 }, .{ "meshlet_count", 20 }, .{ "flags", 24 }, .{ "direction_ends", 28 }, .{ "_pad", 40 } } },
-        .{ View, 224, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "shadow_slot", 212 }, .{ "_pad", 216 } } },
+        .{ View, 224, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "_pad", 212 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "_pad", 24 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 64, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_early_tiles", 56 } } },
+        .{ Globals, 64, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_history", 56 } } },
         .{ PushConstants, 32, .{ .{ "globals", 0 }, .{ "view", 8 }, .{ "phase", 12 }, .{ "sun", 16 } } },
     };
     for (mirrors) |mirror| {
@@ -966,7 +964,7 @@ comptime {
 }
 
 /// Shadow tiles one frame can render. Each gets its own view and pair of lists.
-pub const max_shadow_tiles = 32;
+pub const max_shadow_tiles = 128;
 pub const max_views = 1 + max_shadow_tiles;
 pub const main_view: u32 = 0;
 
@@ -1034,7 +1032,7 @@ pub const MeshletScene = struct {
     max_allocated_index: u32 = 0,
 
     /// One u32 per slot. Bit `View.visibility_bit` marks that the instance passed that view's last late cull.
-    /// A second run of one u32 per slot follows: `shadow_early_tiles`, see `shadowEarlyTilesRange`.
+    /// A second run of one u32 per slot follows: the frame-start copy, see `shadowHistoryRange`.
     instance_visibility: []align(cull_buffer_alignment.toByteUnits()) u32 = &.{},
     instance_visibility_buffer: vk.Buffer = .null_handle,
     /// Byte offset of `instance_visibility` within its backing VkBuffer.
@@ -1093,9 +1091,9 @@ pub const MeshletScene = struct {
         self.instance_visibility_clear_frame = null;
     }
 
-    /// Byte offset and size, within `instance_visibility_buffer`, of the per-frame words where bit
-    /// `View.shadow_slot` marks that this shadow tile's early pass emitted the instance.
-    pub fn shadowEarlyTilesRange(self: *const MeshletScene) struct { offset: vk.DeviceSize, size: vk.DeviceSize } {
+    /// Byte offset and size, within `instance_visibility_buffer`, of the frame-start copy of the
+    /// visibility words. Shadow late culls read it to tell what their early pass drew.
+    pub fn shadowHistoryRange(self: *const MeshletScene) struct { offset: vk.DeviceSize, size: vk.DeviceSize } {
         const size = @as(vk.DeviceSize, self.instances.len) * @sizeOf(u32);
         return .{ .offset = self.instance_visibility_offset + size, .size = size };
     }
@@ -1221,7 +1219,7 @@ pub const MeshletScene = struct {
         const globals: Globals = .{
             .instances = self.instances_address,
             .instance_visibility = visibility_address + self.instance_visibility_offset,
-            .shadow_early_tiles = visibility_address + self.shadowEarlyTilesRange().offset,
+            .shadow_history = visibility_address + self.shadowHistoryRange().offset,
             .faces = faces_address,
             .batches = device_address + @sizeOf(FrameCounters),
             .lists = device_address + @offsetOf(FrameCounters, "lists"),

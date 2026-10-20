@@ -354,11 +354,12 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     const sky_params = SkyRenderer.assembleParams(io, sky_config, view_front, aspect, fov, day_length_sec);
     const sun_dir: @Vector(3, f32) = sky_params.sun_dir[0..3].*;
 
-    self.shadow.prepareFrame(current_frame, shadow_config, view_pos, sun_dir);
+    self.shadow.prepareFrame(current_frame, view_pos, sun_dir);
 
     self.readCullStats(current_frame);
 
     const pass_ctx: ChunkRenderer.PassContext = .{
+        .io = io,
         .cmd_buffer = frame_ctx.cmd_buffer,
         .frame_idx = current_frame,
         .extent = extent,

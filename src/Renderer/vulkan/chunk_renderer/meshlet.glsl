@@ -50,8 +50,7 @@ struct View {
     uint visibility_bit;
     // List index per phase.
     uint lists[3];
-    // Shadow views: the tile's bit index in shadow_early_tiles.
-    uint shadow_slot;
+    uint pad0;
     uint pad1;
     uint pad2;
 };
@@ -116,8 +115,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     StatsBuffer stats;
     uint instance_count;
     uint pad0;
-    // One word per instance slot, cleared each frame: bit shadow_slot marks that the tile's early pass emitted it.
-    WordBuffer shadow_early_tiles;
+    // instance_visibility as it stood at frame start. Shadow late culls read it, since earlier tiles of a cascade rewrite the live bits.
+    WordBuffer shadow_history;
     View views[];
 };
 

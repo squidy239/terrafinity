@@ -60,6 +60,9 @@ pub const ShadowConfig = struct {
     relatch_min_frames: u32 = 64,
     relatch_max_frames: u32 = 512,
     relatch_lambda: f32 = 1.0,
+    /// Near-cascade texels the sun must move before the light re-orients. Smaller follows the sun
+    /// more often but redraws more; 0 re-orients on any movement.
+    light_step_texels: f32 = 1.0,
     // Clamping a low sun up keeps the very long shadows it casts sane.
     min_sun_elevation_deg: f32 = 0,
     /// Light-axis depth each cascade covers, centered near the camera. Farther casters cast nothing.
@@ -75,8 +78,11 @@ pub const ShadowConfig = struct {
     normal_bias_scale: f32 = 1.5,
     /// PCF blur radius in world blocks, so every cascade gets the same penumbra.
     blur_radius: f32 = 1.0,
-    /// Fraction of each split radius over which the cascade cross-fades into the next.
-    cascade_blend: f32 = 1,
+    /// Pixelated-shadow cell size in blocks, rounded to a whole number of cells per block; 0 keeps smooth shadows.
+    shadow_pixel_size: f32 = 0,
+    /// Outer share of each cascade's radial range over which it cross-fades into the next. Fragments
+    /// in that band filter both cascades, so a wider band costs more.
+    cascade_blend: f32 = 0.25,
     /// Fraction of `max_shadow_distance` at which the outermost cascade fades to lit.
     last_cascade_fade: f32 = 0.85,
     shadow_strength: f32 = 1.0,
@@ -103,6 +109,7 @@ pub const ShadowConfig = struct {
         result.relatch_min_frames = @max(self.relatch_min_frames, 1);
         result.relatch_max_frames = @max(self.relatch_max_frames, result.relatch_min_frames);
         result.relatch_lambda = std.math.clamp(self.relatch_lambda, 0.0, 1.0);
+        result.light_step_texels = @max(self.light_step_texels, 0.0);
         return result;
     }
 

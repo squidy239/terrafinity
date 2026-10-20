@@ -13,13 +13,8 @@ const Csm = @import("Csm.zig");
 
 /// Cosine threshold below which the light is a new basis (~25°), so every cascade rebuilds.
 const light_change_cos_threshold: f32 = 0.9;
-/// Near-cascade texels the light axis advances per re-orientation.
-const light_step_texels: f32 = 1.0;
 const initial_tile_cost_ms: f32 = 0.05;
 const cost_smoothing: f32 = 0.25;
-/// Per-tile cost floor used by the scheduler: a tile's CPU recording cost is not in the GPU
-/// timestamp, so without the floor a dirty burst spikes the frame on the CPU.
-const min_tile_cost_ms: f32 = 0.25;
 /// Never-drawn tiles outrank stale tiles of the same age.
 const invalid_tile_priority: f32 = 4.0;
 
@@ -55,7 +50,9 @@ pub const ShadowParams = extern struct {
     fade_end: f32 = 0.0,
     shadow_strength: f32 = 0.0,
     debug_colors: u32 = 0,
-    _pad: u32 = 0,
+    pixel_size: f32 = 0.0,
+    pixel_offset: [4]f32 align(16) = @splat(0),
+    pixel_cell: [4]i32 = @splat(0),
 };
 
 comptime {
@@ -63,7 +60,8 @@ comptime {
     if (@offsetOf(CascadeParams, "valid") != 80) @compileError("CascadeParams.valid offset mismatch with shadow.glsl");
     if (max_tiles > @bitSizeOf(@FieldType(CascadeParams, "valid"))) @compileError("CascadeParams.valid cannot hold every tile of the largest grid");
     if (@offsetOf(ShadowParams, "cascade_count") != 112 * Csm.max_cascades) @compileError("ShadowParams.cascade_count offset mismatch with shadow.glsl");
-    if (@sizeOf(ShadowParams) != 112 * Csm.max_cascades + 48) @compileError("ShadowParams size mismatch with shadow.glsl");
+    if (@offsetOf(ShadowParams, "pixel_offset") != 112 * Csm.max_cascades + 48) @compileError("ShadowParams.pixel_offset offset mismatch with shadow.glsl");
+    if (@sizeOf(ShadowParams) != 112 * Csm.max_cascades + 80) @compileError("ShadowParams size mismatch with shadow.glsl");
 }
 
 /// The cached depth of one cascade: a toroidal window over a world-anchored light-space grid, valid for one latched light basis and depth anchor.
@@ -128,8 +126,12 @@ pub const ScheduledTile = struct {
 /// Timestamps of the tiles one frame slot recorded. `submitted` is false when a recording stopped early.
 const FrameTimings = struct {
     cascades: [gpu.max_shadow_tiles]u32 = undefined,
+    /// Each tile's CPU recording time, held until the slot's GPU timestamps resolve.
+    record_ms: [gpu.max_shadow_tiles]f32 = undefined,
     count: u32 = 0,
     submitted: bool = false,
+    /// When the previous tile finished recording, or the recording began.
+    last_record_ns: i96 = 0,
 };
 
 /// Owns the cached depth array (one layer per cascade plus a spare for re-latches), the tile
@@ -168,10 +170,6 @@ tile_cost_ms: [Csm.max_cascades]f32 = @splat(initial_tile_cost_ms),
 
 /// The grid the cascades use. The first `grid.count` states are live.
 grid: ?Grid = null,
-/// The config that produced `grid` and `relatch_intervals`, or null before the first use.
-/// Deriving them runs `pow` per cascade, so it happens only when the config changes.
-derived_config: ?Csm.ShadowConfig = null,
-relatch_intervals: [Csm.max_cascades]u32 = @splat(1),
 states: [Csm.max_cascades + 1]CascadeState = undefined,
 /// The cascade re-latching into the spare state/layer at `grid.count`, if any.
 relatch: ?u32 = null,
@@ -345,43 +343,32 @@ fn resetCascades(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
 }
 
 /// Updates the cached cascades, schedules the dirty tiles the budget allows, and writes the frame's params.
-pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, config: Csm.ShadowConfig, view_pos: Csm.Vec3d, sun_dir: Csm.Vec3f) void {
+/// It reads `config_applied`, so the frame always matches the live image even when a `recreate` wait failed.
+pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, sun_dir: Csm.Vec3f) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_prepareFrame" });
     defer zone.end();
     defer self.frame_number +%= 1;
     self.frame_tile_count = 0;
     self.readTimings(frame_idx);
 
-    const light_changed = self.latchLight(config, sun_dir);
-    // Only `recreate` builds views, and it always runs first: if a shape change's device
-    // wait failed, the live views still belong to `config_applied`, so stay inactive rather
-    // than index views the image does not have.
-    const shape_same = sameShape(self.config_applied, config);
-    const active = config.enabled and self.image != .null_handle and shape_same and Csm.sunDayFromSunDir(sun_dir) > 0.0;
+    const config = self.config_applied;
+    const light_changed = self.latchLight(sun_dir);
+    const active = config.enabled and self.image != .null_handle and Csm.sunDayFromSunDir(sun_dir) > 0.0;
     defer self.was_active = active;
-    defer self.writeParams(frame_idx, config, view_pos, active);
+    defer self.writeParams(frame_idx, view_pos, active);
     if (!active) return;
 
-    const grid = self.deriveGrid(config);
+    const grid: Grid = .of(config);
     const grid_changed = if (self.grid) |current| !std.meta.eql(current, grid) else true;
     if (light_changed or !self.was_active or grid_changed) self.resetCascades(grid, view_pos);
     self.updateCascades(grid, view_pos);
-    self.scheduleTiles(config, grid, view_pos);
-}
-
-/// The grid and re-latch intervals for `config`, recomputed only when the config changed since
-/// the last derivation (`pssmSplits` and `relatchIntervals` run a `pow` per cascade).
-fn deriveGrid(self: *ShadowRenderer, config: Csm.ShadowConfig) Grid {
-    if (self.derived_config) |derived| if (std.meta.eql(derived, config)) if (self.grid) |current| return current;
-    self.derived_config = config;
-    self.relatch_intervals = Csm.relatchIntervals(config);
-    return Grid.of(config);
+    self.scheduleTiles(grid, view_pos);
 }
 
 /// Steps the frozen light basis in `light_step_texels` increments so redrawn tiles land on an
 /// identical texel grid. Returns whether the change is large enough to rebuild every cascade.
-fn latchLight(self: *ShadowRenderer, config: Csm.ShadowConfig, sun_dir: Csm.Vec3f) bool {
-    const new_light_dir = Csm.lightDirFromSunDir(Csm.clampSunElevation(sun_dir, config.min_sun_elevation_deg));
+fn latchLight(self: *ShadowRenderer, sun_dir: Csm.Vec3f) bool {
+    const new_light_dir = Csm.lightDirFromSunDir(Csm.clampSunElevation(sun_dir, self.config_applied.min_sun_elevation_deg));
     const old_light_dir = self.light_dir;
     if (Csm.shouldStepLight(old_light_dir, new_light_dir, self.lightStepCos())) self.light_dir = new_light_dir;
     return Csm.dot3f(old_light_dir, new_light_dir) < light_change_cos_threshold;
@@ -391,7 +378,7 @@ fn latchLight(self: *ShadowRenderer, config: Csm.ShadowConfig, sun_dir: Csm.Vec3
 fn lightStepCos(self: *const ShadowRenderer) f32 {
     if (self.image == .null_handle) return light_change_cos_threshold;
     const map_texels = self.config_applied.tileGrid().mapTexels();
-    return @cos(light_step_texels * (2.0 / @as(f32, @floatFromInt(map_texels))));
+    return @cos(self.config_applied.light_step_texels * (2.0 / @as(f32, @floatFromInt(map_texels))));
 }
 
 fn freshState(self: *const ShadowRenderer, grid: Grid, cascade: u32, view_pos: Csm.Vec3d) CascadeState {
@@ -445,8 +432,9 @@ fn finishRelatch(self: *ShadowRenderer, grid: Grid) void {
 /// Starts redrawing the most overdue cascade whose basis or depth anchor fell behind, in place if it has little valid depth.
 fn startRelatch(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
     const step_cos = self.lightStepCos();
+    const intervals = Csm.relatchIntervals(self.config_applied);
     var best: ?struct { cascade: u32, lateness: i64 } = null;
-    for (self.states[0..grid.count], self.relatch_intervals[0..grid.count], 0..) |*state, interval, cascade| {
+    for (self.states[0..grid.count], intervals[0..grid.count], 0..) |*state, interval, cascade| {
         const anchor_stale = Csm.depthAnchorStale(state.depth_anchor, state.basis.project(view_pos)[2], grid.depth_ranges[cascade]);
         const light_stale = Csm.shouldStepLight(state.basis.forward, self.light_dir, step_cos);
         if (!anchor_stale and !light_stale) continue;
@@ -573,15 +561,15 @@ const CandidateHeap = struct {
 /// Picks the dirty tiles to redraw this frame: oldest first, weighted toward near cascades,
 /// until the estimated cost reaches the budget. One tile always draws, so a tile costing more
 /// than the budget still makes progress.
-fn scheduleTiles(self: *ShadowRenderer, config: Csm.ShadowConfig, grid: Grid, view_pos: Csm.Vec3d) void {
+fn scheduleTiles(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
     var candidates: CandidateHeap = .{};
     for (self.states[0..grid.count], 0..) |*state, cascade| self.collectCandidates(state, @intCast(cascade), @intCast(cascade), &candidates);
     if (self.relatch) |cascade| self.collectCandidates(&self.states[grid.count], grid.count, cascade, &candidates);
 
     var spent_ms: f32 = 0;
     for (candidates.drainDescending()) |candidate| {
-        const tile_cost_ms = @max(self.tile_cost_ms[candidate.cascade], min_tile_cost_ms);
-        if (self.frame_tile_count > 0 and spent_ms + tile_cost_ms > config.shadow_budget_ms) break;
+        const tile_cost_ms = self.tile_cost_ms[candidate.cascade];
+        if (self.frame_tile_count > 0 and spent_ms + tile_cost_ms > self.config_applied.shadow_budget_ms) break;
         spent_ms += tile_cost_ms;
         self.frame_tiles[self.frame_tile_count] = self.scheduledTile(grid, candidate, view_pos);
         self.frame_tile_count += 1;
@@ -639,7 +627,8 @@ pub fn frameTiles(self: *const ShadowRenderer) []const ScheduledTile {
 }
 
 /// Writes every cascade's params into the frame's buffer. A cascade without valid depth falls back to a coarser one in the shader.
-fn writeParams(self: *ShadowRenderer, frame_idx: u32, config: Csm.ShadowConfig, view_pos: Csm.Vec3d, active: bool) void {
+fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, active: bool) void {
+    const config = self.config_applied;
     var params: ShadowParams = .{};
     if (active) if (self.grid) |grid| {
         const tiles = grid.tile.tiles_per_side;
@@ -670,11 +659,31 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, config: Csm.ShadowConfig, 
         params.fade_end = fade_end;
         params.shadow_strength = config.shadow_strength;
         params.debug_colors = @intFromBool(config.debug_cascade_colors);
+        writePixelation(&params, config.shadow_pixel_size, view_pos);
     };
     @memcpy(self.param_buffers[frame_idx][0..@sizeOf(ShadowParams)], std.mem.asBytes(&params));
 }
 
-/// Folds each recorded tile's GPU time into its cascade's cost estimate, skipping an incomplete recording.
+/// Sets the pixelated-shadow grid. The size rounds to a whole number of cells per block so cells
+/// never straddle a face edge, and the camera's grid offset is taken in f64 so far cells do not swim.
+fn writePixelation(params: *ShadowParams, requested_size: f32, view_pos: Csm.Vec3d) void {
+    if (requested_size <= 0) return;
+    const cells_per_block = @max(@round(1.0 / @as(f64, requested_size)), 1);
+    const size = 1.0 / cells_per_block;
+    params.pixel_size = @floatCast(size);
+    // Shaders measure positions from the f32-rounded camera. Block faces sit half a block off the
+    // integer block centers, so the half-block shift puts cell edges on them.
+    const camera: [3]f64 = @as(Csm.Vec3d, @floatCast(@as(Csm.Vec3f, @floatCast(view_pos)))) + @as(Csm.Vec3d, @splat(0.5));
+    for (params.pixel_offset[0..3], params.pixel_cell[0..3], camera) |*offset, *cell, coordinate| {
+        const camera_cell = @floor(coordinate / size);
+        offset.* = @floatCast(coordinate - camera_cell * size);
+        // Only the wrapped cell index reaches the hash, so truncating to 32 bits is fine.
+        cell.* = @truncate(@as(i64, @intFromFloat(camera_cell)));
+    }
+}
+
+/// Folds each recorded tile's cost into its cascade's estimate, skipping an incomplete recording.
+/// A tile costs the larger of its GPU time and its CPU recording time, so the budget bounds both.
 fn readTimings(self: *ShadowRenderer, frame_idx: u32) void {
     const timings = &self.timings[frame_idx];
     defer timings.count = 0;
@@ -684,11 +693,11 @@ fn readTimings(self: *ShadowRenderer, frame_idx: u32) void {
     const result = self.dev.getQueryPoolResults(self.query_pool, firstQuery(frame_idx), query_count, query_count * @sizeOf(u64), &stamps, @sizeOf(u64), .{ .@"64" = true }) catch return;
     if (result != .success) return;
     const period_ms: f64 = @as(f64, self.vk_ctx.props.limits.timestamp_period) / std.time.ns_per_ms;
-    for (timings.cascades[0..timings.count], 0..) |cascade, tile| {
+    for (timings.cascades[0..timings.count], timings.record_ms[0..timings.count], 0..) |cascade, record_ms, tile| {
         // A counter with fewer than 64 valid bits wraps, so skip the sample that spans it.
         const ticks = std.math.sub(u64, stamps[2 * tile + 1], stamps[2 * tile]) catch continue;
-        const measured: f32 = @floatCast(@as(f64, @floatFromInt(ticks)) * period_ms);
-        self.tile_cost_ms[cascade] = std.math.lerp(self.tile_cost_ms[cascade], measured, cost_smoothing);
+        const gpu_ms: f32 = @floatCast(@as(f64, @floatFromInt(ticks)) * period_ms);
+        self.tile_cost_ms[cascade] = std.math.lerp(self.tile_cost_ms[cascade], @max(gpu_ms, record_ms), cost_smoothing);
     }
 }
 
@@ -696,9 +705,9 @@ fn firstQuery(frame_idx: u32) u32 {
     return frame_idx * 2 * gpu.max_shadow_tiles;
 }
 
-pub fn recordTilesBegin(self: *ShadowRenderer, cmd: vk.CommandBuffer, frame_idx: u32) void {
+pub fn recordTilesBegin(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer, frame_idx: u32) void {
     // `submitted` stays false until every tile records, so the next frame ignores an interrupted recording.
-    self.timings[frame_idx] = .{};
+    self.timings[frame_idx] = .{ .last_record_ns = std.Io.Timestamp.now(io, .awake).nanoseconds };
     // Reset only this frame's slot range. Nothing else writes or reads the rest of the pool this frame.
     self.dev.cmdResetQueryPool(cmd, self.query_pool, firstQuery(frame_idx), 2 * self.frame_tile_count);
 }
@@ -744,11 +753,15 @@ pub fn recordTilePyramid(self: *ShadowRenderer, cmd: vk.CommandBuffer, tile_slot
 }
 
 /// Ends a tile: its layer returns to the sampled layout and the tile counts as drawn.
-pub fn recordTileFinish(self: *ShadowRenderer, cmd: vk.CommandBuffer, frame_idx: u32, tile_slot: u32) void {
+/// The tile's CPU cost runs from the previous tile's finish, so the first tile also carries the shared early cull.
+pub fn recordTileFinish(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer, frame_idx: u32, tile_slot: u32) void {
     const tile = self.frame_tiles[tile_slot];
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(self.image, depthRange(tile.layer, 1), .depth_stencil_attachment_optimal, .shader_read_only_optimal, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, .{ .fragment_shader = true, .compute_shader = true }, .{ .shader_read = true }))[0..1]);
     self.dev.cmdWriteTimestamp2(cmd, .{ .all_commands = true }, self.query_pool, firstQuery(frame_idx) + 2 * tile_slot + 1);
     const timings = &self.timings[frame_idx];
+    const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    timings.record_ms[timings.count] = @floatCast(@as(f64, @floatFromInt(now_ns - timings.last_record_ns)) / std.time.ns_per_ms);
+    timings.last_record_ns = now_ns;
     timings.cascades[timings.count] = tile.cascade;
     timings.count += 1;
     timings.submitted = timings.count == self.frame_tile_count;

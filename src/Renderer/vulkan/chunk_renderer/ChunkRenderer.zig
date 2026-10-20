@@ -113,6 +113,7 @@ const Pipelines = struct {
 
 /// Per-frame data the composer gathers before it records the chunk passes.
 pub const PassContext = struct {
+    io: std.Io,
     cmd_buffer: vk.CommandBuffer,
     frame_idx: u32,
     extent: vk.Extent2D,
@@ -955,19 +956,22 @@ fn recordDraw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: g
 fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
     const cmd = ctx.cmd_buffer;
     const frame = self.scene.frameResources(ctx.frame_idx);
-    core.memoryBarrier(cmd, self.dev, scene_stages.merge(.{ .draw_indirect = true, .all_transfer = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true, .transfer_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true });
+    // The history copy reads the last frame's culls' writes.
+    core.memoryBarrier(cmd, self.dev, scene_stages.merge(.{ .draw_indirect = true, .all_transfer = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true, .transfer_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true, .transfer_read = true });
     const shadow_tiles: u32 = @intCast(self.shadow.frameTiles().len);
     const counters = self.scene.initialCounters(shadow_tiles);
     self.dev.cmdUpdateBuffer(cmd, frame.device_buffer, frame.device_offset, @sizeOf(gpu.FrameCounters), &counters);
-    // The full clear covers the shadow early words too. Two overlapping fills would race.
+    // The full clear covers the history copy too. A fill and an overlapping copy would race.
     const frame_number = self.vk_ctx.frame_number.load(.acquire);
     const clear_frame = self.scene.instance_visibility_clear_frame;
     if (clear_frame == null or clear_frame == frame_number) {
         self.scene.instance_visibility_clear_frame = frame_number;
         self.dev.cmdFillBuffer(cmd, self.scene.instance_visibility_buffer, self.scene.instance_visibility_offset, @as(vk.DeviceSize, self.scene.instance_visibility.len) * @sizeOf(u32), 0);
     } else if (shadow_tiles > 0) {
-        const range = self.scene.shadowEarlyTilesRange();
-        self.dev.cmdFillBuffer(cmd, self.scene.instance_visibility_buffer, range.offset, range.size, 0);
+        // Cascade bits change only in the shadow late culls at the frame tail, so this copy holds what the shadow early cull reads.
+        const range = self.scene.shadowHistoryRange();
+        const copy: vk.BufferCopy = .{ .src_offset = self.scene.instance_visibility_offset, .dst_offset = range.offset, .size = range.size };
+        self.dev.cmdCopyBuffer(cmd, self.scene.instance_visibility_buffer, self.scene.instance_visibility_buffer, (&copy)[0..1]);
     }
     core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, scene_stages.merge(.{ .draw_indirect = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true });
 }
@@ -1214,7 +1218,6 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
         // without a resolve.
         view.flags.occlusion = ctx.occlusion_culling;
         view.lists[0..2].* = gpu.shadowLists(tile_slot);
-        view.shadow_slot = tile_slot;
         self.scene.writeView(ctx.frame_idx, shadowViewIndex(tile_slot), view);
     }
 }
@@ -1230,7 +1233,7 @@ fn recordShadowTiles(self: *ChunkRenderer, ctx: *const PassContext) void {
     const cmd = ctx.cmd_buffer;
     const shadow = self.shadow;
     const tile_count: u32 = @intCast(shadow.frameTiles().len);
-    shadow.recordTilesBegin(cmd, ctx.frame_idx);
+    shadow.recordTilesBegin(ctx.io, cmd, ctx.frame_idx);
     // The main view's passes write the instance and meshlet history the shadow culls and tasks read.
     core.memoryBarrier(cmd, self.dev, scene_stages.merge(.{ .draw_indirect = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true }, scene_stages, .{ .shader_read = true, .shader_write = true });
     // The first tile's measured cost includes the shared early cull, so the budget still sees it.
@@ -1254,7 +1257,7 @@ fn recordShadowTiles(self: *ChunkRenderer, ctx: *const PassContext) void {
             self.recordCull(ctx, shadowViewIndex(tile_slot), 1, .late, shadow.tile_pyramid);
             self.recordShadowDraw(ctx, tile_slot, .late, lists[1], false);
         }
-        shadow.recordTileFinish(cmd, ctx.frame_idx, tile_slot);
+        shadow.recordTileFinish(ctx.io, cmd, ctx.frame_idx, tile_slot);
     }
 }
 
