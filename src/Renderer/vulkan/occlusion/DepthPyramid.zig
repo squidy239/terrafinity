@@ -31,9 +31,17 @@ pub const Mips = struct {
     image: vk.Image = .null_handle,
     memory: vk.DeviceMemory = .null_handle,
     full_view: vk.ImageView = .null_handle,
-    mip_views: []vk.ImageView = &.{},
+    /// One view per mip; a u32 extent has at most 32 levels.
+    mip_view_buffer: [32]vk.ImageView = @splat(.null_handle),
     /// The exact depth extent every build reduces into mip 0.
     source_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
+
+    /// The mip count, or 0 for an uncreated pyramid.
+    pub fn mipCount(self: Mips) u32 {
+        if (self.source_extent.width == 0) return 0;
+        const extent = self.mipExtent(0);
+        return std.math.log2_int(u32, @max(extent.width, extent.height)) + 1;
+    }
 
     /// Mip `mip` is the source halved `mip + 1` times.
     pub fn mipExtent(self: Mips, mip: usize) vk.Extent2D {
@@ -46,7 +54,7 @@ pub const Mips = struct {
     }
 };
 
-/// The depth region a build reduces into mip 0; its extent is the pyramid's `source_extent`.
+/// The depth region a build reduces into mip 0. Its extent is the pyramid's `source_extent`.
 pub const Source = struct {
     view: vk.ImageView,
     layout: vk.ImageLayout,
@@ -67,7 +75,6 @@ pub const Reduce = enum(u32) {
 };
 
 vk_ctx: *VulkanContext,
-allocator: std.mem.Allocator,
 dev: DeviceProxy,
 single_time: *core.SingleTime,
 
@@ -79,13 +86,12 @@ build_pipeline: vk.Pipeline = .null_handle,
 /// The main view's pyramid, sized for the depth buffer.
 main: Mips = .{},
 
-pub fn init(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, single_time: *core.SingleTime) !DepthPyramid {
+pub fn init(vk_ctx: *VulkanContext, single_time: *core.SingleTime) !DepthPyramid {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.init" });
     defer zone.end();
 
     var self: DepthPyramid = .{
         .vk_ctx = vk_ctx,
-        .allocator = allocator,
         .dev = vk_ctx.dev,
         .single_time = single_time,
     };
@@ -135,7 +141,7 @@ pub fn deinit(self: *DepthPyramid) void {
 pub fn recreate(self: *DepthPyramid, io: std.Io, depth_extent: vk.Extent2D) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recreate" });
     defer zone.end();
-    if (self.main.mip_views.len != 0 and std.meta.eql(depth_extent, self.main.source_extent)) return;
+    if (std.meta.eql(depth_extent, self.main.source_extent)) return;
 
     self.destroyMips(&self.main);
     self.main = try self.createMips(io, depth_extent, .min);
@@ -147,8 +153,7 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
     var mips: Mips = .{ .source_extent = source_extent };
     errdefer self.destroyMips(&mips);
     const extent = mips.mipExtent(0);
-    const mip_count = std.math.log2_int(u32, @max(extent.width, extent.height)) + 1;
-
+    const mip_count = mips.mipCount();
     const image_info: vk.ImageCreateInfo = .{
         .image_type = .@"2d",
         .extent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
@@ -163,16 +168,15 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
     };
     mips.image, mips.memory = try core.allocateImageWithMemory(self.vk_ctx, &image_info);
 
-    var full_info = core.imageViewCreateInfo(mips.image, .r32_sfloat, .{ .color = true });
+    const view_info = core.imageViewCreateInfo(mips.image, .r32_sfloat, .{ .color = true });
+    var full_info = view_info;
     full_info.subresource_range.level_count = mip_count;
     mips.full_view = try self.dev.createImageView(&full_info, &self.vk_ctx.vkalloc);
 
-    mips.mip_views = try self.allocator.alloc(vk.ImageView, mip_count);
-    @memset(mips.mip_views, .null_handle);
-    for (mips.mip_views, 0..) |*view, mip| {
-        var info = core.imageViewCreateInfo(mips.image, .r32_sfloat, .{ .color = true });
-        info.subresource_range.base_mip_level = @intCast(mip);
-        view.* = try self.dev.createImageView(&info, &self.vk_ctx.vkalloc);
+    for (mips.mip_view_buffer[0..mip_count], 0..) |*view, mip| {
+        var mip_info = view_info;
+        mip_info.subresource_range.base_mip_level = @intCast(mip);
+        view.* = try self.dev.createImageView(&mip_info, &self.vk_ctx.vkalloc);
     }
 
     // Clear every mip to `reduce`'s far plane in shader_read_only_optimal, the layout every
@@ -187,11 +191,11 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
 }
 
 pub fn destroyMips(self: *DepthPyramid, mips: *Mips) void {
-    for (mips.mip_views) |*view| core.destroyIfValid(self.dev, view, &self.vk_ctx.vkalloc);
-    self.allocator.free(mips.mip_views);
-    mips.mip_views = &.{};
+    for (&mips.mip_view_buffer) |*view| core.destroyIfValid(self.dev, view, &self.vk_ctx.vkalloc);
     core.destroyIfValid(self.dev, &mips.full_view, &self.vk_ctx.vkalloc);
     core.destroyImageWithMemory(self.vk_ctx, &mips.image, &mips.memory);
+    // A zero source extent marks an uncreated pyramid, which `recreate` never matches.
+    mips.* = .{};
 }
 
 /// The descriptor the culling shaders sample `mips` with (occlusion.glsl).
@@ -201,7 +205,8 @@ pub fn imageInfo(self: *const DepthPyramid, mips: Mips) vk.DescriptorImageInfo {
 
 /// Records a full pyramid build from `source`. Every write is visible to the culls.
 pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, source: Source) void {
-    if (mips.mip_views.len == 0) return;
+    const mip_views = mips.mip_view_buffer[0..mips.mipCount()];
+    if (mip_views.len == 0) return;
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recordBuild" });
     defer zone.end();
 
@@ -212,14 +217,14 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
     const full = fullRange(mips);
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, full, .shader_read_only_optimal, .general, occlusion_readers, .{ .shader_read = true }, .{ .compute_shader = true }, .{ .shader_write = true }))[0..1]);
 
-    for (mips.mip_views, 0..) |dst_view, mip| {
+    for (mip_views, 0..) |dst_view, mip| {
         // The previous mip's write must be visible to this dispatch's read. The layout stays
         // general, so a memory barrier replaces an image barrier.
         if (mip > 0) core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true });
 
         const src_size = if (mip == 0) mips.source_extent else mips.mipExtent(mip - 1);
         const dst_size = mips.mipExtent(mip);
-        const src_view = if (mip == 0) source.view else mips.mip_views[mip - 1];
+        const src_view = if (mip == 0) source.view else mip_views[mip - 1];
         self.pushBuildSet(cmd, src_view, if (mip == 0) source.layout else .general, dst_view);
 
         const push_constants: BuildPushConstants = .{
@@ -239,13 +244,13 @@ const occlusion_readers: vk.PipelineStageFlags2 = .{ .compute_shader = true, .ta
 
 /// The whole mip chain of one pyramid: the range a clear or build-wide barrier covers.
 fn fullRange(mips: Mips) vk.ImageSubresourceRange {
-    return .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = @intCast(mips.mip_views.len), .base_array_layer = 0, .layer_count = 1 };
+    return .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = mips.mipCount(), .base_array_layer = 0, .layer_count = 1 };
 }
 
 fn pushBuildSet(self: *DepthPyramid, cmd: vk.CommandBuffer, src_view: vk.ImageView, src_layout: vk.ImageLayout, dst_view: vk.ImageView) void {
     const src_info: vk.DescriptorImageInfo = .{ .sampler = self.sampler, .image_view = src_view, .image_layout = src_layout };
     const dst_info: vk.DescriptorImageInfo = .{ .sampler = .null_handle, .image_view = dst_view, .image_layout = .general };
-    var writes: [2]vk.WriteDescriptorSet = .{
+    const writes: [2]vk.WriteDescriptorSet = .{
         core.imageWriteDescriptorSet(.null_handle, 0, &src_info),
         core.storageImageWriteDescriptorSet(.null_handle, 1, &dst_info),
     };

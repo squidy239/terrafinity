@@ -5,7 +5,6 @@ const vk = @import("vulkan");
 const DeviceProxy = vk.DeviceProxy;
 
 const ConcurrentHashMap = @import("../../../libs/ConcurrentHashMap.zig").ConcurrentHashMap;
-const Renderer = @import("../../../Renderer.zig");
 const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
 const Chunk = @import("../../../world/Chunk.zig");
 const World = @import("../../../world/World.zig");
@@ -36,21 +35,19 @@ const RenderBufferKey = union(enum) {
 
 const batch_size = 64;
 const pending_queue_size = 512;
-/// Stack scratch for one chunk's meshing; larger meshes spill to the fallback allocator.
+/// Stack scratch for one chunk's meshing. Larger meshes spill to the fallback allocator.
 const mesh_scratch_bytes = 64 * 1024;
 
 const SubmissionBatch = struct {
-    /// Command buffers of the entries that upload faces. Clears record none.
-    cmds: [batch_size]vk.CommandBuffer = undefined,
-    cmd_count: usize = 0,
     entries: [batch_size]Entry = undefined,
     count: usize = 0,
     mutex: std.Io.Mutex = .init,
 
-    /// One mesh replacement. An entry without meshes clears the position and holds no pool.
+    /// One mesh replacement. An entry without meshes clears the position and holds no pool or command buffer.
     const Entry = struct {
         chunk_pos: ChunkPos,
         pool: vk.CommandPool,
+        cmd: ?vk.CommandBuffer,
         opaque_mesh: ?gpu.UploadResult,
         transparent_mesh: ?gpu.UploadResult,
     };
@@ -65,9 +62,9 @@ const PendingMeshUpload = struct {
 };
 
 const RetiredMeshEntry = struct {
-    gpu_index: u32,
     mesh: gpu.MeshBuffer,
     graphics_timeline_value: u64,
+    /// Whether the retirement frees the mesh's candidate slot once the graphics timeline passes.
     free_index: bool,
 };
 
@@ -77,7 +74,6 @@ const Publication = union(enum) {
     retire: struct {
         mesh: gpu.MeshBuffer,
         key: RenderBufferKey,
-        chunk_pos: ChunkPos,
     },
     /// No mesh arrived for the key: drop whatever sits there.
     remove: RenderBufferKey,
@@ -111,11 +107,11 @@ const Pipelines = struct {
     @"opaque": vk.Pipeline = .null_handle,
     transparent: vk.Pipeline = .null_handle,
     shadow: vk.Pipeline = .null_handle,
-    /// The ShadowRenderer.pipeline_version `shadow` was built for.
+    /// The ShadowRenderer.pipeline_version that built `shadow`.
     shadow_version: ?u32 = null,
 };
 
-/// Per-frame data the composer gathers before chunk passes are recorded.
+/// Per-frame data the composer gathers before it records the chunk passes.
 pub const PassContext = struct {
     cmd_buffer: vk.CommandBuffer,
     frame_idx: u32,
@@ -137,14 +133,14 @@ pub const PassContext = struct {
     frame_sequence: u64,
     /// The face buffer every barrier and draw uses, snapshotted once so a concurrent grow cannot split the frame.
     face: gpu.GpuRegionAllocator.Binding,
-    msaa_color_view: ?vk.ImageView = null,
-    color_resolve_view: ?vk.ImageView = null,
-    msaa_depth_view: ?vk.ImageView = null,
-    depth_resolve_view: ?vk.ImageView = null,
-    depth_resolve_mode: vk.ResolveModeFlags = .{},
-    /// Whether the depth resolve is conservative for the Hi-Z MIN-reduce; a non-conservative resolve disables occlusion.
-    depth_resolve_conservative: bool = false,
-    msaa_sample_count: u32 = 1,
+    /// Multisampled views drawn into and resolved to `color_view` and `depth_view`, or null without MSAA.
+    msaa: ?Msaa = null,
+
+    pub const Msaa = struct {
+        color_view: vk.ImageView,
+        depth_view: vk.ImageView,
+        depth_resolve_mode: vk.ResolveModeFlags,
+    };
 };
 
 /// Renders the voxel chunk scene with task/mesh shaders: two-phase occlusion, opaque and transparent passes, shadow tiles.
@@ -153,45 +149,38 @@ pub const ChunkRenderer = @This();
 vk_ctx: *VulkanContext,
 allocator: std.mem.Allocator,
 dev: DeviceProxy,
-memory: *gpu.GpuMemory,
-single_time: *core.SingleTime,
 uploader: *gpu.MeshUploader,
 scene: *gpu.MeshletScene,
 oit: *OitCompositor,
-render_options: *const Renderer.RenderOptions,
-render_options_lock: *std.Io.RwLock,
 shadow: *ShadowRenderer,
 pyramid: *DepthPyramid,
 
 texture_manager: textures.TextureManager,
 block_materials: BlockMaterials,
 pipelines: Pipelines = .{},
-/// Frame set 2's shadow array and params infos, resolved once per frame so every cull and
-/// draw pushes the same descriptors instead of recomputing them.
-frame_shadow_info: vk.DescriptorImageInfo = .{ .image_layout = .undefined, .image_view = .null_handle, .sampler = .null_handle },
-frame_params_info: vk.DescriptorBufferInfo = .{ .buffer = .null_handle, .offset = 0, .range = 0 },
 meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
 pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
 pending_uploads_queue_buffer: [pending_queue_size]PendingMeshUpload = undefined,
 peeked_upload: ?PendingMeshUpload = null,
 submission_batch: SubmissionBatch = .{},
-/// Held from taking a batch until its entries are queued, so batches reach the pending queue in order.
+/// Held from taking a batch until the batch queues its entries, so batches reach the pending queue in order.
 submit_order_mutex: std.Io.Mutex = .init,
 retire_mutex: std.Io.Mutex = .init,
 retired_meshes_mutex: std.Io.Mutex = .init,
 retired_meshes: std.ArrayList(RetiredMeshEntry) = undefined,
 /// Recorded publications, under `retire_mutex`.
 pending_publications: std.ArrayList(Publication) = undefined,
-/// Frame-thread-only backlog in record order; publications before `publish_head` are already applied.
+/// Frame-thread-only backlog in record order. Publications before `publish_head` already applied.
 publish_scratch: std.ArrayList(Publication) = undefined,
 publish_head: usize = 0,
 /// Frame-thread-only: the keys that hold a mesh once every taken publication applies. At a
-/// remove's turn it matches `meshes`, so a remove of any other key is dropped untaken.
+/// remove's turn it matches `meshes`, so it drops a remove of any other key without applying it.
 shown_keys: KeySet = .empty,
 /// Frame-thread-only: frames in a row whose take found `retire_mutex` held.
 take_skips: u8 = 0,
 drain_is_running: std.atomic.Value(bool) = .init(false),
 drain_future: ?std.Io.Future(@typeInfo(@TypeOf(drainOnce)).@"fn".return_type.?) = null,
+/// Loads the texture pack and block materials, then builds the shared layout and compute pipelines.
 pub fn init(
     self: *ChunkRenderer,
     io: std.Io,
@@ -204,22 +193,18 @@ pub fn init(
     oit: *OitCompositor,
     shadow: *ShadowRenderer,
     pyramid: *DepthPyramid,
-    render_options: *const Renderer.RenderOptions,
-    render_options_lock: *std.Io.RwLock,
+    /// Borrowed only for the duration of the call, to load the pack's textures and materials.
+    selected_pack: []const u8,
 ) !void {
     self.* = .{
         .vk_ctx = vk_ctx,
         .allocator = allocator,
         .dev = vk_ctx.dev,
-        .memory = memory,
-        .single_time = single_time,
         .uploader = uploader,
         .scene = scene,
         .oit = oit,
         .shadow = shadow,
         .pyramid = pyramid,
-        .render_options = render_options,
-        .render_options_lock = render_options_lock,
         .meshes = .init,
         .texture_manager = undefined,
         .block_materials = undefined,
@@ -229,21 +214,15 @@ pub fn init(
     self.publish_scratch = .empty;
 
     self.pending_uploads_queue = std.Io.Queue(PendingMeshUpload).init(&self.pending_uploads_queue_buffer);
-    self.peeked_upload = null;
 
     self.uploader.setFlush(self, &flushUploads);
 
-    self.render_options_lock.lockSharedUncancelable(io);
-    const selected_pack = self.render_options.selected_pack;
-    self.render_options_lock.unlockShared(io);
-
-    self.texture_manager = textures.TextureManager.init(.{
+    try self.texture_manager.load(io, allocator, .{
         .dev = vk_ctx.dev,
         .vk_ctx = vk_ctx,
         .memory = memory,
         .single_time = single_time,
-    });
-    try self.texture_manager.loadTextures(io, allocator, selected_pack);
+    }, selected_pack);
     errdefer self.texture_manager.deinit();
 
     self.block_materials = .{ .dev = vk_ctx.dev, .vk_ctx = vk_ctx, .memory = memory };
@@ -253,11 +232,11 @@ pub fn init(
     try self.createLayoutAndComputePipelines();
 }
 
-/// Cancels and awaits the background drain; a no-op when none runs. Teardown calls it before
+/// Cancels and awaits the background drain. Does nothing when none runs. Teardown calls it before
 /// waiting for device idle, since the drain submits on the transfer queue.
 pub fn stopDrain(self: *ChunkRenderer, io: std.Io) void {
     if (self.drain_future) |*future| {
-        // Cancel waits for the drain and reports its final result; error.Canceled means it stopped.
+        // Cancel waits for the drain and reports its final result. `error.Canceled` means it stopped.
         _ = future.cancel(io) catch |err| {
             if (err != error.Canceled) std.log.err("ChunkRenderer: background drain failed during teardown: {any}", .{err});
         };
@@ -265,6 +244,7 @@ pub fn stopDrain(self: *ChunkRenderer, io: std.Io) void {
     self.drain_future = null;
 }
 
+/// Frees every pending, retired, and shown resource, then the pipelines and loaded assets.
 pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
     // Stop the background drain before touching any state it shares with the queues.
     self.stopDrain(io);
@@ -279,7 +259,7 @@ pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
     self.retired_meshes.deinit(self.allocator);
     self.freePublications(io, self.pending_publications.items);
     self.pending_publications.deinit(self.allocator);
-    // publishPending keeps unapplied publications here; free those meshes too.
+    // publishPending keeps unapplied publications here. Free those meshes too.
     self.freePublications(io, self.publish_scratch.items[self.publish_head..]);
     self.publish_scratch.deinit(self.allocator);
     self.shown_keys.deinit(self.allocator);
@@ -309,8 +289,7 @@ fn destroyPipelines(self: *ChunkRenderer) void {
 fn freePublications(self: *ChunkRenderer, io: std.Io, publications: []const Publication) void {
     for (publications) |publication| switch (publication) {
         .retire => |r| self.uploader.freeMesh(io, r.mesh, 0),
-        .remove => {},
-        .free_index => {},
+        else => {},
     };
 }
 
@@ -319,6 +298,7 @@ fn flushUploads(ctx: *anyopaque, io: std.Io) !void {
     try self.processPendingUploads(io);
 }
 
+/// Meshes one chunk and records its upload.
 pub fn addChunk(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "addChunk" });
     defer zone.end();
@@ -336,6 +316,7 @@ pub fn addChunk(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, encoding:
     try self.addMesh(io, chunk_pos, output.get(.@"opaque"), output.get(.transparent));
 }
 
+/// Clears both mesh halves at the position through the upload batch.
 pub fn removeChunk(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos) !void {
     const empty: meshlet.Mesh = .{};
     try self.addMesh(io, chunk_pos, &empty, &empty);
@@ -347,13 +328,14 @@ pub fn hasMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos) bool {
         self.meshes.get(io, .{ .transparent = chunk_pos }) != null;
 }
 
+/// Records an upload of both mesh halves, or a clear when both hold no meshlet.
 pub fn addMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, opaque_mesh: *const meshlet.Mesh, transparent_mesh: *const meshlet.Mesh) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "addMesh" });
     defer zone.end();
 
     // Skip acquisition when empty, but still join the batch so the clear cannot overtake an earlier upload.
     if (opaque_mesh.meshletCount() == 0 and transparent_mesh.meshletCount() == 0) {
-        return self.appendToBatch(io, null, .{ .chunk_pos = chunk_pos, .pool = .null_handle, .opaque_mesh = null, .transparent_mesh = null });
+        return self.appendToBatch(io, .{ .chunk_pos = chunk_pos, .pool = .null_handle, .cmd = null, .opaque_mesh = null, .transparent_mesh = null });
     }
 
     // Acquire every bounded resource up front, so past this point the upload never blocks on acquisition.
@@ -379,11 +361,11 @@ pub fn addMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, opaque_mes
 
     try self.dev.endCommandBuffer(cmd);
 
-    try self.appendToBatch(io, cmd, .{ .chunk_pos = chunk_pos, .pool = pool, .opaque_mesh = opaque_res, .transparent_mesh = transparent_res });
+    try self.appendToBatch(io, .{ .chunk_pos = chunk_pos, .pool = pool, .cmd = cmd, .opaque_mesh = opaque_res, .transparent_mesh = transparent_res });
 }
 
-/// Adds `entry` and its command buffer, if it records one, to the submission batch.
-fn appendToBatch(self: *ChunkRenderer, io: std.Io, cmd: ?vk.CommandBuffer, entry: SubmissionBatch.Entry) !void {
+/// Adds `entry` to the submission batch.
+fn appendToBatch(self: *ChunkRenderer, io: std.Io, entry: SubmissionBatch.Entry) !void {
     const batch = &self.submission_batch;
     while (true) {
         const zone_batch = tracy.Zone.begin(.{ .src = @src(), .name = "addMesh_lock_batch" });
@@ -396,10 +378,6 @@ fn appendToBatch(self: *ChunkRenderer, io: std.Io, cmd: ?vk.CommandBuffer, entry
     }
     defer batch.mutex.unlock(io);
 
-    if (cmd) |command_buffer| {
-        batch.cmds[batch.cmd_count] = command_buffer;
-        batch.cmd_count += 1;
-    }
     batch.entries[batch.count] = entry;
     batch.count += 1;
 }
@@ -455,7 +433,7 @@ fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
     self.submit_order_mutex.lockUncancelable(io);
     defer self.submit_order_mutex.unlock(io);
 
-    // Swap the batch out under the lock; submit and pushes happen outside it and can block.
+    // Swap the batch out under the lock. Submit and pushes happen outside it and can block.
     const zone_lock = tracy.Zone.begin(.{ .src = @src(), .name = "submitBatch_lock" });
     self.submission_batch.mutex.lockUncancelable(io);
     if (self.submission_batch.count == 0) {
@@ -467,25 +445,28 @@ fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
     // block, so another thread must be free to fill the cleared batch. The tail stays undefined.
     var batch_copy: SubmissionBatch = undefined;
     batch_copy.count = self.submission_batch.count;
-    batch_copy.cmd_count = self.submission_batch.cmd_count;
     @memcpy(batch_copy.entries[0..batch_copy.count], self.submission_batch.entries[0..batch_copy.count]);
-    @memcpy(batch_copy.cmds[0..batch_copy.cmd_count], self.submission_batch.cmds[0..batch_copy.cmd_count]);
     self.submission_batch.count = 0;
-    self.submission_batch.cmd_count = 0;
     self.submission_batch.mutex.unlock(io);
     zone_lock.end();
     const entries = batch_copy.entries[0..batch_copy.count];
 
     // Wait only on the batch's oldest reused region, so fresh regions drain ungated.
     var max_safe_graphics: u64 = 0;
+    var cmds: [batch_size]vk.CommandBuffer = undefined;
+    var cmd_count: usize = 0;
     for (entries) |entry| {
+        if (entry.cmd) |cmd| {
+            cmds[cmd_count] = cmd;
+            cmd_count += 1;
+        }
         if (entry.opaque_mesh) |upload| max_safe_graphics = @max(max_safe_graphics, upload.safe_graphics);
         if (entry.transparent_mesh) |upload| max_safe_graphics = @max(max_safe_graphics, upload.safe_graphics);
     }
 
     // A clears-only batch submits nothing and gets the newest transfer value, so it retires last.
-    const next_val = self.uploader.submitToTransferQueue(io, batch_copy.cmds[0..batch_copy.cmd_count], max_safe_graphics) catch |err| {
-        // Nothing was submitted, so staging, regions, and pools can be released safely.
+    const next_val = self.uploader.submitToTransferQueue(io, cmds[0..cmd_count], max_safe_graphics) catch |err| {
+        // The submit failed, so staging, regions, and pools can be released safely.
         for (entries) |entry| {
             if (entry.opaque_mesh) |upload| self.cancelUpload(io, upload);
             if (entry.transparent_mesh) |upload| self.cancelUpload(io, upload);
@@ -517,14 +498,14 @@ fn pushPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUploa
 
     while (true) {
         if (try self.pending_uploads_queue.put(io, &.{pending}, 0) == 1) return;
-        // The queue is full. A retire pass frees a slot or peeks the front; either way the next put fits.
+        // The queue is full. A retire pass frees a slot or peeks the front. Either way the next put fits.
         try self.retireCompletedUploads(io);
-        // Writers set this under retire_mutex; read a stable copy under the same lock.
+        // Writers set this under retire_mutex. Read a stable copy under the same lock.
         self.retire_mutex.lockUncancelable(io);
         const front = self.peeked_upload;
         self.retire_mutex.unlock(io);
         if (front) |front_upload| {
-            // The front item is the oldest pending transfer, so waiting on its value is satisfied by submitted work.
+            // The front item is the oldest pending transfer, so submitted work already satisfies a wait on its value.
             const result = try self.dev.waitSemaphores(&.{
                 .semaphore_count = 1,
                 .p_semaphores = (&self.vk_ctx.transfer_semaphore)[0..1],
@@ -558,35 +539,30 @@ fn reserveRetiredMeshes(self: *ChunkRenderer, io: std.Io, count: usize) !void {
     try self.retired_meshes.ensureUnusedCapacity(self.allocator, count);
 }
 
-/// Appends a retirement; the caller must have reserved a slot for it first.
-fn enqueueRetiredMesh(self: *ChunkRenderer, io: std.Io, gpu_index: u32, mesh: gpu.MeshBuffer, free_index: bool) void {
+/// Appends a retirement. The caller must have reserved its slot first.
+fn enqueueRetiredMesh(self: *ChunkRenderer, io: std.Io, mesh: gpu.MeshBuffer, free_index: bool) void {
     const retire_frame = self.vk_ctx.frame_number.load(.acquire);
     // The drain task frees entries while the frame publishes, so the list has its own lock.
     self.retired_meshes_mutex.lockUncancelable(io);
     defer self.retired_meshes_mutex.unlock(io);
     self.retired_meshes.appendAssumeCapacity(.{
-        .gpu_index = gpu_index,
         .mesh = mesh,
         .graphics_timeline_value = retire_frame + VulkanContext.max_frames_in_flight,
         .free_index = free_index,
     });
 }
 
-/// Records one half of a completed upload for publishPending; callers hold `retire_mutex`
+/// Records one half of a completed upload for publishPending. Callers hold `retire_mutex`
 /// and reserve before appending.
-fn recordHalf(self: *ChunkRenderer, pending: PendingMeshUpload, key: RenderBufferKey, mesh: ?gpu.MeshBuffer) void {
-    self.pending_publications.appendAssumeCapacity(if (mesh) |uploaded_mesh| .{ .retire = .{
-        .mesh = uploaded_mesh,
-        .key = key,
-        .chunk_pos = pending.chunk_pos,
-    } } else .{ .remove = key });
+fn recordHalf(self: *ChunkRenderer, key: RenderBufferKey, mesh: ?gpu.MeshBuffer) void {
+    self.pending_publications.appendAssumeCapacity(if (mesh) |uploaded_mesh| .{ .retire = .{ .mesh = uploaded_mesh, .key = key } } else .{ .remove = key });
 }
 
 fn applyRemoveUpload(self: *ChunkRenderer, io: std.Io, key: RenderBufferKey) !void {
     const existing = self.meshes.fetchRemove(io, key);
     if (existing) |old_mesh| {
         self.scene.markInactive(old_mesh.gpu_index);
-        self.enqueueRetiredMesh(io, old_mesh.gpu_index, old_mesh, true);
+        self.enqueueRetiredMesh(io, old_mesh, true);
         self.markShadowCaster(key);
     }
 }
@@ -616,29 +592,29 @@ const ChunkPlacement = struct {
 
 /// Opaque meshes cast shadows: a change dirties the shadow tiles under the chunk.
 fn markShadowCaster(self: *ChunkRenderer, key: RenderBufferKey) void {
-    const chunk_pos = switch (key) {
-        .@"opaque" => |position| position,
-        .transparent => return,
-    };
-    const placement: ChunkPlacement = .of(chunk_pos);
+    if (key != .@"opaque") return;
+    const placement: ChunkPlacement = .of(key.@"opaque");
     const box = placement.bounds();
     self.shadow.markCasterChanged(box[0], box[1], placement.scale * World.ChunkSize);
 }
 
-fn applyRetireUpload(self: *ChunkRenderer, io: std.Io, new_mesh_in: gpu.MeshBuffer, key: RenderBufferKey, chunk_pos: ChunkPos) !void {
+fn applyRetireUpload(self: *ChunkRenderer, io: std.Io, new_mesh_in: gpu.MeshBuffer, key: RenderBufferKey) !void {
     var new_mesh = new_mesh_in;
+    const chunk_pos = switch (key) {
+        inline else => |position| position,
+    };
     const placement: ChunkPlacement = .of(chunk_pos);
     const origin: @Vector(3, f32) = @floatCast(placement.origin);
     const is_transparent = key == .transparent;
 
     const existing = self.meshes.get(io, key);
     if (existing) |old_mesh| {
-        // A previous attempt may have fully retired this half; re-processing would free a live region.
+        // A previous attempt may have fully retired this half. Re-processing would free a live region.
         if (old_mesh.byte_offset == new_mesh.byte_offset and old_mesh.byte_count == new_mesh.byte_count) return;
         new_mesh.gpu_index = old_mesh.gpu_index;
         self.scene.writeInstance(new_mesh, is_transparent, origin, placement.scale);
         const removed = try self.meshes.fetchPut(io, self.allocator, key, new_mesh);
-        if (removed) |old| self.enqueueRetiredMesh(io, old.gpu_index, old, false);
+        if (removed) |old| self.enqueueRetiredMesh(io, old, false);
     } else {
         new_mesh.gpu_index = try self.scene.allocIndex();
         self.scene.writeInstance(new_mesh, is_transparent, origin, placement.scale);
@@ -650,7 +626,7 @@ fn applyRetireUpload(self: *ChunkRenderer, io: std.Io, new_mesh_in: gpu.MeshBuff
         };
         if (removed) |old| {
             self.scene.markInactive(old.gpu_index);
-            self.enqueueRetiredMesh(io, old.gpu_index, old, true);
+            self.enqueueRetiredMesh(io, old, true);
         }
     }
     self.markShadowCaster(key);
@@ -675,13 +651,13 @@ fn retireCompletedUploads(self: *ChunkRenderer, io: std.Io) !void {
         };
 
         if (current_transfer_val >= pending.timeline_value) {
-            // Reserve two records first; a failed reserve keeps the item as the peek so ordering holds.
+            // Reserve two records first. A failed reserve keeps the item as the peek so ordering holds.
             self.pending_publications.ensureUnusedCapacity(self.allocator, 2) catch |err| {
                 self.peeked_upload = pending;
                 return err;
             };
-            self.recordHalf(pending, .{ .@"opaque" = pending.chunk_pos }, pending.opaque_mesh);
-            self.recordHalf(pending, .{ .transparent = pending.chunk_pos }, pending.transparent_mesh);
+            self.recordHalf(.{ .@"opaque" = pending.chunk_pos }, pending.opaque_mesh);
+            self.recordHalf(.{ .transparent = pending.chunk_pos }, pending.transparent_mesh);
 
             if (pending.pool != .null_handle) self.uploader.returnPool(pending.pool);
             self.peeked_upload = null;
@@ -694,14 +670,14 @@ fn retireCompletedUploads(self: *ChunkRenderer, io: std.Io) !void {
 
 /// Time the stream backlog may take per frame. A teleport can publish thousands at once, and
 /// applying them all in one frame stalls it, so the rest carry over in streamer order. A time
-/// rather than a count keeps the drain rate proportional to the cost of what is applied.
+/// rather than a count keeps the drain rate proportional to the cost of what it applies.
 const publish_budget_ns = 250 * std.time.ns_per_us;
 /// Publications one retired-mesh reservation covers.
 const publish_reserve_batch = 64;
-/// Frames in a row a take may skip while `retire_mutex` is held before it waits instead.
+/// Frames in a row a take may skip while another task holds `retire_mutex`, before it waits instead.
 const max_take_skips = 4;
 
-/// Applies completed uploads in the frame's GPU-idle window; a failed apply is retried next frame.
+/// Applies completed uploads in the frame's GPU-idle window. The next frame retries a failed apply.
 pub fn publishPending(self: *ChunkRenderer, io: std.Io) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "publishPending" });
     defer zone.end();
@@ -725,7 +701,6 @@ fn takePublications(self: *ChunkRenderer, io: std.Io) void {
         }
         self.take_skips = 0;
         defer self.retire_mutex.unlock(io);
-        // A failed reserve leaves the publications with the drain until a later frame.
         const recorded = &self.pending_publications;
         // A failed reserve leaves the publications with the drain until a later frame. Each
         // taken publication adds at most one shown key.
@@ -751,21 +726,15 @@ const KeySet = std.AutoHashMapUnmanaged(RenderBufferKey, void);
 fn dropNoOpRemoves(shown: *KeySet, taken: []Publication) usize {
     var kept: usize = 0;
     for (taken) |publication| {
-        if (!trackShown(shown, publication)) continue;
+        switch (publication) {
+            .retire => |retire| shown.putAssumeCapacity(retire.key, {}),
+            .remove => |key| if (!shown.remove(key)) continue,
+            .free_index => {},
+        }
         taken[kept] = publication;
         kept += 1;
     }
     return kept;
-}
-
-/// Applies `publication` to `shown`. Returns false for a remove of a key that was not shown.
-fn trackShown(shown: *KeySet, publication: Publication) bool {
-    switch (publication) {
-        .retire => |retire| shown.putAssumeCapacity(retire.key, {}),
-        .remove => |key| return shown.remove(key),
-        .free_index => {},
-    }
-    return true;
 }
 
 /// Applies publications in record order until `publish_budget_ns` runs out.
@@ -805,7 +774,7 @@ fn logPublishRetry(err: anyerror) void {
 
 fn applyPublication(self: *ChunkRenderer, io: std.Io, publication: Publication) !void {
     switch (publication) {
-        .retire => |r| try self.applyRetireUpload(io, r.mesh, r.key, r.chunk_pos),
+        .retire => |r| try self.applyRetireUpload(io, r.mesh, r.key),
         .remove => |key| try self.applyRemoveUpload(io, key),
         .free_index => |gpu_index| self.scene.releaseInstance(gpu_index),
     }
@@ -821,6 +790,7 @@ fn processPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
     try self.retireCompletedUploads(io);
 }
 
+/// Submits the pending upload batch without retiring completed transfers.
 pub fn flushPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
     try self.submitBatch(io);
 }
@@ -872,9 +842,9 @@ fn processRetired(self: *ChunkRenderer, io: std.Io) !void {
         if (current_graphics_val >= entry.graphics_timeline_value) {
             if (entry.free_index) {
                 // Freeing a slot writes the candidate buffer, so route it through publishPending.
-                self.pending_publications.append(self.allocator, .{ .free_index = entry.gpu_index }) catch |err| {
+                self.pending_publications.append(self.allocator, .{ .free_index = entry.mesh.gpu_index }) catch |err| {
                     std.log.warn("ChunkRenderer: deferring candidate slot free (error {s}); retrying next pass", .{@errorName(err)});
-                    continue; // entry stays queued; retry on the next pass
+                    continue; // The entry stays queued. Retry on the next pass.
                 };
             }
             self.uploader.freeMesh(io, entry.mesh, current_graphics_val);
@@ -944,8 +914,8 @@ fn pushConstants(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase
 /// via robustness2), 1-2 the shadow array and params, 3 the occlusion pyramid.
 fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.PipelineBindPoint, pyramid: DepthPyramid.Mips, opaque_depth: ?*const vk.DescriptorImageInfo) void {
     const depth_info = if (opaque_depth) |info| info.* else self.shadow.nullImageInfo();
-    const shadow_info = self.frame_shadow_info;
-    const params_info = self.frame_params_info;
+    const shadow_info = self.shadow.shadowImageInfo();
+    const params_info = self.shadow.paramsBufferInfo(ctx.frame_idx);
     const pyramid_info = self.pyramid.imageInfo(pyramid);
     const writes: [4]vk.WriteDescriptorSet = .{
         core.imageWriteDescriptorSet(.null_handle, 0, &depth_info),
@@ -973,7 +943,7 @@ fn recordCull(self: *ChunkRenderer, ctx: *const PassContext, first_view: u32, vi
     core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .draw_indirect = true, .task_shader_ext = true, .mesh_shader_ext = true }, .{ .indirect_command_read = true, .shader_read = true });
 }
 
-/// Draws one list with the bound mesh pipeline; the frame set and pipeline must be bound.
+/// Draws one list with the bound mesh pipeline. The frame set and pipeline must be bound.
 fn recordDraw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: gpu.Phase, list: u32) void {
     self.pushConstants(ctx, view, phase);
     const frame = self.scene.frameResources(ctx.frame_idx);
@@ -989,7 +959,7 @@ fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
     const shadow_tiles: u32 = @intCast(self.shadow.frameTiles().len);
     const counters = self.scene.initialCounters(shadow_tiles);
     self.dev.cmdUpdateBuffer(cmd, frame.device_buffer, frame.device_offset, @sizeOf(gpu.FrameCounters), &counters);
-    // The full clear covers the shadow early words too; two overlapping fills would race.
+    // The full clear covers the shadow early words too. Two overlapping fills would race.
     const frame_number = self.vk_ctx.frame_number.load(.acquire);
     const clear_frame = self.scene.instance_visibility_clear_frame;
     if (clear_frame == null or clear_frame == frame_number) {
@@ -1011,7 +981,7 @@ fn recordStatsCopy(self: *ChunkRenderer, ctx: *const PassContext) void {
     core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .host = true, .all_transfer = true }, .{ .host_read = true, .transfer_write = true });
 }
 
-/// Mesh-stage specialization: the workgroup size and whether only positions are needed.
+/// Mesh-stage specialization: the workgroup size and whether the mesh needs only positions.
 const MeshSpecialization = extern struct {
     workgroup_size: u32,
     depth_only: vk.Bool32,
@@ -1022,7 +992,7 @@ const mesh_specialization_entries: [2]vk.SpecializationMapEntry = .{
     .{ .constant_id = 1, .offset = @offsetOf(MeshSpecialization, "depth_only"), .size = @sizeOf(vk.Bool32) },
 };
 
-/// The task and mesh modules every chunk pipeline shares, with their specialization.
+/// The task and mesh modules for one specialization. The opaque and transparent pipelines share a pair.
 const MeshStages = struct {
     task: vk.ShaderModule,
     mesh: vk.ShaderModule,
@@ -1050,6 +1020,10 @@ fn destroyMeshStages(self: *ChunkRenderer, stages: MeshStages) void {
     self.dev.destroyShaderModule(stages.mesh, &self.vk_ctx.vkalloc);
 }
 
+/// The blend state writes every color component.
+const write_all_color: vk.ColorComponentFlags = .{ .r = true, .g = true, .b = true, .a = true };
+
+/// Builds the opaque and transparent pipelines for the depth target, then the shadow pipeline.
 pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createGraphicsPipelines" });
     defer zone.end();
@@ -1075,8 +1049,8 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
     const transparent_frag = try core.createShaderModule(self.vk_ctx, transparent_frag_spv);
     defer self.dev.destroyShaderModule(transparent_frag, &self.vk_ctx.vkalloc);
     const blend_attachments: [3]vk.PipelineColorBlendAttachmentState = .{
-        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .zero, .dst_alpha_blend_factor = .one_minus_src_alpha, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true } },
-        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true } },
+        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .zero, .dst_alpha_blend_factor = .one_minus_src_alpha, .alpha_blend_op = .add, .color_write_mask = write_all_color },
+        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = write_all_color },
         .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = false, .b = false, .a = false } },
     };
     const formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16_sfloat };
@@ -1090,9 +1064,9 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
         .layout = self.pipelines.layout,
     });
 
-    // Build the depth-only shadow pipeline now that the shadow image exists (it is recreated
-    // before the chunk pipelines): otherwise the first frame to schedule a shadow tile pays
-    // the full pipeline compile, a visible hitch. A no-op once the version matches.
+    // Build the depth-only shadow pipeline now that the shadow image exists (the renderer
+    // recreates it before the chunk pipelines): otherwise the first frame to schedule a shadow
+    // tile pays the full pipeline compile, a visible hitch. A no-op once the version matches.
     _ = self.ensureShadowPipeline();
 }
 
@@ -1101,7 +1075,7 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
 fn ensureShadowPipeline(self: *ChunkRenderer) bool {
     const shadow = self.shadow;
     if (self.pipelines.shadow_version == shadow.pipeline_version and self.pipelines.shadow != .null_handle) return true;
-    if (shadow.image_grid == null) return false;
+    if (shadow.image == .null_handle) return false;
     self.buildShadowPipeline() catch |err| {
         std.log.err("ChunkRenderer: shadow pipeline creation failed: {any}", .{err});
         return false;
@@ -1130,17 +1104,16 @@ fn buildShadowPipeline(self: *ChunkRenderer) !void {
     self.pipelines.shadow = pipeline;
 }
 
+/// Records culls, opaque and transparent draws, OIT composition, shadow tiles, and the stats copy.
 pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordPasses" });
     defer zone.end();
     self.uploader.cmdAcquireFaceBuffer(ctx.cmd_buffer, ctx.face);
 
     // Hi-Z needs a conservative depth resolve: an average or sample-zero MSAA resolve can
-    // sit nearer than the closest sample and cull visible silhouettes.
-    const hiz_enabled = ctx.occlusion_culling and ctx.depth_resolve_conservative;
-    // Compute the frame set's shadow infos once; every cull and draw pushes the same set 2.
-    self.frame_shadow_info = self.shadow.shadowImageInfo();
-    self.frame_params_info = self.shadow.paramsBufferInfo(ctx.frame_idx);
+    // sit nearer than the closest sample and cull visible silhouettes. Single-sample depth is exact.
+    const depth_conservative = if (ctx.msaa) |msaa| msaa.depth_resolve_mode.min else true;
+    const hiz_enabled = ctx.occlusion_culling and depth_conservative;
     self.writeFrameViews(ctx, hiz_enabled);
     // A HOST→shader barrier makes the host writes to `globals` and `instances` visible to
     // the device, after every host write and before the first cull.
@@ -1187,7 +1160,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         core.memoryBarrier(ctx.cmd_buffer, self.dev, depth_write_stages, .{ .color_attachment_write = true, .depth_stencil_attachment_write = true }, depth_write_stages, .{ .color_attachment_read = true, .color_attachment_write = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true });
         self.recordOpaquePass(ctx, .late, main_lists[1]);
     }
-    // Depth is final now; transparent tests against it and samples it in the shader.
+    // Depth is final now. Transparent tests against it and samples it in the shader.
     self.depthToSampledBarrier(ctx, .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true }, .{ .depth_stencil_attachment_read = true, .shader_read = true });
     {
         const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "transparent" });
@@ -1206,7 +1179,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         .swapchain_old_layout = ctx.swapchain_old_layout,
     });
 
-    // Shadow tiles fill the frame tail, overlapping the next frame's culls; sampled from next frame.
+    // Shadow tiles fill the frame tail, overlapping the next frame's culls. The next frame samples them.
     if (self.shadow.frameTiles().len > 0 and self.ensureShadowPipeline()) {
         const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "shadow" });
         defer gpu_zone.end();
@@ -1228,20 +1201,21 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
         .planes = planes,
         .eye = .{ eye[0], eye[1], eye[2], 0 },
         .pyramid_size = self.pyramid.main.size(),
-        .mip_count = @intCast(self.pyramid.main.mip_views.len),
+        .mip_count = self.pyramid.main.mipCount(),
         .flags = .{ .occlusion = hiz_enabled, .shadow = false },
         .direction_mask = gpu.View.all_directions,
         .visibility_bit = 0,
         .lists = gpu.mainLists(),
     });
-    for (self.shadow.frameTiles(), 0..) |tile, tile_slot| {
+    for (self.shadow.frameTiles(), 0..) |tile, slot| {
+        const tile_slot: u32 = @intCast(slot);
         var view = tile.view;
         // The tile pyramid is a MAX reduce of single-sampled depth, so it is conservative
         // without a resolve.
         view.flags.occlusion = ctx.occlusion_culling;
-        view.lists[0..2].* = gpu.shadowLists(@intCast(tile_slot));
-        view.shadow_slot = @intCast(tile_slot);
-        self.scene.writeView(ctx.frame_idx, shadowViewIndex(@intCast(tile_slot)), view);
+        view.lists[0..2].* = gpu.shadowLists(tile_slot);
+        view.shadow_slot = tile_slot;
+        self.scene.writeView(ctx.frame_idx, shadowViewIndex(tile_slot), view);
     }
 }
 
@@ -1327,10 +1301,8 @@ fn recordOpaquePass(self: *ChunkRenderer, ctx: *const PassContext, phase: gpu.Ph
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordOpaquePass" });
     defer zone.end();
 
-    const use_msaa = ctx.msaa_color_view != null and ctx.color_resolve_view != null and ctx.msaa_sample_count > 1;
-    const use_msaa_depth = ctx.msaa_depth_view != null and ctx.depth_resolve_view != null and ctx.msaa_sample_count > 1;
-    const color_attachment = if (use_msaa) core.renderingAttachmentColorResolve(ctx.msaa_color_view.?, ctx.color_resolve_view.?, .load, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .load, .{ 0.0, 0.0, 0.0, 1.0 });
-    const depth_attachment = if (use_msaa_depth) core.renderingAttachmentDepthResolve(ctx.msaa_depth_view.?, ctx.depth_resolve_view.?, .depth_stencil_attachment_optimal, .load, 0.0, ctx.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .load, 0.0);
+    const color_attachment = if (ctx.msaa) |msaa| core.renderingAttachmentColorResolve(msaa.color_view, ctx.color_view, .load, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .load, .{ 0.0, 0.0, 0.0, 1.0 });
+    const depth_attachment = if (ctx.msaa) |msaa| core.renderingAttachmentDepthResolve(msaa.depth_view, ctx.depth_view, .depth_stencil_attachment_optimal, .load, 0.0, msaa.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .load, 0.0);
 
     self.dev.cmdBeginRendering(ctx.cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, &depth_attachment));
 
@@ -1380,10 +1352,7 @@ fn recordTransparentPass(self: *ChunkRenderer, ctx: *const PassContext, list: u3
 
 fn testRetire(key: RenderBufferKey) Publication {
     const mesh: gpu.MeshBuffer = .{ .byte_offset = 0, .byte_count = 4, .direction_ends = @splat(1), .gpu_index = 0 };
-    const chunk_pos = switch (key) {
-        inline else => |position| position,
-    };
-    return .{ .retire = .{ .mesh = mesh, .key = key, .chunk_pos = chunk_pos } };
+    return .{ .retire = .{ .mesh = mesh, .key = key } };
 }
 
 test "dropNoOpRemoves drops removes of keys that are not shown at their turn" {

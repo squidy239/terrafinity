@@ -15,7 +15,7 @@ const visible_block_count = Block.visible_count;
 /// Every pack texture loads as unorm.
 const texture_format: vk.Format = .r8g8b8a8_unorm;
 
-/// Visible block names in Block declaration order (filtered by isVisible); the order is a contract for BlockMaterialsZon's materials.zon schema.
+/// Visible block names in Block declaration order (filtered by isVisible). The order is a contract for BlockMaterialsZon's materials.zon schema.
 pub const visible_block_names: [visible_block_count][]const u8 = blk: {
     var names: [visible_block_count][]const u8 = undefined;
     var count: usize = 0;
@@ -27,11 +27,8 @@ pub const visible_block_names: [visible_block_count][]const u8 = blk: {
     break :blk names;
 };
 
-const Texture = struct {
-    image: vk.Image = .null_handle,
-    memory: vk.DeviceMemory = .null_handle,
-    view: vk.ImageView = .null_handle,
-};
+/// One owned image with its memory and view, the same shape `core.destroyRenderTarget` frees.
+const Texture = core.RenderTarget;
 
 /// One texture file found in the pack directory, owned by the loader until upload ends.
 const TextureEntry = struct {
@@ -44,9 +41,8 @@ const StageAccess = struct {
     access: vk.AccessFlags2,
 };
 
-/// The stage and access that produced (or will consume) a layout, so a barrier can be built
-/// from the two layouts alone. A layout that is neither a transfer target nor sampled by the
-/// fragment stage never appears in this file's transitions.
+/// The stage and access that produce (or consume) a layout, so a barrier needs only the two layouts.
+/// A layout that is neither a transfer target nor sampled by the fragment stage never appears here.
 fn stageAccess(layout: vk.ImageLayout) StageAccess {
     return switch (layout) {
         .undefined => .{ .stage = .{}, .access = .{} },
@@ -73,11 +69,9 @@ pub const TextureManager = struct {
     descriptor_pool: vk.DescriptorPool = .null_handle,
     descriptor_set: vk.DescriptorSet = .null_handle,
 
-    pub fn init(services: Services) TextureManager {
-        return .{ .services = services };
-    }
-
-    pub fn loadTextures(self: *TextureManager, io: std.Io, allocator: std.mem.Allocator, selected_pack: []const u8) !void {
+    /// Initializes `self` and loads the pack's textures. On error `self` holds nothing to free.
+    pub fn load(self: *TextureManager, io: std.Io, allocator: std.mem.Allocator, services: Services, selected_pack: []const u8) !void {
+        self.* = .{ .services = services };
         const pack = try utils.openPackDir(io, allocator, selected_pack, "blocks");
         defer allocator.free(pack.path);
         defer pack.dir.close(io);
@@ -100,18 +94,26 @@ pub const TextureManager = struct {
         try self.loadTextureDirectory(io, pack.dir, allocator);
     }
 
-    pub fn loadTextureDirectory(
+    fn loadTextureDirectory(
         self: *TextureManager,
         io: std.Io,
         dir: std.Io.Dir,
         allocator: std.mem.Allocator,
     ) !void {
-        try self.createSampler();
+        self.sampler = try core.createSampler(self.services.vk_ctx, .{
+            .mag_filter = .nearest,
+            .min_filter = .linear,
+            .address_mode = .repeat,
+            .anisotropy_enable = self.services.vk_ctx.sampler_anisotropy,
+            .max_anisotropy = 16.0,
+            .max_lod = vk.LOD_CLAMP_NONE,
+            .border_color = .int_opaque_black,
+        });
         errdefer core.destroyIfValid(self.services.dev, &self.sampler, &self.services.vk_ctx.vkalloc);
 
         errdefer {
-            for (&self.textures.values) |*tex| self.destroyTexture(tex);
-            self.destroyTexture(&self.default_texture);
+            for (&self.textures.values) |*texture| core.destroyRenderTarget(self.services.vk_ctx, texture);
+            core.destroyRenderTarget(self.services.vk_ctx, &self.default_texture);
         }
 
         var entries: std.ArrayList(TextureEntry) = .empty;
@@ -120,8 +122,8 @@ pub const TextureManager = struct {
             entries.deinit(allocator);
         }
 
-        var dir_it = std.Io.Dir.iterate(dir);
-        while (try dir_it.next(io)) |dir_entry| {
+        var dir_iterator = std.Io.Dir.iterate(dir);
+        while (try dir_iterator.next(io)) |dir_entry| {
             if (dir_entry.kind != .file or std.mem.find(u8, dir_entry.name, ".png") == null) continue;
             const dot = std.mem.findScalar(u8, dir_entry.name, '.') orelse dir_entry.name.len;
             const block_type = std.meta.stringToEnum(Block, dir_entry.name[0..dot]) orelse continue;
@@ -165,8 +167,8 @@ pub const TextureManager = struct {
         std.log.info("Loaded {d} bindless textures", .{entries.items.len});
     }
 
-    /// Loads one texture file into staging and returns the staging slice; the file handle,
-    /// file contents, and decoded image are released on return, not at call-site scope end.
+    /// Loads one texture file into staging and returns the staging slice. The call releases the file
+    /// handle, file contents, and decoded image before it returns, not at call-site scope end.
     fn uploadEntry(self: *TextureManager, io: std.Io, cmd: vk.CommandBuffer, dir: std.Io.Dir, allocator: std.mem.Allocator, entry: TextureEntry) ![]u8 {
         const texture_file = try dir.openFile(io, entry.name, .{});
         defer texture_file.close(io);
@@ -176,34 +178,13 @@ pub const TextureManager = struct {
         defer allocator.free(content);
         if (try texture_file.readPositionalAll(io, content, 0) != content.len) return error.EndOfStream;
 
-        var loaded_img = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, content);
-        defer loaded_img.deinit(allocator);
+        var loaded_image = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, content);
+        defer loaded_image.deinit(allocator);
 
-        const w: u32 = @intCast(loaded_img.cols);
-        const h: u32 = @intCast(loaded_img.rows);
+        const w: u32 = @intCast(loaded_image.cols);
+        const h: u32 = @intCast(loaded_image.rows);
 
-        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), w, h, loaded_img.asBytes());
-    }
-
-    fn createSampler(self: *TextureManager) !void {
-        self.sampler = try core.createSampler(self.services.vk_ctx, .{
-            .mag_filter = .nearest,
-            .min_filter = .linear,
-            .address_mode = .repeat,
-            .anisotropy_enable = self.services.vk_ctx.sampler_anisotropy,
-            .max_anisotropy = 16.0,
-            .max_lod = vk.LOD_CLAMP_NONE,
-            .border_color = .int_opaque_black,
-        });
-    }
-
-    /// A view over every mip the upload writes. Created with the image, since a view needs no
-    /// upload to exist and `uploadSingleTexture` would otherwise have to hand the mip count to
-    /// a later pass.
-    fn createView(self: *TextureManager, image: vk.Image, num_mip_levels: u16) !vk.ImageView {
-        var info = core.imageViewCreateInfo(image, texture_format, .{ .color = true });
-        info.subresource_range.level_count = num_mip_levels;
-        return self.services.dev.createImageView(&info, &self.services.vk_ctx.vkalloc);
+        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), w, h, loaded_image.asBytes());
     }
 
     fn createDescriptorResources(self: *TextureManager) !void {
@@ -223,10 +204,7 @@ pub const TextureManager = struct {
                 .p_immutable_samplers = null,
             }},
         }, &self.services.vk_ctx.vkalloc);
-        errdefer {
-            self.services.dev.destroyDescriptorSetLayout(self.descriptor_set_layout, &self.services.vk_ctx.vkalloc);
-            self.descriptor_set_layout = .null_handle;
-        }
+        errdefer core.destroyIfValid(self.services.dev, &self.descriptor_set_layout, &self.services.vk_ctx.vkalloc);
 
         self.descriptor_pool = try self.services.dev.createDescriptorPool(&.{
             .flags = .{ .update_after_bind = true },
@@ -234,10 +212,7 @@ pub const TextureManager = struct {
             .pool_size_count = 1,
             .p_pool_sizes = &.{.{ .type = .combined_image_sampler, .descriptor_count = @intCast(num_textures) }},
         }, &self.services.vk_ctx.vkalloc);
-        errdefer {
-            self.services.dev.destroyDescriptorPool(self.descriptor_pool, &self.services.vk_ctx.vkalloc);
-            self.descriptor_pool = .null_handle;
-        }
+        errdefer core.destroyIfValid(self.services.dev, &self.descriptor_pool, &self.services.vk_ctx.vkalloc);
 
         try self.services.dev.allocateDescriptorSets(&.{
             .descriptor_pool = self.descriptor_pool,
@@ -246,8 +221,8 @@ pub const TextureManager = struct {
         }, (&self.descriptor_set)[0..1]);
 
         var image_infos: [num_textures]vk.DescriptorImageInfo = undefined;
-        for (&image_infos, self.textures.values) |*info, tex| {
-            const view = if (tex.view != .null_handle) tex.view else self.default_texture.view;
+        for (&image_infos, self.textures.values) |*info, texture| {
+            const view = if (texture.view != .null_handle) texture.view else self.default_texture.view;
             info.* = .{ .sampler = self.sampler, .image_view = view, .image_layout = .shader_read_only_optimal };
         }
 
@@ -263,15 +238,10 @@ pub const TextureManager = struct {
         }}, null);
     }
 
-    fn destroyTexture(self: *TextureManager, tex: *Texture) void {
-        core.destroyIfValid(self.services.dev, &tex.view, &self.services.vk_ctx.vkalloc);
-        core.destroyImageWithMemory(self.services.vk_ctx, &tex.image, &tex.memory);
-    }
-
     fn uploadSingleTexture(
         self: *TextureManager,
         cmd: vk.CommandBuffer,
-        tex: *Texture,
+        texture: *Texture,
         width: u32,
         height: u32,
         rgba_data: []const u8,
@@ -297,7 +267,10 @@ pub const TextureManager = struct {
         const image, const memory = try core.allocateImageWithMemory(self.services.vk_ctx, &image_info);
         errdefer self.services.dev.freeMemory(memory, &self.services.vk_ctx.vkalloc);
         errdefer self.services.dev.destroyImage(image, &self.services.vk_ctx.vkalloc);
-        const view = try self.createView(image, num_mip_levels);
+        // The view needs no upload, so create it here over the full mip range.
+        var view_info = core.imageViewCreateInfo(image, texture_format, .{ .color = true });
+        view_info.subresource_range.level_count = num_mip_levels;
+        const view = try self.services.dev.createImageView(&view_info, &self.services.vk_ctx.vkalloc);
         errdefer self.services.dev.destroyImageView(view, &self.services.vk_ctx.vkalloc);
 
         const staging = try self.services.memory.cpuToGpu().alloc(u8, image_size);
@@ -318,7 +291,7 @@ pub const TextureManager = struct {
 
         self.generateMipmaps(cmd, image, width, height, num_mip_levels);
 
-        tex.* = .{ .image = image, .memory = memory, .view = view };
+        texture.* = .{ .image = image, .memory = memory, .view = view };
         return staging;
     }
 
@@ -342,7 +315,7 @@ pub const TextureManager = struct {
             const dw = @max(1, width >> @intCast(mip));
             const dh = @max(1, height >> @intCast(mip));
 
-            // Each mip is downscaled from the previous one: make mip (mip-1) readable as the
+            // Each mip comes from a downscale of the previous one: make mip (mip-1) readable as the
             // blit source, then target mip `mip` as the destination.
             self.imageBarrier(cmd, image, .transfer_dst_optimal, .transfer_src_optimal, mip - 1, 1);
             self.imageBarrier(cmd, image, .undefined, .transfer_dst_optimal, mip, 1);
@@ -386,10 +359,11 @@ pub const TextureManager = struct {
     }
 
     pub fn deinit(self: *TextureManager) void {
-        for (&self.textures.values) |*tex| self.destroyTexture(tex);
-        self.destroyTexture(&self.default_texture);
-        if (self.descriptor_pool != .null_handle) self.services.dev.destroyDescriptorPool(self.descriptor_pool, &self.services.vk_ctx.vkalloc);
-        if (self.descriptor_set_layout != .null_handle) self.services.dev.destroyDescriptorSetLayout(self.descriptor_set_layout, &self.services.vk_ctx.vkalloc);
-        if (self.sampler != .null_handle) self.services.dev.destroySampler(self.sampler, &self.services.vk_ctx.vkalloc);
+        for (&self.textures.values) |*texture| core.destroyRenderTarget(self.services.vk_ctx, texture);
+        core.destroyRenderTarget(self.services.vk_ctx, &self.default_texture);
+        const vkalloc = &self.services.vk_ctx.vkalloc;
+        core.destroyIfValid(self.services.dev, &self.descriptor_pool, vkalloc);
+        core.destroyIfValid(self.services.dev, &self.descriptor_set_layout, vkalloc);
+        core.destroyIfValid(self.services.dev, &self.sampler, vkalloc);
     }
 };

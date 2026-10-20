@@ -41,8 +41,8 @@ pub const Inventory = struct {
         return &self.items[self.index(slot)];
     }
 
-    /// Changes the grid to `width` by `rows`. Items outside the new size are deleted; the
-    /// others keep their row and column. On OutOfMemory the grid stays unchanged.
+    /// Changes the grid to `width` by `rows`. The resize deletes items outside the new size.
+    /// The others keep their row and column. On OutOfMemory the grid stays unchanged.
     /// TODO: release the `data` handle of each deleted item once items carry data.
     pub fn resize(self: *Inventory, allocator: std.mem.Allocator, width: u32, rows: u32) !void {
         if (width == self.width and rows == self.height()) return;
@@ -68,7 +68,7 @@ pub const Inventory = struct {
 };
 
 /// Moves the stack in `source` onto `dest`, which may lie in another inventory. A plain
-/// stack of the same type merges as far as the amount allows; anything else swaps, so
+/// stack of the same type merges as far as the amount allows. Anything else swaps, so
 /// no item is lost.
 pub fn moveStack(source: *?Item, dest: *?Item) void {
     if (source == dest) return;
@@ -107,9 +107,9 @@ pub const Item = struct {
                 if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, World.standard_level);
             },
             .PlaceSphere => {
-                // Primary/secondary are the mouse "use" inputs; tertiary keeps the
+                // Primary and secondary are the mouse "use" inputs. Tertiary keeps the
                 // old F key working through the item instead of a hardcoded sphere.
-                if (ctx.actions.contains(.use_item_primary) or ctx.actions.contains(.use_item_secondary) or ctx.actions.contains(.use_item_tertiary)) {
+                if (ctx.actions.intersectWith(use_actions).count() > 0) {
                     const sphere: Sphere(f32) = .init(@floatCast(ctx.player_pos), @floatFromInt(ctx.sphere_size));
                     try editor.placeSamplerShape(ctx.sphere_block, sphere, World.standard_level);
                 }
@@ -132,8 +132,8 @@ pub const UseContext = struct {
     sphere_block: Block,
 };
 
-/// Visible blocks in declaration order; `BlockItemType` holds one variant per
-/// entry, so only placeable blocks become items (air/null/fine_grass are skipped).
+/// Visible blocks in declaration order. `BlockItemType` holds one variant per
+/// entry, so only visible blocks become items.
 pub const block_types: [Block.visible_count]Block = blk: {
     var list: [Block.visible_count]Block = undefined;
     var count: usize = 0;

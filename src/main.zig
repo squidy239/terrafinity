@@ -14,7 +14,6 @@ const Key = @import("Key.zig");
 pub const SpatialHash = @import("libs/spatial_hash.zig").SpatialHash;
 const utils = @import("libs/utils.zig");
 const Renderer = @import("Renderer.zig");
-const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
 const Ui = @import("Ui.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 pub const generator_loader = @import("world/generator_loader.zig");
@@ -233,14 +232,7 @@ pub const Config = struct {
         game_config.lowest_level = std.math.clamp(game_config.lowest_level, -8, 24);
         game_config.highest_level = @max(std.math.clamp(game_config.highest_level, 0, 24), game_config.lowest_level);
         game_config.lod_overlap = std.math.clamp(game_config.lod_overlap, -4, 8);
-        const shadow = &render_options.shadow;
-        shadow.lowest_shadow_level = std.math.clamp(shadow.lowest_shadow_level, -4, 24);
-        shadow.shadow_tile_size = @max(shadow.shadow_tile_size, Csm.min_tile_size);
-        shadow.shadow_map_size = std.math.clamp(shadow.shadow_map_size, Csm.min_map_size, Csm.max_map_size);
-        // maxCascadesInBudget counts layers of the trimmed map, so both sizes must be final.
-        shadow.cascade_count = std.math.clamp(shadow.cascade_count, 1, shadow.maxCascadesInBudget());
-        shadow.shadow_budget_ms = @max(shadow.shadow_budget_ms, Csm.min_budget_ms);
-        // Csm.relatchIntervals sanitizes the relatch trio, its only reader.
+        render_options.shadow = render_options.shadow.sanitized();
         render_options.sky.star_brightness_min = std.math.clamp(render_options.sky.star_brightness_min, 0, 1);
         render_options.sky.star_brightness_max = @max(std.math.clamp(render_options.sky.star_brightness_max, 0, 1), render_options.sky.star_brightness_min);
     }
@@ -358,7 +350,7 @@ fn recreateSwapchain(io: std.Io, ui: *Ui, render_options: Renderer.RenderOptions
     const vk_ctx = ui.vk_ctx;
     try vk_ctx.dev.queueWaitIdle(vk_ctx.graphics_queue);
     if (ui.menu_state.inGame()) {
-        try ui.game.renderer.recreateSwapchain(io);
+        try ui.game.vulkan_renderer.interface.recreateSwapchain(io);
     } else {
         try vk_ctx.createSwapchainLocked(io, render_options.present_mode);
     }

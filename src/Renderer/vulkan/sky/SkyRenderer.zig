@@ -157,14 +157,15 @@ pub fn assembleParams(
     day_length_sec: f32,
 ) SkyParams {
     const sun_dir = computeSunDirection(io, day_length_sec);
+    const moon_dir = -sun_dir;
     var params = SkyParams.fromConfig(cfg);
-    params.sun_dir = .{ sun_dir[0], sun_dir[1], sun_dir[2], 0.0 };
-    params.moon_dir = .{ -sun_dir[0], -sun_dir[1], -sun_dir[2], 0.0 };
+    params.sun_dir = direction4(sun_dir);
+    params.moon_dir = direction4(moon_dir);
     // The shader relies on unit-length directions, so normalize the planets here instead of
     // once per pixel. `computeSunDirection` already returns unit sun/moon directions.
     for (&params.planet_dirs) |*dir| {
         const unit = normalize3(.{ dir[0], dir[1], dir[2] });
-        dir.* = .{ unit[0], unit[1], unit[2], 0.0 };
+        dir.* = direction4(unit);
     }
 
     // Frame constants the shader would otherwise rebuild for every pixel. The sun never
@@ -176,11 +177,10 @@ pub fn assembleParams(
     params.moon_above_horizon = smoothstep(-0.01, 0.02, -sun_elev);
     params.day_factor = Csm.sunDayFromSunDir(sun_dir);
 
-    const moon_dir: @Vector(3, f32) = -sun_dir;
     const phase = std.math.clamp(-dot3(moon_dir, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
     const to_sun = sun_dir - moon_dir * @as(@Vector(3, f32), @splat(dot3(sun_dir, moon_dir)));
     const sun_side = to_sun / @as(@Vector(3, f32), @splat(@max(@sqrt(dot3(to_sun, to_sun)), 1e-6)));
-    params.moon_sun_side = .{ sun_side[0], sun_side[1], sun_side[2], 0.0 };
+    params.moon_sun_side = direction4(sun_side);
     params.moon_lit_bias = 2.0 * phase - 1.0;
 
     const world_up: @Vector(3, f32) = .{ 0.0, 1.0, 0.0 };
@@ -189,9 +189,9 @@ pub fn assembleParams(
     const up = cross3(side, camera_front);
 
     const tan_half = @tan(fov_radians / 2.0);
-    params.camera_front = .{ camera_front[0], camera_front[1], camera_front[2], 0.0 };
-    params.camera_side = .{ side[0], side[1], side[2], 0.0 };
-    params.camera_up = .{ up[0], up[1], up[2], 0.0 };
+    params.camera_front = direction4(camera_front);
+    params.camera_side = direction4(side);
+    params.camera_up = direction4(up);
     params.tan_factor = aspect * tan_half;
     params.tan_half = tan_half;
     return params;
@@ -213,6 +213,11 @@ fn normalize3(v: @Vector(3, f32)) @Vector(3, f32) {
     return v / @as(@Vector(3, f32), @splat(@sqrt(dot3(v, v))));
 }
 
+/// Pads a direction to the vec4 slot the shader reads.
+fn direction4(v: @Vector(3, f32)) [4]f32 {
+    return .{ v[0], v[1], v[2], 0.0 };
+}
+
 /// GLSL `smoothstep`, so the host and sky.frag agree on the frame-constant horizon ramps.
 fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
     const t = std.math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
@@ -220,11 +225,9 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
 }
 
 comptime {
-    // Assert the Zig layout is exactly std430 (what sky.frag reads): vec4 members align to
-    // 16 bytes, scalars to 4, and the struct rounds up to 16. A field's base alignment is its
-    // declared alignment, or else the larger of the type's natural alignment and its size,
-    // capped at 16. Zig aligns a bare `[4]f32` to 4, so the size term is what makes a dropped
-    // `align(16)` on a vec4 member fail here instead of silently shifting every later uniform.
+    // Asserts the std430 layout sky.frag reads. A field aligns to its declared alignment, else
+    // to the larger of its natural alignment and size, capped at 16. The size term catches a
+    // dropped `align(16)` on a vec4 member before it shifts every later uniform.
     const info = @typeInfo(SkyParams).@"struct";
     var offset: usize = 0;
     for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
@@ -247,14 +250,14 @@ pub const RecordContext = struct {
     depth_view: vk.ImageView,
     depth_aspect_mask: vk.ImageAspectFlags,
     frame_sequence: u64,
-    msaa_color_image: ?vk.Image = null,
-    msaa_color_view: ?vk.ImageView = null,
-    color_resolve_view: ?vk.ImageView = null,
-    msaa_depth_image: ?vk.Image = null,
-    msaa_depth_view: ?vk.ImageView = null,
-    depth_resolve_view: ?vk.ImageView = null,
-    depth_resolve_mode: vk.ResolveModeFlags = .{},
-    msaa_sample_count: u32 = 1,
+    /// Multisampled targets drawn into and resolved to `color_view` and `depth_view`, or null without MSAA.
+    msaa: ?Msaa = null,
+
+    pub const Msaa = struct {
+        color: core.RenderTarget,
+        depth: core.RenderTarget,
+        depth_resolve_mode: vk.ResolveModeFlags,
+    };
 };
 
 /// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based
@@ -367,6 +370,7 @@ pub fn uploadParams(self: *SkyRenderer, frame_idx: u32, params: *const SkyParams
     @memcpy(self.param_buffers[frame_idx][0..@sizeOf(SkyParams)], std.mem.asBytes(params));
 }
 
+/// Records the sky draw pass into the scene's color and depth targets.
 pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordSky" });
     defer zone.end();
@@ -388,26 +392,21 @@ pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     const depth_write_stage: vk.PipelineStageFlags2 = if (first_frame) .{ .top_of_pipe = true } else .{ .early_fragment_tests = true, .late_fragment_tests = true };
     const depth_write_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .depth_stencil_attachment_write = true };
 
-    const use_msaa = ctx.msaa_color_view != null and ctx.color_resolve_view != null and ctx.msaa_sample_count > 1;
-    const use_msaa_depth = ctx.msaa_depth_view != null and ctx.depth_resolve_view != null and ctx.msaa_sample_count > 1;
     var pre_barriers: [4]vk.ImageMemoryBarrier2 = undefined;
     pre_barriers[0] = core.makeImageBarrier2(ctx.color_image, color_old_layout, .color_attachment_optimal, src_stage, color_src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
     pre_barriers[1] = core.makeImageBarrier2(ctx.depth_image, depth_old_layout, .depth_stencil_attachment_optimal, src_stage, depth_src_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
     var barrier_count: usize = 2;
-    if (use_msaa) {
-        pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.msaa_color_image.?, if (first_frame) .undefined else .color_attachment_optimal, .color_attachment_optimal, color_write_stage, color_write_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
-        barrier_count += 1;
-    }
-    if (use_msaa_depth) {
-        pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.msaa_depth_image.?, if (first_frame) .undefined else .depth_stencil_attachment_optimal, .depth_stencil_attachment_optimal, depth_write_stage, depth_write_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
-        barrier_count += 1;
+    if (ctx.msaa) |msaa| {
+        pre_barriers[2] = core.makeImageBarrier2(msaa.color.image, if (first_frame) .undefined else .color_attachment_optimal, .color_attachment_optimal, color_write_stage, color_write_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
+        pre_barriers[3] = core.makeImageBarrier2(msaa.depth.image, if (first_frame) .undefined else .depth_stencil_attachment_optimal, .depth_stencil_attachment_optimal, depth_write_stage, depth_write_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
+        barrier_count = 4;
     }
     core.pipelineBarrier(cmd_buffer, self.dev, vk.ImageMemoryBarrier2, pre_barriers[0..barrier_count]);
 
     // A fullscreen triangle with blending disabled writes every pixel, so the color load
     // is dead. Skip the clear.
-    const color_attachment = if (use_msaa) core.renderingAttachmentColorResolve(ctx.msaa_color_view.?, ctx.color_resolve_view.?, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
-    const depth_attachment = if (use_msaa_depth) core.renderingAttachmentDepthResolve(ctx.msaa_depth_view.?, ctx.depth_resolve_view.?, .depth_stencil_attachment_optimal, .clear, 0.0, ctx.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .clear, 0.0);
+    const color_attachment = if (ctx.msaa) |msaa| core.renderingAttachmentColorResolve(msaa.color.view, ctx.color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
+    const depth_attachment = if (ctx.msaa) |msaa| core.renderingAttachmentDepthResolve(msaa.depth.view, ctx.depth_view, .depth_stencil_attachment_optimal, .clear, 0.0, msaa.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .clear, 0.0);
     self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, &depth_attachment));
 
     self.dev.cmdBindPipeline(cmd_buffer, .graphics, self.pipeline);

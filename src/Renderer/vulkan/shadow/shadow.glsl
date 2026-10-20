@@ -183,13 +183,12 @@ float sampleShadow(vec3 pos_rel, vec3 normal, float ndotl) {
         float bias = min(shadow_params.normal_bias_scale * texel / max(ndotl, 0.2), texel * 3.0);
         vec3 p = pos_rel - normal * bias;
 
+        // A tile without valid depth falls back to the next coarser cascade.
         ShadowLookup near;
-        bool found = lookupShadowCascade(cascade, p, near);
-        while (!found && cascade < count - 1) {
-            cascade++;
-            found = lookupShadowCascade(cascade, p, near);
+        for (; cascade < count; cascade++) {
+            if (lookupShadowCascade(cascade, p, near)) break;
         }
-        if (!found) return 1.0;
+        if (cascade == count) return 1.0;
 
         // Cross-fade with the next cascade around each split so the texel-size change does not
         // show a seam. Skipped at blend 0, where smoothstep's edges would coincide.

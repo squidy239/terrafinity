@@ -35,8 +35,6 @@ const vtable: Renderer.VTable = .{
 };
 
 const FrameDebugStats = struct {
-    frame_number: u64 = 0,
-    total_meshes: u32 = 0,
     /// Meshlets drawn by the early and late opaque passes.
     opaque_meshlets: u32 = 0,
     opaque_late_meshlets: u32 = 0,
@@ -50,22 +48,19 @@ const FrameDebugStats = struct {
     shadow_tiles: u32 = 0,
     shadow_valid_tiles: u32 = 0,
     batch_overflow: u32 = 0,
-    player_pos: @Vector(3, f64) = .{ 0, 0, 0 },
-    camera_front: @Vector(3, f32) = .{ 0, 0, 1 },
-    elapsed_ns: u64 = 0,
 
-    pub fn log(self: *const FrameDebugStats) void {
+    pub fn log(self: *const FrameDebugStats, frame_number: u64, view_pos: @Vector(3, f64), view_front: @Vector(3, f32), elapsed_ns: u64, total_meshes: u32) void {
         std.log.info("Frame {d}: pos=({d:.1}, {d:.1}, {d:.1}) front=({d:.3}, {d:.3}, {d:.3}) time={d:.2}ms", .{
-            self.frame_number,
-            self.player_pos[0],
-            self.player_pos[1],
-            self.player_pos[2],
-            self.camera_front[0],
-            self.camera_front[1],
-            self.camera_front[2],
-            @as(f64, @floatFromInt(self.elapsed_ns)) / 1_000_000.0,
+            frame_number,
+            view_pos[0],
+            view_pos[1],
+            view_pos[2],
+            view_front[0],
+            view_front[1],
+            view_front[2],
+            @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms,
         });
-        std.log.info("Meshes: {d} total, meshlets drawn: {d} opaque ({d} late), {d} transparent; occluded: {d} instances, {d} meshlets; frustum culled: {d}", .{ self.total_meshes, self.opaque_meshlets, self.opaque_late_meshlets, self.transparent_meshlets, self.occluded_instances, self.occluded_meshlets, self.frustum_culled });
+        std.log.info("Meshes: {d} total, meshlets drawn: {d} opaque ({d} late), {d} transparent; occluded: {d} instances, {d} meshlets; frustum culled: {d}", .{ total_meshes, self.opaque_meshlets, self.opaque_late_meshlets, self.transparent_meshlets, self.occluded_instances, self.occluded_meshlets, self.frustum_culled });
         std.log.info("Faces drawn - opaque: {d}  transparent: {d}  shadow: {d}", .{ self.opaque_faces, self.transparent_faces, self.shadow_faces });
         std.log.info("Shadow tiles: {d} drawn, {d} valid", .{ self.shadow_tiles, self.shadow_valid_tiles });
         if (self.batch_overflow > 0) std.log.warn("Batch lists overflowed {d} times; some meshlets were not drawn", .{self.batch_overflow});
@@ -80,10 +75,9 @@ dev: DeviceProxy,
 render_color: core.RenderTarget = .{},
 render_depth: core.RenderTarget = .{},
 render_depth_sampled_view: vk.ImageView = .null_handle,
-msaa_color: core.RenderTarget = .{},
-msaa_depth: core.RenderTarget = .{},
+/// Multisampled targets, or null while MSAA is off.
+msaa: ?SkyRenderer.RecordContext.Msaa = null,
 msaa_sample_count: u32 = 1,
-depth_resolve_mode: vk.ResolveModeFlags = .{},
 depth_format: vk.Format = .undefined,
 
 memory: gpu.GpuMemory = undefined,
@@ -132,7 +126,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     try self.scene.init(allocator, vk_ctx, &self.memory, initial_scene_instances, initial_batch_capacity);
     errdefer self.scene.deinit();
 
-    self.pyramid = try DepthPyramid.init(allocator, vk_ctx, &self.single_time);
+    self.pyramid = try DepthPyramid.init(vk_ctx, &self.single_time);
     errdefer self.pyramid.deinit();
 
     self.shadow = try ShadowRenderer.init(vk_ctx, &self.memory, &self.single_time, &self.pyramid);
@@ -140,6 +134,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
 
     self.render_options_lock.lockSharedUncancelable(io);
     const initial_shadow_config = self.render_options.shadow;
+    const selected_pack = self.render_options.selected_pack;
     self.render_options_lock.unlockShared(io);
     try self.shadow.recreate(io, initial_shadow_config);
 
@@ -149,7 +144,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     self.sky = try SkyRenderer.init(allocator, vk_ctx, &self.memory);
     errdefer self.sky.deinit();
 
-    try self.chunk.init(io, allocator, vk_ctx, &self.memory, &self.single_time, &self.uploader, &self.scene, &self.oit, &self.shadow, &self.pyramid, render_options, render_options_lock);
+    try self.chunk.init(io, allocator, vk_ctx, &self.memory, &self.single_time, &self.uploader, &self.scene, &self.oit, &self.shadow, &self.pyramid, selected_pack);
     errdefer self.chunk.deinit(io);
 
     try self.recreateSwapchainResourcesLocked(io);
@@ -168,7 +163,7 @@ pub fn deinit(self: *VulkanRenderer, io: std.Io) void {
         @panic("VulkanRenderer.deinit: failed to flush submission batch - GPU state may be inconsistent");
     };
     {
-        // deviceWaitIdle must exclude both submit paths; lock order is transfer then graphics.
+        // deviceWaitIdle must exclude both submit paths. Lock order is transfer, then graphics.
         self.vk_ctx.transfer_queue_mutex.lockUncancelable(io);
         defer self.vk_ctx.transfer_queue_mutex.unlock(io);
         self.vk_ctx.queue_mutex.lockUncancelable(io);
@@ -227,8 +222,11 @@ fn destroyRendererSwapchainResources(self: *VulkanRenderer) void {
     core.destroyRenderTarget(self.vk_ctx, &self.render_color);
     core.destroyRenderTarget(self.vk_ctx, &self.render_depth);
     core.destroyIfValid(self.dev, &self.render_depth_sampled_view, &self.vk_ctx.vkalloc);
-    core.destroyRenderTarget(self.vk_ctx, &self.msaa_color);
-    core.destroyRenderTarget(self.vk_ctx, &self.msaa_depth);
+    if (self.msaa) |*msaa| {
+        core.destroyRenderTarget(self.vk_ctx, &msaa.color);
+        core.destroyRenderTarget(self.vk_ctx, &msaa.depth);
+    }
+    self.msaa = null;
 }
 
 fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, anti_aliasing: Renderer.AntiAliasing) !void {
@@ -261,14 +259,15 @@ fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, a
 
     if (self.msaa_sample_count > 1) {
         const msaa_samples = core.sampleCountToFlags(self.msaa_sample_count);
-        self.msaa_color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true }, .{ .color = true }, msaa_samples);
-        self.msaa_depth = try core.createImageWithMemory(self.vk_ctx, extent, self.depth_format, .{ .depth_stencil_attachment = true }, self.depthAspectMask(), msaa_samples);
-        self.depth_resolve_mode = self.getDepthResolveMode();
-        std.log.info("VulkanRenderer: MSAA enabled {d}x (samples={any}) depth_resolve={any}", .{ self.msaa_sample_count, msaa_samples, self.depth_resolve_mode });
+        // Set before the depth target so the errdefer destroys the color target if it fails.
+        self.msaa = .{
+            .color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true }, .{ .color = true }, msaa_samples),
+            .depth = .{},
+            .depth_resolve_mode = self.getDepthResolveMode(),
+        };
+        self.msaa.?.depth = try core.createImageWithMemory(self.vk_ctx, extent, self.depth_format, .{ .depth_stencil_attachment = true }, self.depthAspectMask(), msaa_samples);
+        std.log.info("VulkanRenderer: MSAA enabled {d}x (samples={any}) depth_resolve={any}", .{ self.msaa_sample_count, msaa_samples, self.msaa.?.depth_resolve_mode });
     } else {
-        self.msaa_color = .{};
-        self.msaa_depth = .{};
-        self.depth_resolve_mode = .{};
         std.log.info("VulkanRenderer: MSAA disabled", .{});
     }
 
@@ -276,16 +275,16 @@ fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, a
 
     try self.oit.recreate(extent, self.render_color.view);
 
-    std.log.info("VulkanRenderer.createRenderTargets: SUCCESS - Created render targets: color {any}, depth {any}, msaa {any}, accum {any}, reveal {any}\n", .{ self.render_color.image, self.render_depth.image, self.msaa_color.image, self.oit.accum.image, self.oit.reveal.image });
+    std.log.info("VulkanRenderer.createRenderTargets: SUCCESS - Created render targets: color {any}, depth {any}, msaa {any}, accum {any}, reveal {any}\n", .{ self.render_color.image, self.render_depth.image, self.msaa, self.oit.accum.image, self.oit.reveal.image });
     self.frame_sequence = 0;
 }
 
-/// The sample counts both MSAA targets support, as a bitmask: the framebuffer limits and
-/// the image formats can each be lower than the color limit alone.
+/// The sample counts the framebuffer limits and both MSAA image formats support, as a bitmask:
+/// the formats can each be lower than the color limit alone.
 fn msaaSampleCounts(self: *const VulkanRenderer) !u32 {
     const instance = self.vk_ctx.instance;
     const pdev = self.vk_ctx.pdev;
-    const limits = instance.getPhysicalDeviceProperties(pdev).limits;
+    const limits = self.vk_ctx.props.limits;
     var counts = limits.framebuffer_color_sample_counts.toInt() & limits.framebuffer_depth_sample_counts.toInt();
     if (self.depthAspectMask().stencil) counts &= limits.framebuffer_stencil_sample_counts.toInt();
     const color = try instance.getPhysicalDeviceImageFormatProperties(pdev, self.vk_ctx.swapchain_format, .@"2d", .optimal, .{ .color_attachment = true }, .{});
@@ -359,16 +358,6 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
 
     self.readCullStats(current_frame);
 
-    const msaa_enabled = self.msaa_sample_count > 1 and self.msaa_color.image != .null_handle;
-    // Only a min resolve is conservative for the Hi-Z MIN-reduce: average and sample-zero
-    // resolves can sit nearer than the closest sample. Single-sample depth is exact.
-    const depth_resolve_conservative = !msaa_enabled or self.depth_resolve_mode.min;
-    const msaa_color_image: ?vk.Image = if (msaa_enabled) self.msaa_color.image else null;
-    const msaa_color_view: ?vk.ImageView = if (msaa_enabled) self.msaa_color.view else null;
-    const color_resolve_view: ?vk.ImageView = if (msaa_enabled) self.render_color.view else null;
-    const msaa_depth_image: ?vk.Image = if (msaa_enabled) self.msaa_depth.image else null;
-    const msaa_depth_view: ?vk.ImageView = if (msaa_enabled) self.msaa_depth.view else null;
-    const depth_resolve_view: ?vk.ImageView = if (msaa_enabled) self.render_depth.view else null;
     const pass_ctx: ChunkRenderer.PassContext = .{
         .cmd_buffer = frame_ctx.cmd_buffer,
         .frame_idx = current_frame,
@@ -389,13 +378,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
         .depth_aspect_mask = depth_aspect_mask,
         .frame_sequence = self.frame_sequence,
         .face = self.uploader.faceBinding(),
-        .msaa_color_view = msaa_color_view,
-        .color_resolve_view = color_resolve_view,
-        .msaa_depth_view = msaa_depth_view,
-        .depth_resolve_view = depth_resolve_view,
-        .depth_resolve_mode = self.depth_resolve_mode,
-        .depth_resolve_conservative = depth_resolve_conservative,
-        .msaa_sample_count = self.msaa_sample_count,
+        .msaa = if (self.msaa) |msaa| .{ .color_view = msaa.color.view, .depth_view = msaa.depth.view, .depth_resolve_mode = msaa.depth_resolve_mode } else null,
     };
     self.sky.uploadParams(current_frame, &sky_params);
     self.sky.record(&.{
@@ -408,14 +391,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
         .depth_view = self.render_depth.view,
         .depth_aspect_mask = depth_aspect_mask,
         .frame_sequence = self.frame_sequence,
-        .msaa_color_image = msaa_color_image,
-        .msaa_color_view = msaa_color_view,
-        .color_resolve_view = color_resolve_view,
-        .msaa_depth_image = msaa_depth_image,
-        .msaa_depth_view = msaa_depth_view,
-        .depth_resolve_view = depth_resolve_view,
-        .depth_resolve_mode = self.depth_resolve_mode,
-        .msaa_sample_count = self.msaa_sample_count,
+        .msaa = self.msaa,
     });
 
     self.chunk.recordPasses(&pass_ctx);
@@ -432,22 +408,23 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
 fn readCullStats(self: *VulkanRenderer, current_frame: u32) void {
     // `beginFrame` waited on this slot's previous submission, so its readback is complete.
     // The other slot's frame may still be in flight, so reading it here would race its copy.
-    const stats = self.scene.readStats(current_frame);
+    const cull = self.scene.readStats(current_frame);
+    const stats = &self.frame_stats;
     const early = @backingInt(gpu.Phase.early);
     const late = @backingInt(gpu.Phase.late);
     const transparent = @backingInt(gpu.Phase.transparent);
-    self.frame_stats.opaque_meshlets = stats.main_meshlets[early] + stats.main_meshlets[late];
-    self.frame_stats.opaque_late_meshlets = stats.main_meshlets[late];
-    self.frame_stats.transparent_meshlets = stats.main_meshlets[transparent];
-    self.frame_stats.occluded_instances = stats.occluded_instances;
-    self.frame_stats.occluded_meshlets = stats.occluded_meshlets;
-    self.frame_stats.frustum_culled = stats.frustum_culled;
-    self.frame_stats.opaque_faces = stats.main_faces[early] + stats.main_faces[late];
-    self.frame_stats.transparent_faces = stats.main_faces[transparent];
-    self.frame_stats.shadow_faces = stats.shadow_faces;
-    self.frame_stats.batch_overflow = stats.batch_overflow;
-    self.frame_stats.shadow_tiles = @intCast(self.shadow.frameTiles().len);
-    self.frame_stats.shadow_valid_tiles = self.shadow.validTileCount();
+    stats.opaque_meshlets = cull.main_meshlets[early] + cull.main_meshlets[late];
+    stats.opaque_late_meshlets = cull.main_meshlets[late];
+    stats.transparent_meshlets = cull.main_meshlets[transparent];
+    stats.occluded_instances = cull.occluded_instances;
+    stats.occluded_meshlets = cull.occluded_meshlets;
+    stats.frustum_culled = cull.frustum_culled;
+    stats.opaque_faces = cull.main_faces[early] + cull.main_faces[late];
+    stats.transparent_faces = cull.main_faces[transparent];
+    stats.shadow_faces = cull.shadow_faces;
+    stats.batch_overflow = cull.batch_overflow;
+    stats.shadow_tiles = @intCast(self.shadow.frameTiles().len);
+    stats.shadow_valid_tiles = self.shadow.validTileCount();
 }
 
 fn publishFrameStats(self: *VulkanRenderer, io: std.Io, view_pos: @Vector(3, f64), view_front: @Vector(3, f32), frame_start_ns: u64) void {
@@ -455,18 +432,19 @@ fn publishFrameStats(self: *VulkanRenderer, io: std.Io, view_pos: @Vector(3, f64
 
     if (frame_end_ns -| self.last_stat_log_ns < std.time.ns_per_s) return;
     self.last_stat_log_ns = frame_end_ns;
-    // Only `log` reads these fields, so fill them at the log cadence, not every frame.
-    self.frame_stats.frame_number = self.vk_ctx.frame_number.load(.acquire) + 1;
-    self.frame_stats.player_pos = view_pos;
-    self.frame_stats.camera_front = view_front;
-    self.frame_stats.elapsed_ns = frame_end_ns -| frame_start_ns;
-    // Only the log reads this count, so take the map shard locks once a second, not per frame.
-    self.frame_stats.total_meshes = @intCast(self.chunk.meshes.count(io));
-    self.frame_stats.log();
+    // The log takes the frame context as a snapshot, so gather it at the log cadence.
+    // Only the log reads the mesh count, so take the map shard locks once a second.
+    self.frame_stats.log(
+        self.vk_ctx.frame_number.load(.acquire) + 1,
+        view_pos,
+        view_front,
+        frame_end_ns -| frame_start_ns,
+        @intCast(self.chunk.meshes.count(io)),
+    );
 }
 
 fn vtableAddChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) (std.Io.Cancelable || error{AddChunkFailed})!void {
-    const self: *VulkanRenderer = @ptrCast(@alignCast(user_data));
+    const self = rendererFrom(user_data);
     self.chunk.addChunk(io, chunk_pos, encoding, neighbor_faces) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.AddChunkFailed,
@@ -474,7 +452,7 @@ fn vtableAddChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: Ch
 }
 
 fn vtableRemoveChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos) (std.Io.Cancelable || error{RemoveChunkFailed})!void {
-    const self: *VulkanRenderer = @ptrCast(@alignCast(user_data));
+    const self = rendererFrom(user_data);
     self.chunk.removeChunk(io, chunk_pos) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.RemoveChunkFailed,
@@ -482,12 +460,12 @@ fn vtableRemoveChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos:
 }
 
 fn vtableHasMesh(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos) bool {
-    const self: *VulkanRenderer = @ptrCast(@alignCast(user_data));
+    const self = rendererFrom(user_data);
     return self.chunk.hasMesh(io, chunk_pos);
 }
 
 fn vtableDraw(user_data: *Renderer.Implementation, io: std.Io, target: Renderer.DrawTarget, frame_ctx: FrameDrawContext, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
-    const self: *VulkanRenderer = @ptrCast(@alignCast(user_data));
+    const self = rendererFrom(user_data);
     self.draw(io, target, frame_ctx, view_pos, view_front) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.DrawFailed,
@@ -495,6 +473,11 @@ fn vtableDraw(user_data: *Renderer.Implementation, io: std.Io, target: Renderer.
 }
 
 fn vtableRecreateSwapchain(user_data: *Renderer.Implementation, io: std.Io) !void {
-    const self: *VulkanRenderer = @ptrCast(@alignCast(user_data));
+    const self = rendererFrom(user_data);
     try self.recreateSwapchainResourcesLocked(io);
+}
+
+/// Recovers the renderer from the interface's opaque user data.
+fn rendererFrom(user_data: *Renderer.Implementation) *VulkanRenderer {
+    return @ptrCast(@alignCast(user_data));
 }

@@ -45,7 +45,7 @@ pub fn mesh(allocator: std.mem.Allocator, main_grid: Chunk.Encoding, noalias nei
             std.debug.assert(opaque_faces.items.len - opaque_before <= max_uniform_faces_per_list);
             std.debug.assert(transparent_faces.items.len - transparent_before <= max_uniform_faces_per_list);
         },
-        .grid => |grid| try meshBlockGrid(allocator, @ptrCast(grid), neighbor_faces, opaque_faces, transparent_faces),
+        .grid => |grid| try meshBlockGrid(allocator, std.mem.bytesAsValue([ChunkSize][ChunkSize][ChunkSize]Block.Tag, std.mem.asBytes(grid)), neighbor_faces, opaque_faces, transparent_faces),
     }
 }
 

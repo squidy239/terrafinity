@@ -72,7 +72,7 @@ pub fn draw(self: *@This(), io: std.Io, target: DrawTarget, frame_ctx: FrameDraw
     return self.vtable.draw(self.userdata, io, target, frame_ctx, viewpos, view_front);
 }
 
-/// Notifies the renderer that the swapchain has been resized/changed and resources must be recreated.
+/// Notifies the renderer that the swapchain size or configuration changed and resources must be recreated.
 pub fn recreateSwapchain(self: *@This(), io: std.Io) !void {
     return self.vtable.recreateSwapchain(self.userdata, io);
 }

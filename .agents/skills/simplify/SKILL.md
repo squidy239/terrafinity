@@ -71,7 +71,7 @@ Include these principles verbatim in every simplify sub-agent prompt and in ever
 
 ### 4. Preserve Load-Bearing Differences
 
-Do not extract a shared helper just because two blocks look similar. When the difference is load-bearing for correctness, keeping them separate is the simpler, safer form; a parameterized helper that unifies them hides the invariant and can silently apply one site's rule to the other. In `Mesher.zig`, the uniform `addSideFaces` and the grid `addGridFaces` both greedily merge lane runs, but `addSideFaces` must never merge water (per-face shader displacement), so it carries a `block != water` condition the grid path does not. Extracting one helper across both would tempt a future caller to drop that condition. Pattern: if two blocks differ by a condition required for correctness at one site, leave them apart rather than add a parameter.
+Do not extract a shared helper just because two blocks look similar. When the difference is load-bearing for correctness, keeping them separate is the simpler, safer form; a parameterized helper that unifies them hides the invariant and can silently apply one site's rule to the other. In `Ui.zig`, `texturePackField` and `configTextString` both draw a text entry over a config string, but the pack field commits only a name that opens a real pack directory, while the other dupes every edit immediately. A shared helper would tempt a caller to drop the pack check and save a name the next startup must reject. Pattern: if two blocks differ by a condition required for correctness at one site, leave them apart rather than add a parameter.
 
 ### 5. Prefer the Language and the Standard Library
 

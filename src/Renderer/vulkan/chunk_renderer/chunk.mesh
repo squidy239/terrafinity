@@ -56,8 +56,7 @@ void main() {
     if (!depth_only) for (uint i = gl_LocalInvocationIndex; i < palette_words; i += gl_WorkGroupSize.x) s_palette[i] = words.words[data_word + i];
     barrier();
 
-    uint u_axis = face_swap[direction] ? face_axes.z : face_axes.y;
-    uint v_axis = face_swap[direction] ? face_axes.y : face_axes.z;
+    uvec2 uv_axes = face_swap[direction] ? face_axes.zy : face_axes.yz;
     float scale = instance.origin_scale.w;
     vec3 relative = instance.origin_scale.xyz - view.eye.xyz;
 
@@ -68,8 +67,8 @@ void main() {
         // Corners 0..3 are the strip order origin, +u, +v, +u+v. The plane sits half a block off the block center.
         vec3 corner_offset = vec3(-0.5);
         corner_offset[face_axes.x] = directionPositive(direction) ? 0.5 : -0.5;
-        corner_offset[u_axis] += float(vertex & 1u) * face_size[u_axis];
-        corner_offset[v_axis] += float((vertex >> 1u) & 1u) * face_size[v_axis];
+        corner_offset[uv_axes.x] += float(vertex & 1u) * face_size[uv_axes.x];
+        corner_offset[uv_axes.y] += float((vertex >> 1u) & 1u) * face_size[uv_axes.y];
         corner_offset *= scale;
 
         vec3 position = face_min * scale + corner_offset + relative;

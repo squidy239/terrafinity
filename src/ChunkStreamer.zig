@@ -1,4 +1,4 @@
-//! Decides which chunks are loaded and meshed. The streamer owns a `ChunkClipmap`
+//! Decides which chunks to load and mesh. The streamer owns a `ChunkClipmap`
 //! and changes it only inside `pass`, which never overlaps itself, so the clipmap
 //! needs no locks: load tasks report back through `completions` and the next pass
 //! applies them. A pass touches only what changed: the slabs the windows moved
@@ -15,8 +15,8 @@ const ChunkStreamer = @This();
 /// Extra chunks each window holds past the keep set, so a lingering mesh survives
 /// this much travel at its level before eviction detaches it.
 const lingering_margin = 2;
-/// A detached mesh farther than this many window radii from the player is dropped
-/// even while nothing covers it yet, which bounds the set and clears teleports.
+/// The streamer drops a detached mesh farther than this many window radii from the
+/// player even while nothing covers it yet, which bounds the set and clears teleports.
 const detached_reach = 2;
 /// Streaming settings must hold still this long before the clipmap is rebuilt,
 /// so dragging a slider rebuilds once, on release.
@@ -95,7 +95,7 @@ const Kind = enum { load, remesh };
 
 pub const Request = struct {
     pos: World.ChunkPos,
-    /// Loads carry the settings they were queued under, so the task can skip a chunk the player has since left.
+    /// Loads carry the settings in effect when the streamer queued them, so the task can skip a chunk the player has since left.
     kind: union(Kind) { load: Settings, remesh },
 };
 
@@ -113,9 +113,9 @@ pub const Completions = struct {
     /// The pass's half of the double buffer, swapped with `list` by `take`.
     taken: std.ArrayList(Completion) = .empty,
     /// Tasks whose completion is not pushed yet. `list` always has room for all of
-    /// them, so a task can report from a `defer`, even while it is being canceled.
+    /// them, so a task can report from a `defer`, even during cancellation.
     in_flight: usize = 0,
-    /// Set while `list` holds completions no pass has taken. The frame thread reads it
+    /// Set while `list` holds completions that no pass took yet. The frame thread reads it
     /// lock-free to decide whether a pass has work.
     pending: std.atomic.Value(bool) = .init(false),
 
@@ -127,6 +127,7 @@ pub const Completions = struct {
         completions.in_flight += count;
     }
 
+    /// Records one finished task. The caller must have reserved its slot with `reserve`.
     pub fn push(completions: *Completions, io: std.Io, completion: Completion) void {
         completions.mutex.lockUncancelable(io);
         defer completions.mutex.unlock(io);
@@ -251,8 +252,8 @@ fn rebuild(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, view: V
     }
 }
 
-/// Moves every window to the player. Positions leaving a window are evicted first,
-/// for all levels, so coverage bubbles through the windows they were counted in.
+/// Moves every window to the player. It evicts positions that leave a window first,
+/// for all levels, so coverage bubbles through the windows that counted them.
 fn recenter(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, player_block: World.BlockPos, host: anytype) !void {
     const current = &streamer.current.?;
     const clipmap = &current.clipmap;
@@ -343,7 +344,7 @@ fn applyCompletions(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator
     for (taken) |completion| try streamer.apply(io, completion, host);
 }
 
-/// Applies one task result. Capacity for one lingering and one load entry is reserved by the caller.
+/// Applies one task result. The caller reserves capacity for one lingering and one load entry.
 fn apply(streamer: *ChunkStreamer, io: std.Io, completion: Completion, host: anytype) !void {
     const current = &streamer.current.?;
     const pos = completion.pos;
@@ -470,7 +471,7 @@ fn ring(clipmap: *const ChunkClipmap, pos: World.ChunkPos) u32 {
     return @reduce(.Max, @abs(pos.position - clipmap.levelAt(pos.level).?.center));
 }
 
-/// Removes lingering chunks that are covered again, keeping the rest for a later pass.
+/// Removes lingering chunks that something covers again, keeping the rest for a later pass.
 fn unloadLingering(streamer: *ChunkStreamer, io: std.Io, host: anytype) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "ChunkStreamer.unloadLingering" });
     defer zone.end();

@@ -15,7 +15,7 @@ const RenderTarget = core.RenderTarget;
 /// Every OIT target and the composite output share the color aspect.
 const color_aspect: vk.ImageAspectFlags = .{ .color = true };
 
-// Day/night endpoints for the volume scatter term; they match ambient_min/ambient_max
+// Day/night endpoints for the volume scatter term. They match ambient_min/ambient_max
 // in transparent_frag.frag, so surface and volume brightness agree.
 const scatter_ambient_min = 0.3;
 const scatter_ambient_max = 0.5;
@@ -38,8 +38,8 @@ pub const OitCompositor = struct {
     composition_pipeline: vk.Pipeline = .null_handle,
     composition_layout: vk.PipelineLayout = .null_handle,
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-    /// One set serves every frame: its four views change only in recreate, which runs
-    /// after the frames referencing it have finished.
+    /// One set serves every frame. Its four views change only in recreate, which runs
+    /// after the frames that reference it finish.
     descriptor_set: vk.DescriptorSet = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
 
@@ -126,7 +126,7 @@ pub const OitCompositor = struct {
     }
 
     /// Day/night light for the volume scatter term. Absorption stays position-independent,
-    /// so entry and exit pairs cancel; the sun term enters here.
+    /// so entry and exit pairs cancel. The sun term enters here.
     pub fn volumeScatterLight(sun_dir: @Vector(3, f32)) f32 {
         const t = std.math.clamp((sun_dir[1] + 0.1) / 0.35, 0.0, 1.0);
         const sun_day = t * t * (3.0 - 2.0 * t);

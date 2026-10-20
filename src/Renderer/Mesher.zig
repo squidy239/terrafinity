@@ -92,7 +92,7 @@ pub fn mesh(allocator: std.mem.Allocator, encoding: Chunk.Encoding, noalias neig
 fn meshGrid(allocator: std.mem.Allocator, grid: *const BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, output: *Output) !void {
     var records: std.ArrayList(FaceRecord) = .empty;
     defer records.deinit(allocator);
-    const cells: *const Grid = @ptrCast(grid);
+    const cells = std.mem.bytesAsValue(Grid, std.mem.asBytes(grid));
     var masks: CellMasks = undefined;
     computeCellMasks(cells, neighbor_faces, &masks);
     var exposure: Exposure = undefined;
@@ -420,7 +420,7 @@ fn appendMeshlet(comptime direction: Direction, chunk: []const FaceRecord, words
         const high_word: u32 = if (palette_index + 1 < palette_count) @intCast(block_indexer.indexOf(@fromBackingInt(palette[palette_index + 1]))) else 0;
         words.appendAssumeCapacity(low_word | high_word << 16);
     }
-    words.appendSliceAssumeCapacity(@ptrCast(faces[0..chunk.len]));
+    words.appendSliceAssumeCapacity(std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(faces[0..chunk.len])));
 
     return .{
         .data_word = data_word,
@@ -695,7 +695,7 @@ test "benchmark mesh phases" {
     const io = std.testing.io;
     var terrain: BlockGrid align(Chunk.Encoding.GridAlignment) = undefined;
     fillTerrainGrid(&terrain);
-    const cells: *const Grid = @ptrCast(&terrain);
+    const cells = std.mem.bytesAsValue(Grid, std.mem.asBytes(&terrain));
     var masks: CellMasks = undefined;
     var exposure: Exposure = undefined;
     var records: std.ArrayList(FaceRecord) = .empty;

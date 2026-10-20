@@ -96,7 +96,7 @@ pub const Mesh = struct {
 
     pub fn faces(self: *const Mesh, h: Header) []const Face {
         const start = h.data_word + paletteWords(@as(usize, h.info.palette_count_minus_one) + 1);
-        return @ptrCast(self.words.items[start..][0 .. @as(usize, h.info.face_count_minus_one) + 1]);
+        return std.mem.bytesAsSlice(Face, std.mem.sliceAsBytes(self.words.items[start..][0 .. @as(usize, h.info.face_count_minus_one) + 1]));
     }
 
     pub fn paletteEntry(self: *const Mesh, h: Header, index: usize) u16 {

@@ -31,11 +31,9 @@ world: World,
 /// Holds the reference that keeps the player entity resident in the cache.
 player_entity: *Entity,
 vulkan_renderer: Renderer.Vulkan,
-renderer: Renderer,
 generator: generator_loader.GeneratorInstance,
 world_storage: World.WorldStorage,
 spawn: EntityRegistry.SpawnConfig,
-game_arena: std.heap.ArenaAllocator,
 /// Only `streamPass` touches it, except `completions`, which tasks push to.
 streamer: ChunkStreamer = .{},
 
@@ -47,21 +45,18 @@ player_block: World.BlockPos = @splat(0),
 player_block_mutex: std.Io.Mutex = .init,
 
 last_stream: std.Io.Timestamp = .zero,
-stream_is_running: std.atomic.Value(bool) = .init(false),
-stream_future: TaskFuture(streamPass) = null,
+stream_task: BackgroundTask(streamPass) = .{},
 
 last_save: std.Io.Timestamp = .zero,
-save_is_running: std.atomic.Value(bool) = .init(false),
-save_future: TaskFuture(saveFuture) = null,
+save_task: BackgroundTask(saveFuture) = .{},
 
 /// Background entity-drain task, started when idle like the stream pass. The frame
 /// joins the previous pass before it starts a new one. The new pass then runs
 /// concurrently with draw. The player runs synchronously on the frame thread instead.
-entity_update_is_running: std.atomic.Value(bool) = .init(false),
-entity_drain_future: TaskFuture(updateEntities) = null,
+drain_task: BackgroundTask(updateEntities) = .{},
 
-/// Set while an item use runs. Use actions fire every frame they are held, so a frame
-/// skips its use until the previous one finishes instead of piling up edits.
+/// Set while an item use runs. A held use action fires every frame, so a frame skips
+/// its use until the previous one finishes instead of piling up edits.
 item_use_is_running: std.atomic.Value(bool) = .init(false),
 
 group: std.Io.Group = .init,
@@ -224,6 +219,32 @@ fn TaskFuture(comptime function: anytype) type {
     return ?std.Io.Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?);
 }
 
+/// A background task the frame starts only after the previous run finishes.
+fn BackgroundTask(comptime function: anytype) type {
+    return struct {
+        is_running: std.atomic.Value(bool) = .init(false),
+        future: TaskFuture(function) = null,
+
+        /// Reaps the finished previous run and starts the next one with `is_running` set.
+        fn start(task: *@This(), io: std.Io, args: std.meta.ArgsTuple(@TypeOf(function))) !void {
+            if (task.future) |*f| try f.await(io);
+            task.is_running.store(true, .seq_cst);
+            task.future = io.concurrent(function, args) catch io.async(function, args);
+        }
+
+        /// Cancels the task and waits for it. A run that ended because of the cancel is not a fault.
+        fn cancel(task: *@This(), io: std.Io) void {
+            if (task.future) |*f| {
+                _ = f.cancel(io) catch |err| {
+                    if (@intFromError(err) != @intFromError(error.Canceled))
+                        std.log.err("background task failed: {any}", .{err});
+                };
+                task.future = null;
+            }
+        }
+    };
+}
+
 pub fn init(
     game: *@This(),
     io: std.Io,
@@ -237,13 +258,11 @@ pub fn init(
     game.* = .{
         .frame_thread = std.Thread.getCurrentId(),
         .last_frametime = .now(io, .awake),
-        .game_arena = .init(allocator),
         .options = game_options,
         .world_path = try allocator.dupe(u8, folder),
         .options_lock = game_options_lock,
         .allocator = allocator,
         .vulkan_renderer = undefined,
-        .renderer = undefined,
         .generator = undefined,
         .world_storage = undefined,
         .spawn = undefined,
@@ -256,10 +275,10 @@ pub fn init(
     try Renderer.Vulkan.init(&game.vulkan_renderer, io, allocator, vk_ctx, &game.options.render_options, game.options_lock);
     errdefer game.vulkan_renderer.deinit(io);
 
-    game.renderer = game.vulkan_renderer.interface;
-
-    const arena = game.game_arena.allocator();
-    errdefer game.game_arena.deinit();
+    // Nothing the world options load outlives init: the spawn config holds no slices.
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     const world_options = WorldOptions.fromWorldFolder(folder, io, arena) catch |err| switch (err) {
         error.FileNotFound => WorldOptions.default,
@@ -393,7 +412,7 @@ fn resolveSpawnColumn(game: *@This(), io: std.Io, allocator: std.mem.Allocator, 
 fn trySpawnRounds(game: *@This(), io: std.Io, allocator: std.mem.Allocator, center: [3]f64, radius: f64, attempts: u32, phase: u8) !?@Vector(3, f64) {
     const generator = game.generator;
     for (0..spawn_rounds) |round| {
-        // The round index is the nonce, so a world spawns at the same place every launch while retries still sample new columns.
+        // The round index is the nonce, so a world spawns at the same place every start while retries still sample new columns.
         const spot = generator.generator.api.propose_spawn(generator.instance, &center, radius, attempts, round);
         if (!spot.found) {
             std.log.err("spawn phase {d} round {d}: generator abstained", .{ phase, round });
@@ -443,9 +462,9 @@ fn resolveSpawnPos(game: *@This(), io: std.Io, allocator: std.mem.Allocator) !@V
 }
 
 fn stopBackgroundWork(self: *@This(), io: std.Io) void {
-    cancelFuture(io, &self.save_future);
-    cancelFuture(io, &self.stream_future);
-    cancelFuture(io, &self.entity_drain_future);
+    self.save_task.cancel(io);
+    self.stream_task.cancel(io);
+    self.drain_task.cancel(io);
     self.group.cancel(io);
     self.group.await(io) catch {};
 }
@@ -460,8 +479,6 @@ pub fn deinit(self: *@This(), io: std.Io) void {
     self.generator.deinit();
     self.streamer.deinit(self.allocator);
     self.allocator.free(self.world_path);
-
-    self.game_arena.deinit();
     self.* = undefined;
 }
 
@@ -496,19 +513,6 @@ pub fn recreateWorld(
     self.player().view_direction = view_direction;
 }
 
-fn cancelFuture(io: std.Io, future: anytype) void {
-    if (future.*) |*f| {
-        // Cancel waits for the task and reports its final result. A task that
-        // stopped because of the cancel reports error.Canceled, which is not a fault.
-        _ = f.cancel(io) catch |err| {
-            if (@intFromError(err) != @intFromError(error.Canceled)) {
-                std.log.err("background task failed: {any}", .{err});
-            }
-        };
-        future.* = null;
-    }
-}
-
 /// `actions` is null while a menu takes gameplay input.
 pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx: Renderer.FrameDrawContext, viewport: @Vector(2, u32), actions: ?*const Key.ActionSet) !void {
     const frame_zone: tracy.Zone = .begin(.{ .src = @src(), .name = "frame" });
@@ -529,7 +533,7 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
         // No movement step replaced the velocity this frame, so zero the stale drift.
         // Survival keeps Y so gravity still pulls.
         const body = &self.player().body;
-        body.velocity = if (self.player().game_mode == .Survival) @Vector(3, f64){ 0, body.velocity[1], 0 } else @as(@Vector(3, f64), @splat(0));
+        body.velocity = if (self.player().game_mode == .Survival) .{ 0, body.velocity[1], 0 } else @splat(0);
     }
 
     const asyncs: tracy.Zone = .begin(.{ .src = @src(), .name = "asyncs" });
@@ -537,15 +541,15 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     try self.startSave(io, options.save_frequency_ms);
     try self.startStreamPass(io, allocator);
     // At most one drain runs. A slow drain skips frames instead of overlapping.
-    if (!self.entity_update_is_running.load(.seq_cst))
-        try spawnTask(io, &self.entity_update_is_running, &self.entity_drain_future, updateEntities, .{ self, io, allocator });
+    if (!self.drain_task.is_running.load(.seq_cst))
+        try self.drain_task.start(io, .{ self, io, allocator });
     // The frame updates the player synchronously so the camera never waits on the
     // background drain. Cancellation is teardown, not a fault. Every other update error is fatal.
     self.entity_registry.updateNow(io, allocator, &self.world, self.player_entity, EntityRegistry.nowNs(io)) catch |err| if (err != error.Canceled) return err;
     self.publishPlayerBlock(io);
     asyncs.end();
 
-    try self.renderer.draw(io, .{ .width = viewport[0], .height = viewport[1] }, frame_ctx, self.player().body.pos, self.getCameraFront());
+    try self.vulkan_renderer.interface.draw(io, .{ .width = viewport[0], .height = viewport[1] }, frame_ctx, self.player().body.pos, self.getCameraFront());
 
     try self.handleErrors();
 }
@@ -556,17 +560,17 @@ const stream_poll_ms = 16;
 /// Starts a pass when none runs and tasks finished or the poll interval passed.
 /// A pass is short-lived, so it never holds a worker the chunk loads need.
 fn startStreamPass(self: *@This(), io: std.Io, allocator: std.mem.Allocator) !void {
-    if (self.stream_is_running.load(.seq_cst)) return;
+    if (self.stream_task.is_running.load(.seq_cst)) return;
     const now: std.Io.Timestamp = .now(io, .awake);
     const due = self.last_stream.durationTo(now).toMilliseconds() >= stream_poll_ms;
     if (!due and !self.streamer.completions.pending.load(.acquire)) return;
     self.last_stream = now;
-    try spawnTask(io, &self.stream_is_running, &self.stream_future, streamPass, .{ self, io, allocator });
+    try self.stream_task.start(io, .{ self, io, allocator });
 }
 
-/// The only caller of `streamer.pass`. `stream_is_running` keeps passes from overlapping.
+/// The only caller of `streamer.pass`. `stream_task.is_running` keeps passes from overlapping.
 fn streamPass(self: *@This(), io: std.Io, allocator: std.mem.Allocator) Io.Cancelable!void {
-    defer self.stream_is_running.store(false, .seq_cst);
+    defer self.stream_task.is_running.store(false, .seq_cst);
     const host: StreamHost = .{ .game = self, .allocator = allocator };
     const unload_interval_ms = self.snapshotOptions(io).mesh_unload_frequency_ms;
     // A canceled pass would drop the completions it took, stranding their loads.
@@ -586,28 +590,21 @@ const StreamHost = struct {
     }
 
     pub fn removeMesh(host: StreamHost, io: std.Io, pos: World.ChunkPos) !void {
-        return host.game.renderer.removeChunk(io, pos);
+        return host.game.vulkan_renderer.interface.removeChunk(io, pos);
     }
 };
 
 /// Starts a save when none runs and more than `frequency_ms` passed since the last one.
 fn startSave(self: *@This(), io: std.Io, frequency_ms: u64) !void {
-    if (self.save_is_running.load(.seq_cst)) return;
+    if (self.save_task.is_running.load(.seq_cst)) return;
     const now: std.Io.Timestamp = .now(io, .awake);
     if (self.last_save.durationTo(now).toMilliseconds() <= frequency_ms) return;
     self.last_save = now;
-    try spawnTask(io, &self.save_is_running, &self.save_future, saveFuture, .{ self, io });
-}
-
-/// Reaps the finished previous pass and starts the next one with `running` set.
-fn spawnTask(io: std.Io, running: *std.atomic.Value(bool), future: anytype, comptime function: anytype, args: anytype) !void {
-    if (future.*) |*f| try f.await(io);
-    running.store(true, .seq_cst);
-    future.* = io.concurrent(function, args) catch io.async(function, args);
+    try self.save_task.start(io, .{ self, io });
 }
 
 fn saveFuture(self: *@This(), io: std.Io) !void {
-    defer self.save_is_running.store(false, .seq_cst);
+    defer self.save_task.is_running.store(false, .seq_cst);
     try self.world.trySaveAll(io);
 }
 
@@ -617,7 +614,7 @@ fn updateEntities(self: *@This(), io: std.Io, allocator: std.mem.Allocator) !voi
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
-    defer self.entity_update_is_running.store(false, .seq_cst);
+    defer self.drain_task.is_running.store(false, .seq_cst);
     // Cancellation is teardown, not a fault. Every other update error is fatal.
     self.entity_registry.drain(io, allocator, &self.world, EntityRegistry.nowNs(io)) catch |err| if (err != error.Canceled) return err;
 }
@@ -679,7 +676,7 @@ pub fn handleMouseMotion(self: *@This(), io: std.Io, mouse_motion: wio.Position)
     const view_dir_diff = @Vector(2, f32){ mouse_motion.y, mouse_motion.x } * @as(@Vector(2, f32), @splat(self.snapshotOptions(io).mouse_sensitivity));
 
     const view_direction = &self.player().view_direction;
-    view_direction.* -= @Vector(3, f32){ view_dir_diff[0], view_dir_diff[1], 0 };
+    view_direction.* -= .{ view_dir_diff[0], view_dir_diff[1], 0 };
     view_direction[0] = std.math.clamp(view_direction[0], -max_pitch_degrees, max_pitch_degrees);
     // Unbounded yaw loses f32 precision after many turns.
     view_direction[1] = @mod(view_direction[1], 360);
@@ -712,8 +709,7 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
         std.log.err("error spawning explosive: {any}", .{err});
     const item = self.player().selectedItem() orelse return;
     if (actions.intersectWith(Item.use_actions).count() == 0) return;
-    if (self.item_use_is_running.load(.acquire)) return;
-    self.item_use_is_running.store(true, .release);
+    if (self.item_use_is_running.swap(true, .acq_rel)) return;
     const use: Item.UseContext = .{
         .actions = actions.*,
         .player_pos = self.player().body.pos,
@@ -843,7 +839,7 @@ fn meshChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos
     defer chunk.release();
 
     // Uniform invisible chunks produce no faces, so skip extraction unless an old mesh needs clearing. A concurrent edit queues its own pass, so this read cannot strand a mesh.
-    if (try isUniformInvisible(io, chunk) and !self.renderer.hasMesh(io, chunk_pos)) return;
+    if (try isUniformInvisible(io, chunk) and !self.vulkan_renderer.interface.hasMesh(io, chunk_pos)) return;
     var neighbor_faces: [6]Chunk.Encoding.Face = undefined;
     {
         const zone_faces = tracy.Zone.begin(.{ .src = @src(), .name = "extract_faces" });
@@ -856,7 +852,7 @@ fn meshChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos
     defer chunk_add.end();
     try chunk.lockShared(io);
     defer chunk.unlockShared(io);
-    try self.renderer.addChunk(io, chunk_pos, chunk.encoding, &neighbor_faces);
+    try self.vulkan_renderer.interface.addChunk(io, chunk_pos, chunk.encoding, &neighbor_faces);
 }
 
 fn remesh(game: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos) !void {
@@ -868,7 +864,7 @@ fn editorCallback(io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.Chu
     const game: *@This() = @ptrCast(@alignCast(args));
     // Outside the keep set only an existing mesh needs the edit, or a lingering or detached mesh keeps showing pre-edit blocks.
     // Meshing anything else flashes a coarse chunk until the streamer drops it. `keeps` also rejects levels outside the streamed range.
-    if (!game.snapshotView(io).keeps(chunk_pos) and !game.renderer.hasMesh(io, chunk_pos)) return;
+    if (!game.snapshotView(io).keeps(chunk_pos) and !game.vulkan_renderer.interface.hasMesh(io, chunk_pos)) return;
     // A transient remesh failure leaves the edited chunk active but unmeshed until the
     // next edit, so log it and continue. A storage-level Unrecoverable still aborts.
     remesh(game, io, allocator, chunk_pos) catch |err| {

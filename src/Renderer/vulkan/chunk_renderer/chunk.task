@@ -39,10 +39,6 @@ uint testMeshlet(View view, uvec2 batch, uint meshlet) {
     uvec3 low, high;
     boundsRange(bounds, low, high);
 
-    // A meshlet smaller than the cascade's smallest casting chunk only adds noise, like whole chunks below it.
-    uvec3 extent = high - low + 1u;
-    if (shadow && float(max(max(extent.x, extent.y), extent.z)) * scale < view.eye.w) return 0u;
-
     HeaderInfo header = headerInfo(words.words[header_word + 2u]);
     uint face_count = header.face_count;
     vec3 box_min = relative + (vec3(low) - 0.5) * scale;

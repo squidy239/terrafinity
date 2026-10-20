@@ -97,8 +97,8 @@ running: bool = true,
 config_section_states: std.AutoHashMap(usize, bool),
 new_game: NewGameState = .{},
 
-/// World awaiting deletion confirmation, owned by the Ui allocator.
-delete_world_name: ?[]const u8 = null,
+/// The `world_list` entry awaiting deletion confirmation.
+delete_world: ?usize = null,
 terrain_recreate_error: ?[]const u8 = null,
 /// A world load that failed outside the menu (test play), shown on the next frame.
 world_error: ?anyerror = null,
@@ -233,7 +233,6 @@ pub const Textures = struct {
 pub fn deinit(self: *Ui, allocator: std.mem.Allocator) void {
     self.textures.deinit(self.ui_window.backend);
     if (self.new_game.generator) |selected| generator_api.free(allocator, selected.config);
-    if (self.delete_world_name) |name| allocator.free(name);
     self.config_section_states.deinit();
     for (self.world_list.items) |entry| allocator.free(entry.name);
     self.world_list.deinit(allocator);
@@ -282,7 +281,7 @@ fn drawFrame(self: *Ui, io: std.Io, gpa: std.mem.Allocator, frame_time: std.Io.T
         if (menu.inGame()) {
             // Recorded even while the overlay is hidden, so opening it shows recent history.
             self.frame_times.record(dvui.secondsSinceLastFrame());
-            if (menu.debug_info) self.debugInfo() catch |err| std.log.err("debugInfo failed: {}", .{err});
+            if (menu.debug_info) self.debugInfo();
             _ = dvui.label(@src(), "+", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .color_fill = .transparent, .font = .{ .size = 32 } });
             if (menu.page != .inventory) self.hotbar();
         }
@@ -418,12 +417,11 @@ fn escMenu(self: *Ui) void {
     }
 }
 
-/// A ring of the last `capacity` frame times in milliseconds; `next` is the oldest entry.
-/// The graph's lowest y-axis top, one 60 Hz frame, so a smooth run does not magnify jitter.
-const min_graph_ms = 1000.0 / 60.0;
-
+/// A ring of the last `capacity` frame times in milliseconds. `next` is the oldest entry.
 const FrameTimes = struct {
     const capacity = 240;
+    /// The graph's lowest y-axis top, one 60 Hz frame, so a smooth run does not magnify jitter.
+    const min_graph_ms = 1000.0 / 60.0;
 
     ms: [capacity]f64 = @splat(0),
     next: usize = 0,
@@ -432,22 +430,56 @@ const FrameTimes = struct {
         self.ms[self.next] = seconds * std.time.ms_per_s;
         self.next = (self.next + 1) % capacity;
     }
+
+    /// Plots the recorded times, oldest on the left, so stalls show as spikes.
+    fn draw(self: *const FrameTimes) void {
+        var xs: [capacity]f64 = undefined;
+        var ys: [capacity]f64 = undefined;
+        // The axes are rebuilt every frame, so dvui cannot keep an auto range: set both ends.
+        var max_ms: f64 = min_graph_ms;
+        for (&xs, &ys, 0..) |*x, *y, age| {
+            x.* = @floatFromInt(age);
+            y.* = self.ms[(self.next + age) % capacity];
+            max_ms = @max(max_ms, y.*);
+        }
+        var x_axis: dvui.PlotWidget.Axis = .{ .min = 0, .max = capacity - 1, .ticks = .{ .locations = .none } };
+        var y_axis: dvui.PlotWidget.Axis = .{ .name = "ms", .min = 0, .max = max_ms };
+        // The plot fills this box. A plot sized directly gets no data area.
+        const frame = dvui.box(@src(), .{}, debug_panel_style.override(.{
+            .expand = .horizontal,
+            .min_size_content = .{ .h = 200 },
+            .margin = .{ .y = 16 },
+            .padding = .all(16),
+        }));
+        defer frame.deinit();
+        dvui.plotXY(@src(), .{
+            .plot_opts = .{ .title = "frame time", .x_axis = &x_axis, .y_axis = &y_axis },
+            .xs = &xs,
+            .ys = &ys,
+            .thick = 2,
+            .color = .green,
+        }, .{ .expand = .both, .background = false });
+    }
 };
 
-fn debugInfo(self: *Ui) !void {
+/// Background and border shared by the debug overlay's stats text and frame-time graph.
+const debug_panel_style: dvui.Options = .{
+    .background = true,
+    .color_fill = solid(32, 32, 32, 128),
+    .border = .all(8),
+    .color_border = .green,
+};
+
+fn debugInfo(self: *Ui) void {
     var fmt_buffer: [16000]u8 = undefined;
     const box = dvui.box(@src(), .{}, .{
         .gravity_x = 0.0,
         .gravity_y = 0.0,
     });
     defer box.deinit();
-    const text = dvui.textLayout(@src(), .{}, .{
+    const text = dvui.textLayout(@src(), .{}, debug_panel_style.override(.{
         .padding = .{ .w = 32, .h = 32 },
-        .background = true,
-        .color_fill = solid(32, 32, 32, 128),
-        .border = .all(8),
-        .color_border = .green,
-    });
+    }));
 
     const chunk_hits = self.game.world.chunks.hits();
     const chunk_misses = self.game.world.chunks.misses();
@@ -457,7 +489,8 @@ fn debugInfo(self: *Ui) !void {
     const pos: @Vector(3, i64) = @intFromFloat(@round(self.game.player().body.pos));
     const spawn: @Vector(3, i64) = @intFromFloat(@round(self.game.spawn.pos));
     const stats = self.game.vulkan_renderer.frame_stats;
-    const str = try std.mem.print(
+    // The stats text is under 1 KB, so the 16000-byte buffer cannot overflow.
+    const str = std.mem.print(
         &fmt_buffer,
         \\FPS: {d}
         \\meshes loaded: {d}
@@ -498,45 +531,10 @@ fn debugInfo(self: *Ui) !void {
             self.game.entity_registry.count(),
             chunk_hit_ratio,
         },
-    );
+    ) catch unreachable;
     text.addText(str, .{ .background = false });
     text.deinit();
-    self.frameTimeGraph();
-}
-
-/// Plots the recorded frame times, oldest on the left, so stalls show as spikes.
-fn frameTimeGraph(self: *Ui) void {
-    const times = &self.frame_times;
-    var xs: [FrameTimes.capacity]f64 = undefined;
-    var ys: [FrameTimes.capacity]f64 = undefined;
-    // The axes are rebuilt every frame, so dvui cannot keep an auto range: set both ends.
-    var max_ms: f64 = min_graph_ms;
-    for (&xs, &ys, 0..) |*x, *y, age| {
-        x.* = @floatFromInt(age);
-        y.* = times.ms[(times.next + age) % FrameTimes.capacity];
-        max_ms = @max(max_ms, y.*);
-    }
-    var x_axis: dvui.PlotWidget.Axis = .{ .min = 0, .max = FrameTimes.capacity - 1, .ticks = .{ .locations = .none } };
-    var y_axis: dvui.PlotWidget.Axis = .{ .name = "ms", .min = 0, .max = max_ms };
-    // Styled like the stats panel above it. The plot fills this box; sized directly, its data area gets no space.
-    const frame = dvui.box(@src(), .{}, .{
-        .expand = .horizontal,
-        .min_size_content = .{ .h = 200 },
-        .margin = .{ .y = 16 },
-        .padding = .all(16),
-        .background = true,
-        .color_fill = solid(32, 32, 32, 128),
-        .border = .all(8),
-        .color_border = .green,
-    });
-    defer frame.deinit();
-    dvui.plotXY(@src(), .{
-        .plot_opts = .{ .title = "frame time", .x_axis = &x_axis, .y_axis = &y_axis },
-        .xs = &xs,
-        .ys = &ys,
-        .thick = 2,
-        .color = .green,
-    }, .{ .expand = .both, .background = false });
+    self.frame_times.draw();
 }
 
 fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, in_game: bool) !void {
@@ -1539,22 +1537,19 @@ fn continueMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
         }
 
         if (dvui.button(@src(), "Delete", .{}, .{ .gravity_x = 0.0, .expand = .none, .margin = .{ .w = 8, .h = 4 }, .font = .{ .family = pixel_font }, .color_fill = .red, .corners = .all(2) })) {
-            // Clear the field before the fallible dupe: on failure it must not name freed memory.
-            if (self.delete_world_name) |old| {
-                allocator.free(old);
-                self.delete_world_name = null;
-            }
-            self.delete_world_name = try allocator.dupe(u8, item.name);
+            self.delete_world = i;
         }
     }
 
-    if (self.delete_world_name) |name| try self.deleteWorldDialog(io, allocator, name);
+    if (self.delete_world) |index| try self.deleteWorldDialog(io, self.world_list.items[index].name);
 }
 
 /// Reads the worlds folder again and sorts the list with the newest world first.
 fn refreshWorldList(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
     var worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{ .open_options = .{ .iterate = true } });
     defer worlds_folder.close(io);
+    // The pending deletion indexes the old list, so a refresh dismisses it.
+    self.delete_world = null;
     while (self.world_list.pop()) |world| allocator.free(world.name);
     var it = worlds_folder.iterate();
     while (try it.next(io)) |item| {
@@ -1568,8 +1563,8 @@ fn refreshWorldList(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
     self.world_list_dirty = false;
 }
 
-/// Asks the user to confirm the deletion of `name`, which `delete_world_name` owns.
-fn deleteWorldDialog(self: *Ui, io: std.Io, allocator: std.mem.Allocator, name: []const u8) !void {
+/// Asks the user to confirm the deletion of `name`, the `delete_world` entry.
+fn deleteWorldDialog(self: *Ui, io: std.Io, name: []const u8) !void {
     var open: bool = true;
     const confirm = dvui.floatingWindow(
         @src(),
@@ -1591,8 +1586,7 @@ fn deleteWorldDialog(self: *Ui, io: std.Io, allocator: std.mem.Allocator, name: 
 
     const canceled = dvui.button(@src(), "Cancel", .{}, .{ .margin = .all(8) });
     if (!canceled and dvui.button(@src(), "Delete", .{}, .{ .margin = .all(8), .color_fill = .red })) {
-        self.delete_world_name = null;
-        defer allocator.free(name);
+        self.delete_world = null;
         // A failed removal can leave a stale entry, so refresh the list on every path.
         self.world_list_dirty = true;
         var worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{});
@@ -1601,8 +1595,7 @@ fn deleteWorldDialog(self: *Ui, io: std.Io, allocator: std.mem.Allocator, name: 
     }
     // Esc and a click outside the modal also dismiss the dialog.
     if (open and !canceled) return;
-    allocator.free(name);
-    self.delete_world_name = null;
+    self.delete_world = null;
 }
 
 fn newerFirst(_: void, a: FolderData, b: FolderData) bool {

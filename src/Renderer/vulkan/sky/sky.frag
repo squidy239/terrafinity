@@ -1,7 +1,7 @@
 #version 460 core
 
 layout(location = 0) out vec4 out_color;
-layout(location = 0) in vec2 out_uv;
+layout(location = 0) in vec2 out_ndc;
 
 // std430 layout, mirrored exactly by SkyParams in SkyRenderer.zig. All vector members are
 // vec4, because Zig would round a vec3-sized field to 16 bytes and GLSL std430 vec3 is 12.
@@ -66,19 +66,16 @@ vec3 starColor(float n) {
 }
 
 vec3 drawStars(vec3 dir) {
-    vec3 col = vec3(0.0);
     float density = max(sky.star_density, 1e-4);
     vec3 c = floor(dir * density);
     const float radius = 0.004;
-    float present = hash13(c + sky.star_seed);
-    if (present < 0.90) return col;
+    if (hash13(c + sky.star_seed) < 0.90) return vec3(0.0);
     vec3 jitter = vec3(hash13(c * 7.31), hash13(c * 13.7), hash13(c * 3.17));
     vec3 star_dir = normalize(c + jitter);
     float ang = acos(clamp(dot(dir, star_dir), -1.0, 1.0));
     float disc = 1.0 - smoothstep(0.0, radius, ang);
     float brightness = mix(sky.star_brightness_min, sky.star_brightness_max, hash13(c * 5.0));
-    col += starColor(hash13(c * 9.0)) * disc * disc * brightness;
-    return col;
+    return starColor(hash13(c * 9.0)) * disc * disc * brightness;
 }
 
 vec3 drawSun(vec3 dir) {
@@ -97,12 +94,13 @@ vec3 drawMoon(vec3 dir) {
     vec3 mdir = sky.moon_dir.xyz;
     float above_horizon = sky.moon_above_horizon;
     if (above_horizon <= 0.0) return vec3(0.0);
-    float ang = acos(clamp(dot(dir, mdir), -1.0, 1.0));
+    float cos_a = dot(dir, mdir);
+    float ang = acos(clamp(cos_a, -1.0, 1.0));
     float disc = 1.0 - smoothstep(sky.moon_angular_radius * 0.9, sky.moon_angular_radius, ang);
 
     // The moon is antipodal to the sun, so its lit fraction and the sun direction seen across
     // its disc stay fixed for the frame. Only the pixel's offset on the disc varies.
-    vec3 disc_offset = dir - mdir * dot(dir, mdir);
+    vec3 disc_offset = dir - mdir * cos_a;
     float offset_length = length(disc_offset);
     float facing = offset_length > 1e-6 ? dot(disc_offset / offset_length, sky.moon_sun_side.xyz) : 0.0;
     float lit = clamp(facing + sky.moon_lit_bias, 0.0, 1.0);
@@ -154,8 +152,7 @@ vec3 gradient(vec3 dir) {
 }
 
 void main() {
-    vec2 ndc = out_uv * 2.0 - 1.0;
-    vec3 dir = normalize(sky.camera_front.xyz + sky.camera_side.xyz * (ndc.x * sky.tan_factor) - sky.camera_up.xyz * (ndc.y * sky.tan_half));
+    vec3 dir = normalize(sky.camera_front.xyz + sky.camera_side.xyz * (out_ndc.x * sky.tan_factor) - sky.camera_up.xyz * (out_ndc.y * sky.tan_half));
 
     vec3 col = gradient(dir);
     if (sky.day_factor < 1.0) col += drawStars(dir) * (1.0 - sky.day_factor);

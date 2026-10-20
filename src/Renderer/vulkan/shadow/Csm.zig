@@ -29,7 +29,7 @@ pub const world_up: Vec3f = .{ 0.0, 1.0, 0.0 };
 /// Above this dot the light is parallel to the up reference, degenerating the cross basis.
 const parallel_dot_threshold = 0.99;
 /// The PSSM log term degenerates below 1.0, so splits never fall below this value.
-pub const clamped_split_near: f32 = 1.0;
+const clamped_split_near: f32 = 1.0;
 
 const day_dawn: f32 = -0.1;
 const day_dusk: f32 = 0.25;
@@ -87,16 +87,28 @@ pub const ShadowConfig = struct {
         const requested = self.shadow_map_size / @max(self.shadow_tile_size, 1);
         const tiles = std.math.clamp(std.math.floorPowerOfTwo(u32, @max(requested, 1)), min_tiles_per_side, max_tiles_per_side);
         const tile_texels = @max(self.shadow_map_size / tiles, 1);
-        return .{ .tiles_per_side = tiles, .tile_texels = tile_texels, .map_texels = tiles * tile_texels };
+        return .{ .tiles_per_side = tiles, .tile_texels = tile_texels };
     }
 
-    pub fn cascadeCount(self: ShadowConfig) u32 {
-        return @min(self.cascade_count, max_cascades);
+    /// The config clamped into the ranges the settings page allows, so the image fits memory and
+    /// the cascade and re-latch math never sees a degenerate value. Every config the renderer gets passes through it.
+    pub fn sanitized(self: ShadowConfig) ShadowConfig {
+        var result = self;
+        result.lowest_shadow_level = std.math.clamp(self.lowest_shadow_level, -4, 24);
+        result.shadow_tile_size = @max(self.shadow_tile_size, min_tile_size);
+        result.shadow_map_size = std.math.clamp(self.shadow_map_size, min_map_size, max_map_size);
+        // maxCascadesInBudget counts layers of the trimmed map, so both sizes must be final.
+        result.cascade_count = std.math.clamp(self.cascade_count, 1, result.maxCascadesInBudget());
+        result.shadow_budget_ms = @max(self.shadow_budget_ms, min_budget_ms);
+        result.relatch_min_frames = @max(self.relatch_min_frames, 1);
+        result.relatch_max_frames = @max(self.relatch_max_frames, result.relatch_min_frames);
+        result.relatch_lambda = std.math.clamp(self.relatch_lambda, 0.0, 1.0);
+        return result;
     }
 
     /// The most cascades whose layers, plus the re-latch spare, fit `max_image_bytes`, at least one.
-    pub fn maxCascadesInBudget(self: ShadowConfig) u32 {
-        const map_texels: u64 = @max(self.tileGrid().map_texels, 1);
+    fn maxCascadesInBudget(self: ShadowConfig) u32 {
+        const map_texels: u64 = self.tileGrid().mapTexels();
         const layers = max_image_bytes / (map_texels * map_texels * max_texel_bytes);
         return @intCast(std.math.clamp(layers -| 1, 1, max_cascades));
     }
@@ -106,7 +118,11 @@ pub const ShadowConfig = struct {
 pub const TileGrid = struct {
     tiles_per_side: u32,
     tile_texels: u32,
-    map_texels: u32,
+
+    /// The map side in texels: whole tiles only.
+    pub fn mapTexels(self: TileGrid) u32 {
+        return self.tiles_per_side * self.tile_texels;
+    }
 };
 
 /// The light looks along `forward`. `right` and `up` follow lookAtRH (s = f × up, u = s × f).
@@ -199,14 +215,13 @@ fn rampBlend(comptime T: type, count: usize, cascade_index: usize, first: T, las
     return lambda * log_i + (1.0 - lambda) * uniform_i;
 }
 
-/// Practical PSSM split radii: the first equals `near` and the last `far`. The function sanitizes live-edited configs instead of asserting them.
+/// Practical PSSM split radii: the first equals `near` and the last `far`. Live edits can make the radii degenerate, so they are clamped here.
 fn pssmSplits(near: f32, far: f32, count: u32, lambda: f32) [max_cascades]f32 {
-    const safe_count = @max(@min(count, max_cascades), 1);
-    const n = @max(near, clamped_split_near);
-    const safe_far = @max(far, n + 1.0);
+    const safe_near = @max(near, clamped_split_near);
+    const safe_far = @max(far, safe_near + 1.0);
     var splits: [max_cascades]f32 = @splat(0.0);
-    for (splits[0..safe_count], 0..) |*destination, cascade_index| {
-        destination.* = rampBlend(f32, safe_count, cascade_index, n, safe_far, lambda);
+    for (splits[0..count], 0..) |*destination, cascade_index| {
+        destination.* = rampBlend(f32, count, cascade_index, safe_near, safe_far, lambda);
     }
     return splits;
 }
@@ -218,15 +233,13 @@ pub fn splitRadii(cfg: ShadowConfig) [max_cascades]f32 {
 
 /// Per-cascade frames between re-latches, ramping from `relatch_min_frames` at cascade 0 to `relatch_max_frames`.
 pub fn relatchIntervals(cfg: ShadowConfig) [max_cascades]u32 {
-    const count = @max(cfg.cascadeCount(), 1);
-    const min_frames = @max(cfg.relatch_min_frames, 1);
-    var intervals: [max_cascades]u32 = @splat(min_frames);
+    const count = cfg.cascade_count;
+    var intervals: [max_cascades]u32 = @splat(cfg.relatch_min_frames);
     if (count == 1) return intervals;
-    const min_f: f64 = @floatFromInt(min_frames);
-    const max_f: f64 = @floatFromInt(@max(cfg.relatch_max_frames, min_frames));
-    const lambda = std.math.clamp(cfg.relatch_lambda, 0.0, 1.0);
+    const min_f: f64 = @floatFromInt(cfg.relatch_min_frames);
+    const max_f: f64 = @floatFromInt(cfg.relatch_max_frames);
     // The ramp stays within [min_f, max_f], so the rounded value fits a u32.
-    for (intervals[0..count], 0..) |*dest, i| dest.* = @intFromFloat(@round(rampBlend(f64, count, i, min_f, max_f, lambda)));
+    for (intervals[0..count], 0..) |*dest, i| dest.* = @intFromFloat(@round(rampBlend(f64, count, i, min_f, max_f, cfg.relatch_lambda)));
     return intervals;
 }
 
@@ -540,9 +553,9 @@ test "sunFacingDirections keeps the faces toward the sun" {
 }
 
 test "tileGrid sanitizes to whole power-of-two tiles" {
-    try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 256, .map_texels = 2048 }, (ShadowConfig{ .shadow_map_size = 2048, .shadow_tile_size = 256 }).tileGrid());
+    try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 256 }, (ShadowConfig{ .shadow_map_size = 2048, .shadow_tile_size = 256 }).tileGrid());
     // 3000 / 256 = 11 tiles rounds down to 8, so the map trims to 8 * 375.
-    try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 375, .map_texels = 3000 }, (ShadowConfig{ .shadow_map_size = 3000, .shadow_tile_size = 256 }).tileGrid());
+    try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 375 }, (ShadowConfig{ .shadow_map_size = 3000, .shadow_tile_size = 256 }).tileGrid());
     try testing.expectEqual(@as(u32, max_tiles_per_side), (ShadowConfig{ .shadow_map_size = 8192, .shadow_tile_size = 64 }).tileGrid().tiles_per_side);
 }
 
