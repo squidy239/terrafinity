@@ -20,7 +20,7 @@ void finalizeList(uint list_index) {
     list.group_y = list.count == 0u ? 0u : (list.count + list.group_x - 1u) / list.group_x;
     list.group_z = 1u;
     // The cull reserved batches past the dispatch without drawing them, so the late cull withholds the drawn-early flag.
-    list.pad0 = requested > list.count ? 1u : 0u;
+    list.dropped = requested > list.count ? 1u : 0u;
     lists.items[list_index] = list;
 }
 

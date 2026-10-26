@@ -174,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
 
         try ui.recordCommandBuffer(io, gpa, &backend, ui_cmd_buffers[frame_ctx.frame_index], frame_ctx, frame_time);
 
-        try vk_ctx.submitFrameWithExtra(io, frame_ctx, backend.takePrepass(), ui_cmd_buffers[frame_ctx.frame_index], was_ingame);
+        try vk_ctx.submitFrameWithExtra(io, frame_ctx, backend.takePrepass(), ui_cmd_buffers[frame_ctx.frame_index], if (was_ingame) frame_ctx.cmd_buffer else null);
 
         vk_ctx.present(io, frame_ctx) catch |err| switch (err) {
             error.OutOfDate => vk_ctx.swapchain_needs_recreate = true,
@@ -229,12 +229,22 @@ pub const Config = struct {
     pub fn normalize(self: *Config) void {
         const game_config = &self.game_config;
         const render_options = &game_config.render_options;
-        game_config.lowest_level = std.math.clamp(game_config.lowest_level, -8, 24);
-        game_config.highest_level = @max(std.math.clamp(game_config.highest_level, 0, 24), game_config.lowest_level);
-        game_config.lod_overlap = std.math.clamp(game_config.lod_overlap, -4, 8);
+        game_config.lowest_level = clampTo(game_config.lowest_level, lowest_level_range);
+        game_config.highest_level = @max(clampTo(game_config.highest_level, highest_level_range), game_config.lowest_level);
+        game_config.lod_overlap = clampTo(game_config.lod_overlap, lod_overlap_range);
         render_options.shadow = render_options.shadow.sanitized();
-        render_options.sky.star_brightness_min = std.math.clamp(render_options.sky.star_brightness_min, 0, 1);
-        render_options.sky.star_brightness_max = @max(std.math.clamp(render_options.sky.star_brightness_max, 0, 1), render_options.sky.star_brightness_min);
+        render_options.sky.star_brightness_min = clampTo(render_options.sky.star_brightness_min, star_brightness_range);
+        render_options.sky.star_brightness_max = @max(clampTo(render_options.sky.star_brightness_max, star_brightness_range), render_options.sky.star_brightness_min);
+    }
+
+    /// Ranges shared by `normalize` and the settings sliders.
+    pub const lowest_level_range = .{ .min = -8, .max = 24 };
+    pub const highest_level_range = .{ .min = 0, .max = 24 };
+    pub const lod_overlap_range = .{ .min = -4, .max = 8 };
+    pub const star_brightness_range = .{ .min = 0, .max = 1 };
+
+    fn clampTo(value: anytype, comptime range: anytype) @TypeOf(value) {
+        return std.math.clamp(value, range.min, range.max);
     }
 
     pub fn save(self: *const Config, io: std.Io, path: []const u8, config_lock: *std.Io.RwLock) !void {
@@ -347,8 +357,8 @@ fn recreateSwapchainOrFail(io: std.Io, ui: *Ui, render_options: Renderer.RenderO
 
 /// Recreates the swapchain through the game renderer while in game, else directly for the menu.
 fn recreateSwapchain(io: std.Io, ui: *Ui, render_options: Renderer.RenderOptions) !void {
+    // Both paths wait for submitted frames themselves. An unlocked queueWaitIdle would race worker submits.
     const vk_ctx = ui.vk_ctx;
-    try vk_ctx.dev.queueWaitIdle(vk_ctx.graphics_queue);
     if (ui.menu_state.inGame()) {
         try ui.game.vulkan_renderer.interface.recreateSwapchain(io);
     } else {

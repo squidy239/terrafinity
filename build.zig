@@ -156,7 +156,10 @@ pub fn build(b: *std.Build) void {
     }
 
     const bench = b.addTest(.{ .root_module = root_module, .use_llvm = use_llvm, .filters = &.{"benchmark mesh"} });
-    b.step("bench", "Run mesher benchmarks").dependOn(&b.addRunArtifact(bench).step);
+    const bench_run = b.addRunArtifact(bench);
+    // Mesher.zig skips its benchmarks unless this is set.
+    bench_run.setEnvironmentVariable("TERRAFINITY_BENCH", "1");
+    b.step("bench", "Run mesher benchmarks").dependOn(&bench_run.step);
 }
 
 /// Each kind builds `<kind>_generator`, installed as `<kind>.generator` and embedded as `<kind>_generator_bin`.

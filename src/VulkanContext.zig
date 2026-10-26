@@ -9,12 +9,14 @@ const wio = @import("wio");
 const Renderer = @import("Renderer.zig");
 const zignal = @import("zignal");
 const core = @import("Renderer/vulkan/core.zig");
+const meshlet = @import("Renderer/meshlet.zig");
 const VulkanRenderer = @import("Renderer/vulkan/VulkanRenderer.zig").VulkanRenderer;
 const GpuProfiler = @import("Renderer/vulkan/tracy_gpu.zig").GpuProfiler;
 const Block = @import("world/Block.zig").Block;
 const Chunk = @import("world/Chunk.zig");
 const World = @import("world/World.zig");
 
+/// Lists the present modes the settings page offers.
 pub const PresentMode = enum {
     vsync,
     mailbox,
@@ -141,6 +143,7 @@ const ScreenshotStaging = struct {
 const PendingScreenshot = struct {
     extent: vk.Extent2D,
     resolution: ScreenshotResolution,
+    bytes_per_texel: u32,
 };
 
 fn getProcAddr(instance: ?vk.Instance, procname: [*:0]const u8) ?*const fn () void {
@@ -236,7 +239,8 @@ fn preferredMeshWorkgroupSize(self: *VulkanContext, pdev: vk.PhysicalDevice) u32
 }
 
 const min_mesh_workgroup_size: u32 = 32;
-const max_mesh_workgroup_size: u32 = 128;
+// A wider workgroup than one invocation per meshlet vertex only idles.
+const max_mesh_workgroup_size: u32 = meshlet.max_vertices;
 
 const required_device_extensions = [_][*:0]const u8{
     vk.extensions.khr_swapchain.name,
@@ -352,10 +356,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     }
     errdefer if (self.debug_callback != .null_handle) self.instance.destroyDebugUtilsMessengerEXT(self.debug_callback, &self.vkalloc);
 
-    var surface: vk.SurfaceKHR = .null_handle;
-    try window.vkCreateSurface(@intFromPtr(self.instance.handle), &self.vkalloc, @ptrCast(&surface));
-
-    self.surface = surface;
+    try window.vkCreateSurface(@intFromPtr(self.instance.handle), &self.vkalloc, @ptrCast(&self.surface));
     errdefer self.instance.destroySurfaceKHR(self.surface, &self.vkalloc);
 
     self.pdev = try self.selectPhysicalDevice(allocator);
@@ -460,11 +461,10 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 
     // Graphics family on purpose: single-time upload command buffers from this pool are
     // submitted to the graphics queue (see core.SingleTime.endLocked in vulkan/core.zig).
-    const upload_pool_info: vk.CommandPoolCreateInfo = .{
+    self.upload_command_pool = try self.dev.createCommandPool(&.{
         .flags = .{ .reset_command_buffer = true, .transient = true },
         .queue_family_index = self.queue_family_index,
-    };
-    self.upload_command_pool = try self.dev.createCommandPool(&upload_pool_info, &self.vkalloc);
+    }, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.upload_command_pool, &self.vkalloc);
 
     self.gpu_profiler = try GpuProfiler.init(
@@ -479,13 +479,8 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     self.ui_command_pool = try self.dev.createCommandPool(&pool_info, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.ui_command_pool, &self.vkalloc);
 
-    var timeline_info: vk.SemaphoreTypeCreateInfo = .{
-        .semaphore_type = .timeline,
-        .initial_value = 0,
-    };
-    const timeline_sem_info: vk.SemaphoreCreateInfo = .{
-        .p_next = &timeline_info,
-    };
+    const timeline_info: vk.SemaphoreTypeCreateInfo = .{ .semaphore_type = .timeline, .initial_value = 0 };
+    const timeline_sem_info: vk.SemaphoreCreateInfo = .{ .p_next = &timeline_info };
     self.transfer_semaphore = try self.dev.createSemaphore(&timeline_sem_info, &self.vkalloc);
     errdefer self.dev.destroySemaphore(self.transfer_semaphore, &self.vkalloc);
 
@@ -497,12 +492,11 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         semaphore.* = try self.dev.createSemaphore(&.{}, &self.vkalloc);
     }
 
-    const cmd_alloc_info: vk.CommandBufferAllocateInfo = .{
+    try self.dev.allocateCommandBuffers(&.{
         .command_pool = self.command_pool,
         .level = .primary,
         .command_buffer_count = max_frames_in_flight,
-    };
-    try self.dev.allocateCommandBuffers(&cmd_alloc_info, &self.cmd_buffers);
+    }, &self.cmd_buffers);
 
     return self;
 }
@@ -842,7 +836,7 @@ fn noteSuboptimal(self: *VulkanContext, result: vk.Result) void {
 }
 
 /// Submits the frame's command buffers and advances the graphics timeline.
-pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext, prepass_cmd_buffer: ?vk.CommandBuffer, ui_cmd_buffer: ?vk.CommandBuffer, include_game: bool) !void {
+pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext, prepass_cmd_buffer: ?vk.CommandBuffer, ui_cmd_buffer: ?vk.CommandBuffer, game_cmd_buffer: ?vk.CommandBuffer) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "submitFrame" });
     defer zone.end();
 
@@ -878,7 +872,7 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
         .{ .semaphore = self.graphics_timeline_semaphore, .value = current_graphics_val, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
     };
 
-    const submitted: [3]?vk.CommandBuffer = .{ if (include_game) ctx.cmd_buffer else null, prepass_cmd_buffer, ui_cmd_buffer };
+    const submitted: [3]?vk.CommandBuffer = .{ game_cmd_buffer, prepass_cmd_buffer, ui_cmd_buffer };
     var cmd_buffer_infos: [submitted.len]vk.CommandBufferSubmitInfo = undefined;
     var cmd_buffer_count: u32 = 0;
     for (submitted) |maybe_cmd_buffer| if (maybe_cmd_buffer) |cmd_buffer| {
@@ -938,14 +932,16 @@ fn debugCallback(
     const cb_data = p_callback_data orelse return .false;
     const msg = std.mem.span(cb_data.p_message orelse return .false);
 
+    const format = "Id: {d}, {s}";
+    const args = .{ cb_data.message_id_number, msg };
     if (message_severity.error_ext) {
-        vklog.err("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.err(format, args);
     } else if (message_severity.warning_ext) {
-        vklog.warn("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.warn(format, args);
     } else if (message_severity.info_ext) {
-        vklog.info("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.info(format, args);
     } else if (message_severity.verbose_ext) {
-        vklog.debug("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.debug(format, args);
     }
 
     return .false;
@@ -1011,7 +1007,7 @@ pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, im
     self.dev.cmdCopyImageToBuffer(cmd, image, .transfer_src_optimal, buffer, (&region)[0..1]);
     const to_present = core.makeImageBarrier2(image, .transfer_src_optimal, .present_src_khr, .{ .copy = true }, .{ .transfer_read = true }, .{ .bottom_of_pipe = true }, .{}, .{ .color = true });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&to_present)[0..1]);
-    self.pending_screenshot = .{ .extent = extent, .resolution = resolution };
+    self.pending_screenshot = .{ .extent = extent, .resolution = resolution, .bytes_per_texel = bytes_per_texel };
     return true;
 }
 
@@ -1026,7 +1022,7 @@ pub fn startPendingScreenshotSave(self: *VulkanContext, io: std.Io, allocator: s
         .vk_ctx = self,
         .allocator = allocator,
         .frame_number = self.frame_number.load(.acquire),
-        .pixels = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * 4],
+        .pixels = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * pending.bytes_per_texel],
         .bgra = self.swapchain_format == .b8g8r8a8_srgb or self.swapchain_format == .b8g8r8a8_unorm,
         .native = native,
         .target = pending.resolution.targetExtent(native),

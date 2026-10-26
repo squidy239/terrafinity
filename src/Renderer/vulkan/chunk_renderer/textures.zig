@@ -148,15 +148,10 @@ pub const TextureManager = struct {
         }
 
         // 1x1 magenta fallback for blocks without a pack texture, batched into the same upload pass.
-        {
-            const default_pixels: [4]u8 = .{ 255, 0, 255, 255 };
-            const staging = try self.uploadSingleTexture(cmd, &self.default_texture, 1, 1, &default_pixels);
-            staging_slices.appendAssumeCapacity(staging);
-        }
-
+        const magenta: [4]u8 = .{ 255, 0, 255, 255 };
+        staging_slices.appendAssumeCapacity(try self.uploadSingleTexture(cmd, &self.default_texture, 1, 1, &magenta));
         for (entries.items) |entry| {
-            const staging = try self.uploadEntry(io, cmd, dir, allocator, entry);
-            staging_slices.appendAssumeCapacity(staging);
+            staging_slices.appendAssumeCapacity(try self.uploadEntry(io, cmd, dir, allocator, entry));
         }
 
         const end_err = self.services.single_time.end(io, cmd);
@@ -181,10 +176,7 @@ pub const TextureManager = struct {
         var loaded_image = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, content);
         defer loaded_image.deinit(allocator);
 
-        const w: u32 = @intCast(loaded_image.cols);
-        const h: u32 = @intCast(loaded_image.rows);
-
-        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), w, h, loaded_image.asBytes());
+        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), @intCast(loaded_image.cols), @intCast(loaded_image.rows), loaded_image.asBytes());
     }
 
     fn createDescriptorResources(self: *TextureManager) !void {
@@ -278,7 +270,7 @@ pub const TextureManager = struct {
 
         const staging_info = self.services.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, staging.ptr);
 
-        self.imageBarrier(cmd, image, .undefined, .transfer_dst_optimal, 0, 1);
+        self.imageBarrier(cmd, image, .undefined, .transfer_dst_optimal, 0);
 
         self.services.dev.cmdCopyBufferToImage(cmd, staging_info.buffer, image, .transfer_dst_optimal, &.{vk.BufferImageCopy{
             .buffer_offset = staging_info.offset,
@@ -303,11 +295,6 @@ pub const TextureManager = struct {
         height: u32,
         num_mip_levels: u16,
     ) void {
-        if (num_mip_levels == 1) {
-            self.imageBarrier(cmd, image, .transfer_dst_optimal, .shader_read_only_optimal, 0, 1);
-            return;
-        }
-
         var mip: u32 = 1;
         while (mip < num_mip_levels) : (mip += 1) {
             const sw = @max(1, width >> @intCast(mip - 1));
@@ -317,8 +304,8 @@ pub const TextureManager = struct {
 
             // Each mip comes from a downscale of the previous one: make mip (mip-1) readable as the
             // blit source, then target mip `mip` as the destination.
-            self.imageBarrier(cmd, image, .transfer_dst_optimal, .transfer_src_optimal, mip - 1, 1);
-            self.imageBarrier(cmd, image, .undefined, .transfer_dst_optimal, mip, 1);
+            self.imageBarrier(cmd, image, .transfer_dst_optimal, .transfer_src_optimal, mip - 1);
+            self.imageBarrier(cmd, image, .undefined, .transfer_dst_optimal, mip);
 
             self.services.dev.cmdBlitImage(cmd, image, .transfer_src_optimal, image, .transfer_dst_optimal, &.{
                 vk.ImageBlit{
@@ -329,10 +316,10 @@ pub const TextureManager = struct {
                 },
             }, .linear);
 
-            self.imageBarrier(cmd, image, .transfer_src_optimal, .shader_read_only_optimal, mip - 1, 1);
+            self.imageBarrier(cmd, image, .transfer_src_optimal, .shader_read_only_optimal, mip - 1);
         }
 
-        self.imageBarrier(cmd, image, .transfer_dst_optimal, .shader_read_only_optimal, num_mip_levels - 1, 1);
+        self.imageBarrier(cmd, image, .transfer_dst_optimal, .shader_read_only_optimal, num_mip_levels - 1);
     }
 
     fn imageBarrier(
@@ -341,14 +328,13 @@ pub const TextureManager = struct {
         image: vk.Image,
         old_layout: vk.ImageLayout,
         new_layout: vk.ImageLayout,
-        base_mip: u32,
-        mip_count: u32,
+        mip: u32,
     ) void {
         const src = stageAccess(old_layout);
         const dst = stageAccess(new_layout);
         core.pipelineBarrier(cmd, self.services.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(
             image,
-            .{ .aspect_mask = .{ .color = true }, .base_mip_level = base_mip, .level_count = mip_count, .base_array_layer = 0, .layer_count = 1 },
+            .{ .aspect_mask = .{ .color = true }, .base_mip_level = mip, .level_count = 1, .base_array_layer = 0, .layer_count = 1 },
             old_layout,
             new_layout,
             src.stage,

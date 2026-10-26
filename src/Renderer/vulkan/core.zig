@@ -196,8 +196,7 @@ pub const VulkanBackingAllocator = struct {
         return .{
             .ptr = self,
             .vtable = switch (pool) {
-                .gpu_only => &gpu_only_vtable,
-                .cpu_to_gpu => &cpu_to_gpu_vtable,
+                inline else => |comptime_pool| poolVTable(comptime_pool),
             },
         };
     }
@@ -224,9 +223,8 @@ pub const VulkanBackingAllocator = struct {
         const zone = tracy.Zone.begin(.{ .src = @src(), .name = "VulkanBackingAllocator.allocBlock" });
         defer zone.end();
 
-        const alignment_bytes = alignment.toByteUnits();
-        const alloc_len = if (alignment_bytes > 1) len + alignment_bytes -| 1 else len;
-
+        // The padding lets the aligned base fit inside the block.
+        const alloc_len = len + alignment.toByteUnits() - 1;
         const buffer, const memory, const mem_size = try self.createBufferWithMemory(pool, alloc_len);
         errdefer self.dev.freeMemory(memory, &self.vkalloc);
         errdefer self.dev.destroyBuffer(buffer, &self.vkalloc);
@@ -264,11 +262,12 @@ pub const VulkanBackingAllocator = struct {
                 .transfer_dst = true,
                 .shader_device_address = true,
                 .storage_buffer = true,
+                .uniform_buffer = true,
                 .indirect_buffer = true,
             },
             .sharing_mode = if (is_concurrent) .concurrent else .exclusive,
             .queue_family_index_count = if (is_concurrent) 2 else 0,
-            .p_queue_family_indices = if (is_concurrent) queue_family_indices[0..2].ptr else null,
+            .p_queue_family_indices = if (is_concurrent) &queue_family_indices else null,
         };
 
         const buffer = try self.dev.createBuffer(&buffer_info, &self.vkalloc);
@@ -300,13 +299,9 @@ pub const VulkanBackingAllocator = struct {
         defer zone.end();
 
         self.mutex.lockUncancelable(self.io);
-        const fetch_result = self.blocks.getPtr(pool).fetchRemove(@intFromPtr(buf.ptr)) orelse {
-            self.mutex.unlock(self.io);
-            std.debug.panic("VulkanBackingAllocator.freeBlock: Double-free or invalid pointer free detected on: {*}", .{buf.ptr});
-        };
+        const removed = self.blocks.getPtr(pool).fetchRemove(@intFromPtr(buf.ptr));
         self.mutex.unlock(self.io);
-
-        const block = fetch_result.value;
+        const block = (removed orelse std.debug.panic("VulkanBackingAllocator.freeBlock: Double-free or invalid pointer free detected on: {*}", .{buf.ptr})).value;
         self.dev.destroyBuffer(block.buffer, &self.vkalloc);
         if (pool == .cpu_to_gpu) self.dev.unmapMemory(block.memory);
         self.dev.freeMemory(block.memory, &self.vkalloc);
@@ -325,52 +320,31 @@ pub fn findMemoryType(mem_props: vk.PhysicalDeviceMemoryProperties, type_filter:
     return error.MemoryTypeNotFound;
 }
 
-fn allocPool(ctx: *anyopaque, pool: MemoryPool, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
-    const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
-    const slice = self.allocBlock(pool, len, alignment) catch |err| {
-        std.log.err("VulkanBackingAllocator: alloc({s}) of size {d} failed: {any}", .{ @tagName(pool), len, err });
-        return null;
-    };
-    return slice.ptr;
-}
+/// The allocator vtable of one pool. Blocks never resize or remap.
+fn poolVTable(comptime pool: MemoryPool) *const std.mem.Allocator.VTable {
+    return &struct {
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        };
 
-fn freePool(ctx: *anyopaque, pool: MemoryPool, buf: []u8) void {
-    const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
-    self.freeBlock(pool, buf);
-}
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
+            const slice = self.allocBlock(pool, len, alignment) catch |err| {
+                std.log.err("VulkanBackingAllocator: alloc({s}) of size {d} failed: {any}", .{ @tagName(pool), len, err });
+                return null;
+            };
+            return slice.ptr;
+        }
 
-fn allocGpuOnly(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    return allocPool(ctx, .gpu_only, len, alignment);
+        fn free(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
+            const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
+            self.freeBlock(pool, buf);
+        }
+    }.vtable;
 }
-fn allocCpuToGpu(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    return allocPool(ctx, .cpu_to_gpu, len, alignment);
-}
-fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
-    return false;
-}
-fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-    return null;
-}
-fn freeGpuOnly(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
-    freePool(ctx, .gpu_only, buf);
-}
-fn freeCpuToGpu(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
-    freePool(ctx, .cpu_to_gpu, buf);
-}
-
-const gpu_only_vtable = std.mem.Allocator.VTable{
-    .alloc = allocGpuOnly,
-    .resize = resize,
-    .remap = remap,
-    .free = freeGpuOnly,
-};
-
-const cpu_to_gpu_vtable = std.mem.Allocator.VTable{
-    .alloc = allocCpuToGpu,
-    .resize = resize,
-    .remap = remap,
-    .free = freeCpuToGpu,
-};
 
 /// Image barrier over an explicit subresource range, shared by the single-layer and layered barriers.
 pub fn imageBarrier2Range(
@@ -808,7 +782,7 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
     const dyn_states: [5]vk.DynamicState = .{ .viewport, .scissor, .cull_mode, .depth_compare_op, .depth_write_enable };
     const dyn: vk.PipelineDynamicStateCreateInfo = .{
         .dynamic_state_count = if (has_depth) 5 else 3,
-        .p_dynamic_states = dyn_states[0..].ptr,
+        .p_dynamic_states = &dyn_states,
     };
 
     // A depth-only pipeline submits just the geometry stages.
@@ -868,7 +842,7 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
 
     if (vk_ctx.pipeline_creation_feedback and pipeline_feedback.flags.valid) {
         std.log.debug("Vulkan: Pipeline compilation took {d:.3} ms (cached: {})", .{
-            @as(f64, @floatFromInt(pipeline_feedback.duration)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pipeline_feedback.duration)) / std.time.ns_per_ms,
             pipeline_feedback.flags.application_pipeline_cache_hit,
         });
     }
@@ -883,7 +857,7 @@ pub fn createDescriptorSetLayout(dev: DeviceProxy, vkalloc: *const vk.Allocation
 /// Destroys a per-frame descriptor pool and frees its descriptor-set array.
 pub fn destroyFrameDescriptorResources(dev: DeviceProxy, allocator: std.mem.Allocator, vkalloc: *const vk.AllocationCallbacks, pool: *vk.DescriptorPool, sets: *[]vk.DescriptorSet) void {
     destroyIfValid(dev, pool, vkalloc);
-    if (sets.*.len > 0) {
+    if (sets.len > 0) {
         allocator.free(sets.*);
         sets.* = &.{};
     }
@@ -892,10 +866,7 @@ pub fn destroyFrameDescriptorResources(dev: DeviceProxy, allocator: std.mem.Allo
 pub fn createFrameDescriptorPool(dev: DeviceProxy, allocator: std.mem.Allocator, vkalloc: *const vk.AllocationCallbacks, pool: *vk.DescriptorPool, layout: vk.DescriptorSetLayout, sets: *[]vk.DescriptorSet, pool_sizes: []const vk.DescriptorPoolSize) !void {
     const num_frames = VulkanContext.max_frames_in_flight;
     pool.* = try dev.createDescriptorPool(&.{ .max_sets = @intCast(num_frames), .pool_size_count = @intCast(pool_sizes.len), .p_pool_sizes = pool_sizes.ptr }, vkalloc);
-    errdefer if (pool.* != .null_handle) {
-        dev.destroyDescriptorPool(pool.*, vkalloc);
-        pool.* = .null_handle;
-    };
+    errdefer destroyIfValid(dev, pool, vkalloc);
 
     sets.* = try allocator.alloc(vk.DescriptorSet, num_frames);
     errdefer {
@@ -904,7 +875,7 @@ pub fn createFrameDescriptorPool(dev: DeviceProxy, allocator: std.mem.Allocator,
     }
 
     const layouts: [VulkanContext.max_frames_in_flight]vk.DescriptorSetLayout = @splat(layout);
-    try dev.allocateDescriptorSets(&.{ .descriptor_pool = pool.*, .descriptor_set_count = @intCast(num_frames), .p_set_layouts = &layouts }, sets.*.ptr);
+    try dev.allocateDescriptorSets(&.{ .descriptor_pool = pool.*, .descriptor_set_count = @intCast(num_frames), .p_set_layouts = &layouts }, sets.ptr);
 }
 
 test "computeViewProjection right axis follows yaw at any pitch" {

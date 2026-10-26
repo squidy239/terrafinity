@@ -20,7 +20,7 @@ const BuildPushConstants = extern struct {
 const build_workgroup_size: u32 = 8;
 
 comptime {
-    if (@sizeOf(BuildPushConstants) != 20) @compileError("BuildPushConstants size mismatch with depth_pyramid.comp");
+    std.debug.assert(@sizeOf(BuildPushConstants) == 20);
 }
 
 /// Hierarchical depth (Hi-Z) pyramids for GPU occlusion culling.
@@ -35,6 +35,8 @@ pub const Mips = struct {
     mip_view_buffer: [32]vk.ImageView = @splat(.null_handle),
     /// The exact depth extent every build reduces into mip 0.
     source_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
+    /// Fixes both the cleared far value and every build's reduce, so the two cannot disagree.
+    reduce: Reduce = .min,
 
     /// The mip count, or 0 for an uncreated pyramid.
     pub fn mipCount(self: Mips) u32 {
@@ -59,7 +61,6 @@ pub const Source = struct {
     view: vk.ImageView,
     layout: vk.ImageLayout,
     offset: [2]u32 = .{ 0, 0 },
-    reduce: Reduce,
 };
 
 /// The reduce direction, which also fixes the pyramid's cleared value: reversed-Z depth
@@ -150,7 +151,7 @@ pub fn recreate(self: *DepthPyramid, io: std.Io, depth_extent: vk.Extent2D) !voi
 
 /// Creates a pyramid for `source_extent`, every mip cleared to `reduce`'s far plane.
 pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, reduce: Reduce) !Mips {
-    var mips: Mips = .{ .source_extent = source_extent };
+    var mips: Mips = .{ .source_extent = source_extent, .reduce = reduce };
     errdefer self.destroyMips(&mips);
     const extent = mips.mipExtent(0);
     const mip_count = mips.mipCount();
@@ -230,7 +231,7 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
         const push_constants: BuildPushConstants = .{
             .src_size = .{ @intCast(src_size.width), @intCast(src_size.height) },
             .src_offset = if (mip == 0) .{ @intCast(source.offset[0]), @intCast(source.offset[1]) } else .{ 0, 0 },
-            .reduce_max = @backingInt(source.reduce),
+            .reduce_max = @backingInt(mips.reduce),
         };
         self.dev.cmdPushConstants(cmd, self.build_pipeline_layout, .{ .compute = true }, 0, @sizeOf(BuildPushConstants), &push_constants);
         self.dev.cmdDispatch(cmd, @divCeil(dst_size.width, build_workgroup_size), @divCeil(dst_size.height, build_workgroup_size), 1);

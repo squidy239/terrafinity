@@ -6,17 +6,16 @@
 // Expands one meshlet: four vertices and two triangles per face, spread across the workgroup.
 
 layout(local_size_x_id = 0) in;
-layout(triangles, max_vertices = 128, max_primitives = 64) out;
+layout(triangles, max_vertices = 4 * meshlet_max_faces, max_primitives = 2 * meshlet_max_faces) out;
 
 // Shadow passes only need positions.
 layout(constant_id = 1) const bool depth_only = false;
 
 taskPayloadSharedEXT MeshletPayload payload;
 
-layout(location = 0) out vec3 out_frag_pos[];
-layout(location = 1) out vec2 out_uv[];
-layout(location = 2) perprimitiveEXT flat out uint out_material[];
-layout(location = 3) perprimitiveEXT flat out uint out_side[];
+// Only gl_Position is per vertex: the fragment stages rebuild the position (viewFragPos), since
+// per-vertex outputs bound how many mesh warps fit on an SM. The uv comes from the view (faceUv).
+layout(location = 2) perprimitiveEXT flat out uint out_face_info[];
 
 // Direction order +x,-x,+y,-y,+z,-z. Swap the in-plane axes on a left-handed basis to keep winding.
 const bool face_swap[6] = bool[](true, false, false, true, true, false);
@@ -73,11 +72,6 @@ void main() {
 
         vec3 position = face_min * scale + corner_offset + relative;
         gl_MeshVerticesEXT[vertex].gl_Position = view.projview * vec4(position, 1.0);
-        if (!depth_only) {
-            out_frag_pos[vertex] = position;
-            // Texture coordinates run in world blocks, so coarse voxels tile their texture.
-            out_uv[vertex] = vec2(corner_offset[face_axes.y], corner_offset[face_axes.z]) + 0.5;
-        }
     }
 
     // Both triangles of a face share its palette lookup.
@@ -88,10 +82,9 @@ void main() {
         if (!depth_only) {
             uint palette_index = (s_faces[face_index] >> 25u) & 31u;
             uint material = (s_palette[palette_index / 2u] >> (16u * (palette_index & 1u))) & 0xFFFFu;
-            out_material[face_index * 2u] = material;
-            out_material[face_index * 2u + 1u] = material;
-            out_side[face_index * 2u] = direction;
-            out_side[face_index * 2u + 1u] = direction;
+            uint face_info = packFaceInfo(material, direction);
+            out_face_info[face_index * 2u] = face_info;
+            out_face_info[face_index * 2u + 1u] = face_info;
         }
     }
 }

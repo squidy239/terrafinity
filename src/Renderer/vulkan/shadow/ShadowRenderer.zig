@@ -21,7 +21,8 @@ const invalid_tile_priority: f32 = 4.0;
 const max_tiles = Csm.max_tiles_per_side * Csm.max_tiles_per_side;
 const TileSet = std.bit_set.StaticBitSet(max_tiles);
 
-/// std430 layout mirrored by shadow.glsl's ShadowCascade.
+/// std140 layout mirrored by shadow.glsl's ShadowCascade. Its size is a multiple of 16, so the
+/// std140 array stride adds no padding.
 const CascadeParams = extern struct {
     right: [4]f32 align(16) = @splat(0),
     up: [4]f32 = @splat(0),
@@ -36,7 +37,8 @@ const CascadeParams = extern struct {
     valid: [8]u32 = @splat(0),
 };
 
-/// std430 storage-block layout mirrored by shadow.glsl's ShadowParamsBuffer.
+/// std140 uniform-block layout mirrored by shadow.glsl's ShadowParamsBuffer. A uniform block reads
+/// through the constant cache, which serves the warp-uniform cascade loads in one broadcast.
 pub const ShadowParams = extern struct {
     cascades: [Csm.max_cascades]CascadeParams = @splat(.{}),
     cascade_count: u32 = 0,
@@ -62,6 +64,8 @@ comptime {
     if (@offsetOf(ShadowParams, "cascade_count") != 112 * Csm.max_cascades) @compileError("ShadowParams.cascade_count offset mismatch with shadow.glsl");
     if (@offsetOf(ShadowParams, "pixel_offset") != 112 * Csm.max_cascades + 48) @compileError("ShadowParams.pixel_offset offset mismatch with shadow.glsl");
     if (@sizeOf(ShadowParams) != 112 * Csm.max_cascades + 80) @compileError("ShadowParams size mismatch with shadow.glsl");
+    // The main view takes bit 0 of the u32 visibility word and cascade c takes bit 1 + c (`scheduledTile`).
+    if (Csm.max_cascades + 1 > @bitSizeOf(u32)) @compileError("every cascade needs its own visibility_bit in the u32 visibility word");
 }
 
 /// The cached depth of one cascade: a toroidal window over a world-anchored light-space grid, valid for one latched light basis and depth anchor.
@@ -88,7 +92,7 @@ const CascadeState = struct {
     }
 };
 
-/// Config-derived sizes, recomputed each frame. A change resets every cascade.
+/// Config-derived sizes, computed when a config is applied. A change resets every cascade.
 const Grid = struct {
     tile: Csm.TileGrid,
     count: u32,
@@ -155,14 +159,17 @@ tile_pyramid: DepthPyramid.Mips = .{},
 /// Bumped on depth format or bias change, so the chunk renderer rebuilds its shadow pipeline.
 pipeline_version: u32 = 0,
 config_applied: Csm.ShadowConfig = .{},
+/// `Grid.of(config_applied)`, the one source of every config-derived size.
+applied_grid: Grid,
 /// The config whose image last failed to allocate. `recreate` skips it until the config
 /// changes, so a failed allocation does not stall and retry every frame.
 config_failed: ?Csm.ShadowConfig = null,
 
 compare_sampler: vk.Sampler = .null_handle,
-param_buffers: [VulkanContext.max_frames_in_flight][]align(16) u8 = @splat(&.{}),
-/// The `{buffer, offset}` of each `param_buffers` slot. The allocations never move, so this is
-/// resolved once in `init` instead of walking the backing allocator's block map on every push.
+/// Per-frame `ShadowParams`. Every lit fragment reads them, so shaders bind the device copy.
+params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
+/// The descriptor of each device copy. The allocations never move, so this is resolved once in
+/// `init` instead of walking the backing allocator's block map on every push.
 param_infos: [VulkanContext.max_frames_in_flight]vk.DescriptorBufferInfo = undefined,
 query_pool: vk.QueryPool = .null_handle,
 timings: [VulkanContext.max_frames_in_flight]FrameTimings = @splat(.{}),
@@ -183,6 +190,10 @@ frame_number: u32 = 0,
 
 frame_tiles: [gpu.max_shadow_tiles]ScheduledTile = undefined,
 frame_tile_count: u32 = 0,
+/// The leading `frame_tiles` the last recording finished, waiting for `commitDrawnTiles`.
+drawn_count: u32 = 0,
+/// The context's `frame_number` while that recording ran.
+drawn_on_frame: u64 = 0,
 
 pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, single_time: *core.SingleTime, pyramid: *DepthPyramid) !ShadowRenderer {
     var self: ShadowRenderer = .{
@@ -191,6 +202,7 @@ pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, single_time: *core.S
         .memory = memory,
         .single_time = single_time,
         .pyramid = pyramid,
+        .applied_grid = .of(.{}),
     };
     errdefer self.deinit();
 
@@ -205,17 +217,16 @@ pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, single_time: *core.S
         .query_type = .timestamp,
         .query_count = 2 * gpu.max_shadow_tiles * VulkanContext.max_frames_in_flight,
     }, &vk_ctx.vkalloc);
-    for (&self.param_buffers, &self.param_infos) |*buf, *info| {
-        buf.* = try memory.cpuToGpu().alignedAlloc(u8, .fromByteUnits(16), @sizeOf(ShadowParams));
-        @memcpy(buf.*, std.mem.asBytes(&ShadowParams{}));
-        const location = memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, buf.*.ptr);
-        info.* = .{ .buffer = location.buffer, .offset = location.offset, .range = @sizeOf(ShadowParams) };
+    for (&self.params, &self.param_infos) |*params, *info| {
+        params.* = try .init(memory, @sizeOf(ShadowParams));
+        @memcpy(params.host, std.mem.asBytes(&ShadowParams{}));
+        info.* = params.deviceInfo(memory);
     }
     return self;
 }
 
 pub fn deinit(self: *ShadowRenderer) void {
-    for (self.param_buffers) |buf| if (buf.len > 0) self.memory.cpuToGpu().free(buf);
+    for (self.params) |params| params.deinit(self.memory);
     core.destroyIfValid(self.dev, &self.query_pool, &self.vk_ctx.vkalloc);
     core.destroyIfValid(self.dev, &self.compare_sampler, &self.vk_ctx.vkalloc);
     self.destroyShadowImage();
@@ -225,6 +236,8 @@ pub fn deinit(self: *ShadowRenderer) void {
 pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_recreate" });
     defer zone.end();
+    // Commit first, so `markValidTilesDirty` sees the last recording's tiles and a reset cannot get them.
+    self.commitDrawnTiles();
     if (self.config_failed) |failed| if (std.meta.eql(failed, config)) return;
     self.config_failed = null;
     const grid = config.tileGrid();
@@ -235,7 +248,8 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
         applied.depth_bias_clamp != config.depth_bias_clamp;
     const pipeline_same = applied.depth_format == config.depth_format and !bias_changed;
     // `recreate` destroys a partly built image, so a live image always has `applied`'s grid.
-    const image_same = if (self.image != .null_handle) config.enabled and sameShape(applied, config) else !config.enabled;
+    const same_shape = std.meta.eql(applied.tileGrid(), grid) and applied.cascade_count == config.cascade_count and applied.depth_format == config.depth_format;
+    const image_same = if (self.image != .null_handle) config.enabled and same_shape else !config.enabled;
     // Bias and caster-size settings change what a redraw rasterizes but keep the image, so
     // cached tiles pick them up only when dirtied here.
     const raster_changed = bias_changed or
@@ -246,6 +260,7 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
     // bump also needs the wait: the next recording destroys the shadow pipeline it retires.
     if (!image_same or !pipeline_same) try self.vk_ctx.waitSubmittedFrames();
     self.config_applied = config;
+    self.applied_grid = .of(config);
     if (image_same) {
         if (raster_changed) self.markValidTilesDirty();
         return;
@@ -263,11 +278,6 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
     }
     try self.createShadowImage(io, grid.mapTexels(), config.cascade_count + 1);
     self.tile_pyramid = try self.pyramid.createMips(io, .{ .width = grid.tile_texels, .height = grid.tile_texels }, .max);
-}
-
-/// Whether both configs produce the same image shape, so `recreate` can keep the image.
-fn sameShape(a: Csm.ShadowConfig, b: Csm.ShadowConfig) bool {
-    return std.meta.eql(a.tileGrid(), b.tileGrid()) and a.cascade_count == b.cascade_count and a.depth_format == b.depth_format;
 }
 
 fn createShadowImage(self: *ShadowRenderer, io: std.Io, size: u32, layer_count: u32) !void {
@@ -348,6 +358,7 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, 
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_prepareFrame" });
     defer zone.end();
     defer self.frame_number +%= 1;
+    self.commitDrawnTiles();
     self.frame_tile_count = 0;
     self.readTimings(frame_idx);
 
@@ -358,7 +369,7 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, 
     defer self.writeParams(frame_idx, view_pos, active);
     if (!active) return;
 
-    const grid: Grid = .of(config);
+    const grid = self.applied_grid;
     const grid_changed = if (self.grid) |current| !std.meta.eql(current, grid) else true;
     if (light_changed or !self.was_active or grid_changed) self.resetCascades(grid, view_pos);
     self.updateCascades(grid, view_pos);
@@ -377,7 +388,7 @@ fn latchLight(self: *ShadowRenderer, sun_dir: Csm.Vec3f) bool {
 /// The angle of one near-cascade texel: texel/radius = 2/map_size, independent of radius.
 fn lightStepCos(self: *const ShadowRenderer) f32 {
     if (self.image == .null_handle) return light_change_cos_threshold;
-    const map_texels = self.config_applied.tileGrid().mapTexels();
+    const map_texels = self.applied_grid.tile.mapTexels();
     return @cos(self.config_applied.light_step_texels * (2.0 / @as(f32, @floatFromInt(map_texels))));
 }
 
@@ -463,19 +474,14 @@ pub fn markCasterChanged(self: *ShadowRenderer, box_min: Csm.Vec3d, box_max: Csm
 
 fn markBoxDirty(self: *ShadowRenderer, state: *CascadeState, grid: Grid, cascade: u32, box_min: Csm.Vec3d, box_max: Csm.Vec3d, chunk_size: f32) void {
     if (chunk_size < self.minCasterSize(grid, cascade)) return;
-    var light_min: [2]f64 = @splat(std.math.inf(f64));
-    var light_max: [2]f64 = @splat(-std.math.inf(f64));
+    var light_min: @Vector(2, f64) = @splat(std.math.inf(f64));
+    var light_max: @Vector(2, f64) = @splat(-std.math.inf(f64));
+    const axis_bits: @Vector(3, u8) = .{ 1, 2, 4 };
     for (0..8) |corner_index| {
-        const corner: Csm.Vec3d = .{
-            if (corner_index & 1 != 0) box_max[0] else box_min[0],
-            if (corner_index & 2 != 0) box_max[1] else box_min[1],
-            if (corner_index & 4 != 0) box_max[2] else box_min[2],
-        };
-        const coords = state.basis.project(corner);
-        for (&light_min, &light_max, coords[0..2]) |*low, *high, coord| {
-            low.* = @min(low.*, coord);
-            high.* = @max(high.*, coord);
-        }
+        const take_max = (@as(@Vector(3, u8), @splat(@intCast(corner_index))) & axis_bits) != @as(@Vector(3, u8), @splat(0));
+        const coords: @Vector(2, f64) = state.basis.project(@select(f64, take_max, box_max, box_min))[0..2].*;
+        light_min = @min(light_min, coords);
+        light_max = @max(light_max, coords);
     }
     const tiles = grid.tile.tiles_per_side;
     const range = Csm.tileRange(light_min, light_max, grid.tileWorld(cascade), state.window_min, tiles) orelse return;
@@ -601,7 +607,6 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, vi
         .far_plane = depth_half,
         .basis = state.basis,
     };
-    const eye: @Vector(3, f32) = @floatCast(view_pos);
     return .{
         .cascade = candidate.cascade,
         .state_index = candidate.state_index,
@@ -610,7 +615,7 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, vi
         .view = .{
             .projview = Csm.viewProjAtOrigin(box, view_pos),
             .planes = Csm.cullPlanes(box, view_pos),
-            .eye = .{ eye[0], eye[1], eye[2], self.minCasterSize(grid, candidate.cascade) },
+            .eye = Csm.withW(@floatCast(view_pos), self.minCasterSize(grid, candidate.cascade)),
             .pyramid_size = self.tile_pyramid.size(),
             .mip_count = self.tile_pyramid.mipCount(),
             .flags = .{ .occlusion = false, .shadow = true },
@@ -640,10 +645,9 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, activ
             cascade_params.split_radius = grid.split_radii[cascade];
             const tile_world = grid.tileWorld(@intCast(cascade));
             const camera = state.basis.project(view_pos);
-            const window_offset: [2]f64 = .{ camera[0] - @as(f64, @floatFromInt(state.window_min[0])) * tile_world, camera[1] - @as(f64, @floatFromInt(state.window_min[1])) * tile_world };
-            cascade_params.right = .{ state.basis.right[0], state.basis.right[1], state.basis.right[2], @floatCast(window_offset[0]) };
-            cascade_params.up = .{ state.basis.up[0], state.basis.up[1], state.basis.up[2], @floatCast(window_offset[1]) };
-            cascade_params.forward = .{ state.basis.forward[0], state.basis.forward[1], state.basis.forward[2], @floatCast(camera[2] - (state.depth_anchor - grid.depth_ranges[cascade] / 2.0)) };
+            cascade_params.right = Csm.withW(state.basis.right, @floatCast(camera[0] - @as(f64, @floatFromInt(state.window_min[0])) * tile_world));
+            cascade_params.up = Csm.withW(state.basis.up, @floatCast(camera[1] - @as(f64, @floatFromInt(state.window_min[1])) * tile_world));
+            cascade_params.forward = Csm.withW(state.basis.forward, @floatCast(camera[2] - (state.depth_anchor - grid.depth_ranges[cascade] / 2.0)));
             cascade_params.texel = @floatCast(tile_world / @as(f64, @floatFromInt(grid.tile.tile_texels)));
             cascade_params.inv_depth_range = 1.0 / grid.depth_ranges[cascade];
             cascade_params.layer = layer;
@@ -661,7 +665,7 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, activ
         params.debug_colors = @intFromBool(config.debug_cascade_colors);
         writePixelation(&params, config.shadow_pixel_size, view_pos);
     };
-    @memcpy(self.param_buffers[frame_idx][0..@sizeOf(ShadowParams)], std.mem.asBytes(&params));
+    @memcpy(self.params[frame_idx].host[0..@sizeOf(ShadowParams)], std.mem.asBytes(&params));
 }
 
 /// Sets the pixelated-shadow grid. The size rounds to a whole number of cells per block so cells
@@ -708,6 +712,7 @@ fn firstQuery(frame_idx: u32) u32 {
 pub fn recordTilesBegin(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer, frame_idx: u32) void {
     // `submitted` stays false until every tile records, so the next frame ignores an interrupted recording.
     self.timings[frame_idx] = .{ .last_record_ns = std.Io.Timestamp.now(io, .awake).nanoseconds };
+    self.drawn_on_frame = self.vk_ctx.frame_number.load(.acquire);
     // Reset only this frame's slot range. Nothing else writes or reads the rest of the pool this frame.
     self.dev.cmdResetQueryPool(cmd, self.query_pool, firstQuery(frame_idx), 2 * self.frame_tile_count);
 }
@@ -747,12 +752,11 @@ pub fn recordTilePyramid(self: *ShadowRenderer, cmd: vk.CommandBuffer, tile_slot
         .view = self.layer_views[tile.layer],
         .layout = .shader_read_only_optimal,
         .offset = .{ @intCast(area.offset.x), @intCast(area.offset.y) },
-        .reduce = .max,
     });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(self.image, range, .shader_read_only_optimal, .depth_stencil_attachment_optimal, .{ .compute_shader = true }, .{ .shader_read = true }, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true }))[0..1]);
 }
 
-/// Ends a tile: its layer returns to the sampled layout and the tile counts as drawn.
+/// Ends a tile: its layer returns to the sampled layout and the tile waits for its frame's submit.
 /// The tile's CPU cost runs from the previous tile's finish, so the first tile also carries the shared early cull.
 pub fn recordTileFinish(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer, frame_idx: u32, tile_slot: u32) void {
     const tile = self.frame_tiles[tile_slot];
@@ -766,13 +770,26 @@ pub fn recordTileFinish(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer
     timings.count += 1;
     timings.submitted = timings.count == self.frame_tile_count;
 
-    const state = &self.states[tile.state_index];
-    state.valid.set(tile.layer_tile);
-    state.dirty.unset(tile.layer_tile);
+    // The tile turns valid only in `commitDrawnTiles`, once the frame is known to be submitted.
+    // A caster change published before then marks it dirty again.
+    self.states[tile.state_index].dirty.unset(tile.layer_tile);
+    self.drawn_count = tile_slot + 1;
+}
+
+/// Commits the previous recording's finished tiles: valid if its frame was submitted, dirty again
+/// otherwise. It runs before anything can move a window or reset a state, so no tile changes identity first.
+fn commitDrawnTiles(self: *ShadowRenderer) void {
+    defer self.drawn_count = 0;
+    // `frame_number` advances only on a successful submit.
+    const submitted = self.vk_ctx.frame_number.load(.acquire) != self.drawn_on_frame;
+    for (self.frame_tiles[0..self.drawn_count]) |tile| {
+        const state = &self.states[tile.state_index];
+        if (submitted) state.valid.set(tile.layer_tile) else state.markDirty(tile.layer_tile, self.frame_number);
+    }
 }
 
 fn tileRect(self: *const ShadowRenderer, tile: ScheduledTile) vk.Rect2D {
-    const grid = self.config_applied.tileGrid();
+    const grid = self.applied_grid.tile;
     const x = tile.layer_tile % grid.tiles_per_side;
     const y = tile.layer_tile / grid.tiles_per_side;
     return .{
@@ -801,6 +818,12 @@ pub fn nullImageInfo(self: *const ShadowRenderer) vk.DescriptorImageInfo {
         .image_view = .null_handle,
         .sampler = self.compare_sampler,
     };
+}
+
+/// Records the copy of this frame's params into the device copy the shaders read. The caller
+/// orders it after earlier fragment reads and before this frame's.
+pub fn recordParamsUpload(self: *const ShadowRenderer, cmd: vk.CommandBuffer, frame_idx: u32) void {
+    self.params[frame_idx].recordUpload(self.memory, self.dev, cmd);
 }
 
 /// Descriptor info for the frame's shadow params buffer.

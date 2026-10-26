@@ -6,7 +6,6 @@ const Block = @import("../world/Block.zig").Block;
 const Chunk = @import("../world/Chunk.zig");
 const ChunkSize = Chunk.ChunkSize;
 const meshlet = @import("meshlet.zig");
-const old_mesher = @import("old_mesher.zig");
 const Direction = meshlet.Direction;
 
 /// One bit per cell along a row of a direction's layer.
@@ -105,8 +104,7 @@ fn meshGrid(allocator: std.mem.Allocator, grid: *const BlockGrid, neighbor_faces
         var record_ends: [meshlet.direction_count]usize = undefined;
         inline for (directions, exposure.planes.getPtr(pass), &record_ends) |direction, *layers, *record_end| {
             for (layers, 0..) |*rows, layer| {
-                const reader: GridLayer(direction) = .{ .cells = cells, .masks = &masks, .layer = layer };
-                mergeLayer(reader, @intCast(layer), rows, &records);
+                mergeLayer(GridLayer(direction){ .cells = cells, .masks = &masks, .layer = layer }, @intCast(layer), rows, &records);
             }
             record_end.* = records.items.len;
         }
@@ -391,9 +389,8 @@ fn pack(allocator: std.mem.Allocator, records: []const FaceRecord, record_ends: 
 /// Appends one meshlet's palette and faces and returns its header with the block bounds.
 fn appendMeshlet(comptime direction: Direction, chunk: []const FaceRecord, words: *std.ArrayList(u32)) meshlet.Header {
     std.debug.assert(chunk.len > 0 and chunk.len <= meshlet.max_faces);
-    const axes = meshlet.axes(direction);
-    var low: [3]Coord = @splat(ChunkSize - 1);
-    var high: [3]Coord = @splat(0);
+    var low: @Vector(3, Coord) = @splat(ChunkSize - 1);
+    var high: @Vector(3, Coord) = @splat(0);
     var palette: [meshlet.max_faces]Block.Tag = undefined;
     var palette_count: usize = 0;
     var faces: [meshlet.max_faces]meshlet.Face = undefined;
@@ -405,12 +402,8 @@ fn appendMeshlet(comptime direction: Direction, chunk: []const FaceRecord, words
         };
         face.* = record.face;
         face.palette_index = @intCast(index);
-        low[axes.normal] = @min(low[axes.normal], face.layer);
-        high[axes.normal] = @max(high[axes.normal], face.layer);
-        low[axes.u] = @min(low[axes.u], face.u);
-        high[axes.u] = @max(high[axes.u], @as(Coord, face.u) + face.u_extent_minus_one);
-        low[axes.v] = @min(low[axes.v], face.v);
-        high[axes.v] = @max(high[axes.v], @as(Coord, face.v) + face.v_extent_minus_one);
+        low = @min(low, @as(@Vector(3, Coord), cellPosition(direction, face.layer, face.u, face.v)));
+        high = @max(high, @as(@Vector(3, Coord), cellPosition(direction, face.layer, @as(usize, face.u) + face.u_extent_minus_one, @as(usize, face.v) + face.v_extent_minus_one)));
     }
 
     const data_word: u32 = @intCast(words.items.len);
@@ -518,11 +511,11 @@ fn checkCoverage(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encod
 }
 
 /// Meshes the chunk, checks coverage, and returns each pass's face count.
-fn meshAndCount(main_grid: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) ![2]usize {
+fn meshAndCount(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) ![2]usize {
     var output: Output = .{};
     defer output.deinit(std.testing.allocator);
-    try mesh(std.testing.allocator, main_grid, neighbor_faces, &output);
-    checkCoverage(main_grid, neighbor_faces, &output);
+    try mesh(std.testing.allocator, encoding, neighbor_faces, &output);
+    checkCoverage(encoding, neighbor_faces, &output);
     var counts: [2]usize = @splat(0);
     for (std.enums.values(Pass), &counts) |pass, *count| {
         const mesh_value = output.get(pass);
@@ -637,7 +630,7 @@ fn fillTerrainGrid(grid: *BlockGrid) void {
     };
 }
 
-/// Prints microseconds per call for the current mesher and the pre-rewrite one (`old_mesher.zig`). Stdout output makes a `zig test` run report a failed step.
+/// Prints microseconds per call for each benchmark case. Stdout output makes a `zig test` run report a failed step.
 pub fn benchmark(io: std.Io, allocator: std.mem.Allocator, iterations: usize) !void {
     const palette = [_]Block{ .air, .stone, .dirt, .grass, .water, .leaves, .sand };
     var noise: BlockGrid align(Chunk.Encoding.GridAlignment) = undefined;
@@ -654,9 +647,7 @@ pub fn benchmark(io: std.Io, allocator: std.mem.Allocator, iterations: usize) !v
     const per_call: f64 = @floatFromInt(iterations);
     for (&cases) |case| {
         var output: Output = .{};
-        var old_faces: [2]std.ArrayList(old_mesher.Face) = @splat(.empty);
         defer output.deinit(allocator);
-        defer for (&old_faces) |*faces| faces.deinit(allocator);
 
         // Allocates like ChunkRenderer.addChunk: a stack buffer first, then `allocator`.
         var scratch: [64 * 1024]u8 = undefined;
@@ -677,21 +668,19 @@ pub fn benchmark(io: std.Io, allocator: std.mem.Allocator, iterations: usize) !v
             for (0..mesh_value.meshletCount()) |index| face_count += mesh_value.faces(mesh_value.header(index)).len;
         }
 
-        const old_start: std.Io.Timestamp = .now(io, .awake);
-        for (0..iterations) |_| {
-            for (&old_faces) |*faces| faces.clearRetainingCapacity();
-            try old_mesher.mesh(allocator, case.encoding, &air_neighbors, &old_faces[0], &old_faces[1]);
-            std.mem.doNotOptimizeAway(old_faces[0].items.len + old_faces[1].items.len);
-        }
-        const old_us = @as(f64, @floatFromInt(old_start.untilNow(io, .awake).nanoseconds)) / per_call / std.time.ns_per_us;
-
-        std.debug.print("mesh {s:<8} new {d:>9.1} us/call {d:>6} faces {d:>4} meshlets   old(u64) {d:>9.1} us/call {d:>6} faces\n", .{
-            case.name, new_us, face_count, meshlet_count, old_us, old_faces[0].items.len + old_faces[1].items.len,
-        });
+        std.debug.print("mesh {s:<8} {d:>9.1} us/call {d:>6} faces {d:>4} meshlets\n", .{ case.name, new_us, face_count, meshlet_count });
     }
 }
 
+/// The `bench` build step sets this variable; the default test step skips the benchmarks.
+const bench_env_var = "TERRAFINITY_BENCH";
+
+fn skipUnlessBenchmarking() !void {
+    if (!try std.testing.environ.containsUnempty(std.testing.allocator, bench_env_var)) return error.SkipZigTest;
+}
+
 test "benchmark mesh phases" {
+    try skipUnlessBenchmarking();
     const io = std.testing.io;
     var terrain: BlockGrid align(Chunk.Encoding.GridAlignment) = undefined;
     fillTerrainGrid(&terrain);
@@ -734,6 +723,7 @@ test "benchmark mesh phases" {
 }
 
 test "benchmark mesh" {
+    try skipUnlessBenchmarking();
     try benchmark(std.testing.io, std.testing.allocator, if (@import("builtin").mode == .debug) 4 else 64);
 }
 

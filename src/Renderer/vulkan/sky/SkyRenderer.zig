@@ -163,10 +163,7 @@ pub fn assembleParams(
     params.moon_dir = direction4(moon_dir);
     // The shader relies on unit-length directions, so normalize the planets here instead of
     // once per pixel. `computeSunDirection` already returns unit sun/moon directions.
-    for (&params.planet_dirs) |*dir| {
-        const unit = normalize3(.{ dir[0], dir[1], dir[2] });
-        dir.* = direction4(unit);
-    }
+    for (&params.planet_dirs) |*dir| dir.* = direction4(normalize3(dir[0..3].*));
 
     // Frame constants the shader would otherwise rebuild for every pixel. The sun never
     // depends on the camera, so the horizon factors and the moon's lit fraction stay fixed
@@ -249,7 +246,8 @@ pub const RecordContext = struct {
     depth_image: vk.Image,
     depth_view: vk.ImageView,
     depth_aspect_mask: vk.ImageAspectFlags,
-    frame_sequence: u64,
+    /// The render targets still hold their initial layout.
+    first_frame: bool,
     /// Multisampled targets drawn into and resolved to `color_view` and `depth_view`, or null without MSAA.
     msaa: ?Msaa = null,
 
@@ -275,8 +273,8 @@ pipeline_layout: vk.PipelineLayout = .null_handle,
 descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
 descriptor_pool: vk.DescriptorPool = .null_handle,
 descriptor_sets_per_frame: []vk.DescriptorSet = &.{},
-/// Per-frame CPU mappings of the `SkyParams` storage buffers.
-param_buffers: [VulkanContext.max_frames_in_flight][]align(16) u8 = @splat(&.{}),
+/// Per-frame `SkyParams`. Every sky pixel reads them, so the descriptors bind the device copy.
+params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
 
 pub fn init(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !SkyRenderer {
     var self: SkyRenderer = .{
@@ -315,20 +313,16 @@ pub fn init(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.G
         (&pool_size)[0..1],
     );
 
-    const cpu_to_gpu = memory.cpuToGpu();
-    for (&self.param_buffers) |*buf| {
-        buf.* = try cpu_to_gpu.alignedAlloc(u8, .fromByteUnits(16), @sizeOf(SkyParams));
-    }
+    for (&self.params) |*params| params.* = try .init(memory, @sizeOf(SkyParams));
 
     self.updateParamDescriptors();
     return self;
 }
 
 pub fn deinit(self: *SkyRenderer) void {
-    for (&self.param_buffers) |*buf| {
-        if (buf.len == 0) continue;
-        self.memory.cpuToGpu().free(buf.*);
-        buf.* = &.{};
+    for (&self.params) |*params| {
+        params.deinit(self.memory);
+        params.* = .{};
     }
     core.destroyFrameDescriptorResources(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.descriptor_pool, &self.descriptor_sets_per_frame);
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
@@ -337,16 +331,17 @@ pub fn deinit(self: *SkyRenderer) void {
 }
 
 fn updateParamDescriptors(self: *SkyRenderer) void {
-    for (self.param_buffers, self.descriptor_sets_per_frame) |buf, set| {
-        const info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, buf.ptr);
-        const buffer_info: vk.DescriptorBufferInfo = .{ .buffer = info.buffer, .offset = info.offset, .range = @sizeOf(SkyParams) };
+    for (self.params, self.descriptor_sets_per_frame) |params, set| {
+        const buffer_info = params.deviceInfo(self.memory);
         const write = core.bufferWriteDescriptorSet(set, 0, .storage_buffer, &buffer_info);
         self.dev.updateDescriptorSets((&write)[0..1], null);
     }
 }
 
 /// Recreates the pipeline for the current depth format. Called on init and swapchain recreate.
-pub fn createPipelines(self: *SkyRenderer, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
+/// The sky pass has no depth attachment: the opaque pass clears depth itself, so ZCULL starts
+/// from a clear in the pass that tests against it.
+pub fn createPipelines(self: *SkyRenderer, samples: vk.SampleCountFlags) !void {
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
 
     const vert_module = try core.createShaderModule(self.vk_ctx, sky_vert_spv);
@@ -359,7 +354,6 @@ pub fn createPipelines(self: *SkyRenderer, depth_format: vk.Format, samples: vk.
         .frag_module = frag_module,
         .color_formats = &.{self.vk_ctx.swapchain_format},
         .blend_attachments = &.{core.opaque_blend_attachment},
-        .depth_format = depth_format,
         .layout = self.pipeline_layout,
         .samples = samples,
     });
@@ -367,17 +361,20 @@ pub fn createPipelines(self: *SkyRenderer, depth_format: vk.Format, samples: vk.
 
 /// Copies the given params into the current frame's `SkyParams` storage buffer before `record`.
 pub fn uploadParams(self: *SkyRenderer, frame_idx: u32, params: *const SkyParams) void {
-    @memcpy(self.param_buffers[frame_idx][0..@sizeOf(SkyParams)], std.mem.asBytes(params));
+    @memcpy(self.params[frame_idx].host[0..@sizeOf(SkyParams)], std.mem.asBytes(params));
 }
 
-/// Records the sky draw pass into the scene's color and depth targets.
+/// Records the sky into the scene's color target and moves the depth targets into attachment layout for the opaque pass's clear.
 pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordSky" });
     defer zone.end();
     const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "sky" });
     defer gpu_zone.end();
     const cmd_buffer = ctx.cmd_buffer;
-    const first_frame = ctx.frame_sequence == 0;
+    core.memoryBarrier(cmd_buffer, self.dev, .{ .fragment_shader = true }, .{ .shader_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true });
+    self.params[ctx.frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
+    core.memoryBarrier(cmd_buffer, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true });
+    const first_frame = ctx.first_frame;
     const color_old_layout: vk.ImageLayout = if (first_frame) .undefined else .shader_read_only_optimal;
     const depth_old_layout: vk.ImageLayout = if (first_frame) .undefined else .depth_stencil_read_only_optimal;
     // The composite shader reads last frame's color. The depth tests and the transparent
@@ -404,13 +401,14 @@ pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     core.pipelineBarrier(cmd_buffer, self.dev, vk.ImageMemoryBarrier2, pre_barriers[0..barrier_count]);
 
     // A fullscreen triangle with blending disabled writes every pixel, so the color load
-    // is dead. Skip the clear.
-    const color_attachment = if (ctx.msaa) |msaa| core.renderingAttachmentColorResolve(msaa.color.view, ctx.color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
-    const depth_attachment = if (ctx.msaa) |msaa| core.renderingAttachmentDepthResolve(msaa.depth.view, ctx.depth_view, .depth_stencil_attachment_optimal, .clear, 0.0, msaa.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .clear, 0.0);
-    self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, &depth_attachment));
+    // is dead. Skip the clear. With MSAA the final opaque pass resolves, so a resolve here
+    // would read every sample of the screen only to be overwritten.
+    const color_view = if (ctx.msaa) |msaa| msaa.color.view else ctx.color_view;
+    const color_attachment = core.renderingAttachmentColor(color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
+    self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, null));
 
     self.dev.cmdBindPipeline(cmd_buffer, .graphics, self.pipeline);
-    core.setDynamicState(self.dev, cmd_buffer, ctx.extent, .{}, .{ .compare_op = .always, .write = false });
+    core.setDynamicState(self.dev, cmd_buffer, ctx.extent, .{}, null);
 
     const desc_set: vk.DescriptorSet = self.descriptor_sets_per_frame[ctx.frame_idx];
     self.dev.cmdBindDescriptorSets(cmd_buffer, .graphics, self.pipeline_layout, 0, (&desc_set)[0..1], null);
@@ -471,12 +469,11 @@ test "assembleParams ray matches the inverse view-projection" {
             const ref: @Vector(3, f32) = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
             const ref_dir = normalize3(ref);
 
-            const cf = params.camera_front;
-            const cs = params.camera_side;
-            const cu = params.camera_up;
-            var basis: @Vector(3, f32) = .{ cf[0], cf[1], cf[2] };
-            basis += @as(@Vector(3, f32), .{ cs[0], cs[1], cs[2] }) * @as(@Vector(3, f32), @splat(ndc[0] * params.tan_factor));
-            basis -= @as(@Vector(3, f32), .{ cu[0], cu[1], cu[2] }) * @as(@Vector(3, f32), @splat(ndc[1] * params.tan_half));
+            const side: @Vector(3, f32) = params.camera_side[0..3].*;
+            const up: @Vector(3, f32) = params.camera_up[0..3].*;
+            var basis: @Vector(3, f32) = params.camera_front[0..3].*;
+            basis += side * @as(@Vector(3, f32), @splat(ndc[0] * params.tan_factor));
+            basis -= up * @as(@Vector(3, f32), @splat(ndc[1] * params.tan_half));
             const basis_dir = normalize3(basis);
 
             // Vectors are not iterable in a `for` loop, so index the lanes.

@@ -9,10 +9,7 @@ layout(early_fragment_tests) in;
 
 layout(location = 0) out vec4 frag_color;
 
-layout(location = 0) in vec3 frag_pos;
-layout(location = 1) in vec2 in_uv;
-layout(location = 2) perprimitiveEXT flat in uint block_array_layer;
-layout(location = 3) perprimitiveEXT flat in uint side;
+layout(location = 2) perprimitiveEXT flat in uint face_info;
 layout(set = 0, binding = 0) uniform sampler2D textures[];
 
 // How strongly face orientation affects brightness: 1.0 keeps the full directional term.
@@ -23,10 +20,12 @@ const float ambient_max = 0.5;
 
 void main()
 {
+    vec3 frag_pos = viewFragPos(pc.globals.views[pc.view], gl_FragCoord);
+    uint side = faceDirection(face_info);
     vec3 normal = directionInwardNormal(side);
     float sun_day = pc.sun.w;
 
-    frag_color = texture(textures[nonuniformEXT(block_array_layer)], in_uv);
+    frag_color = texture(textures[nonuniformEXT(faceMaterial(face_info))], faceUv(frag_pos, side, pc.view));
     // directionInwardNormal gives inward normals, so Lambert is dot(normal, -sun_dir).
     float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
     // The ambient term stays unshadowed so shadowed areas keep a floor; only direct sun darkens.

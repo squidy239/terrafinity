@@ -26,6 +26,8 @@ pub const GpuProfiler = struct {
     queue: tracy.GpuQueue = undefined,
     frames: [VulkanContext.max_frames_in_flight]FrameState = @splat(.{}),
     enabled: bool = false,
+    /// Zones also emit debug-utils labels, so GPU debuggers such as Nsight show the passes without Tracy.
+    labels: bool = false,
 
     pub fn init(
         dev: DeviceProxy,
@@ -37,6 +39,7 @@ pub const GpuProfiler = struct {
         var self: GpuProfiler = .{
             .dev = dev,
             .vkalloc = vkalloc,
+            .labels = dev.wrapper.dispatch.vkCmdBeginDebugUtilsLabelEXT != null and dev.wrapper.dispatch.vkCmdEndDebugUtilsLabelEXT != null,
         };
         if (!tracy.enabled) return self;
 
@@ -100,11 +103,14 @@ pub const GpuProfiler = struct {
         frame_index: u32,
         comptime location_options: tracy.SourceLocation.InitOptions,
     ) Zone {
-        if (!self.enabled) return .{};
+        if (self.labels) self.dev.cmdBeginDebugUtilsLabelEXT(cmd_buffer, &.{ .p_label_name = location_options.name.?, .color = @splat(0) });
+        const label_only: Zone = .{ .profiler = self, .cmd_buffer = cmd_buffer };
+        if (!self.enabled) return label_only;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
-        std.debug.assert(state.query_count + 2 <= queries_per_frame);
+        // Past the budget a write would land in the next frame's queries, so drop the zone instead.
+        if (state.query_count + 2 > queries_per_frame) return label_only;
         const query_id = queryOffset(frame_index) + state.query_count;
         state.query_count += 2;
 
@@ -172,10 +178,7 @@ pub const GpuProfiler = struct {
         }, (&command_buffer)[0..1]);
         defer dev.freeCommandBuffers(command_pool, (&command_buffer)[0..1]);
 
-        try dev.beginCommandBuffer(command_buffer, &.{
-            .flags = .{ .one_time_submit = true },
-            .p_inheritance_info = null,
-        });
+        try dev.beginCommandBuffer(command_buffer, &.{ .flags = .{ .one_time_submit = true } });
         dev.cmdResetQueryPool(command_buffer, query_pool, 0, query_pool_count);
         dev.cmdWriteTimestamp2(command_buffer, .{ .top_of_pipe = true }, query_pool, bootstrap_query);
         try dev.endCommandBuffer(command_buffer);
@@ -184,16 +187,8 @@ pub const GpuProfiler = struct {
         defer dev.destroyFence(fence, vkalloc);
 
         const submit_info: vk.SubmitInfo2 = .{
-            .flags = .{},
-            .wait_semaphore_info_count = 0,
-            .p_wait_semaphore_infos = null,
             .command_buffer_info_count = 1,
-            .p_command_buffer_infos = (&vk.CommandBufferSubmitInfo{
-                .command_buffer = command_buffer,
-                .device_mask = 0,
-            })[0..1],
-            .signal_semaphore_info_count = 0,
-            .p_signal_semaphore_infos = null,
+            .p_command_buffer_infos = (&vk.CommandBufferSubmitInfo{ .command_buffer = command_buffer, .device_mask = 0 })[0..1],
         };
         try dev.queueSubmit2(queue, (&submit_info)[0..1], fence);
         _ = try dev.waitForFences((&fence)[0..1], .true, std.math.maxInt(u64));
@@ -219,8 +214,9 @@ pub const GpuProfiler = struct {
         active: bool = false,
 
         pub fn end(self: @This()) void {
-            if (!self.active) return;
-            self.profiler.?.endZone(self.cmd_buffer.?, self.query_id);
+            const profiler = self.profiler orelse return;
+            if (self.active) profiler.endZone(self.cmd_buffer.?, self.query_id);
+            if (profiler.labels) profiler.dev.cmdEndDebugUtilsLabelEXT(self.cmd_buffer.?);
         }
     };
 };

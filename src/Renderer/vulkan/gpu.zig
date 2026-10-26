@@ -52,21 +52,14 @@ pub const StagingRing = struct {
         // A pair too large for an empty ring would spin forever in the caller. Fail loudly.
         if (total > self.mapping.len) return error.StagingTooLarge;
 
-        var wraps = false;
+        const wraps = self.head + total > self.mapping.len;
         if (self.entries.items.len > 0) {
             // FIFO retirement keeps entries[0] as the tail while any bytes are live.
             const tail_offset: vk.DeviceSize = @intCast(@intFromPtr(self.entries.items[0].ptr) - @intFromPtr(self.mapping.ptr));
             std.debug.assert(tail_offset <= self.mapping.len);
             // Never wrap into [0, tail), which still holds live bytes mid-transfer.
-            if (self.head <= tail_offset) {
-                if (total > tail_offset - self.head) return null;
-            } else {
-                wraps = self.head + total > self.mapping.len;
-                if (wraps and total > tail_offset) return null;
-                if (wraps) std.debug.assert(total <= tail_offset);
-            }
-        } else {
-            wraps = self.head + total > self.mapping.len;
+            const fits = if (self.head <= tail_offset) total <= tail_offset - self.head else !wraps or total <= tail_offset;
+            if (!fits) return null;
         }
 
         var entry_count: usize = 0;
@@ -143,13 +136,6 @@ const Region = struct {
     length: vk.DeviceSize,
     /// Graphics timeline value by which every reader of this region completed. A reuse must wait for it.
     safe_graphics: u64,
-};
-
-pub const GrowInfo = struct {
-    old_slice: []align(buf_align.toByteUnits()) u8,
-    old_buffer: vk.Buffer,
-    old_buffer_offset: vk.DeviceSize,
-    old_used: vk.DeviceSize,
 };
 
 pub const GpuRegionAllocator = struct {
@@ -271,20 +257,19 @@ pub const GpuRegionAllocator = struct {
 
         // The list stays sorted and merged, so at most one neighbor touches each side.
         var merge_index = insertion_index;
-        if (merge_index > 0 and self.free_regions.items[merge_index - 1].offset + self.free_regions.items[merge_index - 1].length == self.free_regions.items[merge_index].offset) {
-            mergeRegions(&self.free_regions, merge_index - 1);
-            merge_index -= 1;
-        }
-        if (merge_index + 1 < self.free_regions.items.len and self.free_regions.items[merge_index].offset + self.free_regions.items[merge_index].length == self.free_regions.items[merge_index + 1].offset) {
-            mergeRegions(&self.free_regions, merge_index);
-        }
+        if (merge_index > 0 and mergeTouching(&self.free_regions, merge_index - 1)) merge_index -= 1;
+        if (merge_index + 1 < self.free_regions.items.len) _ = mergeTouching(&self.free_regions, merge_index);
     }
 
-    /// Folds `regions.items[index + 1]` into `index` (caller proves adjacency), keeping the later safe-graphics value.
-    fn mergeRegions(regions: *std.ArrayList(Region), index: usize) void {
-        regions.items[index].safe_graphics = @max(regions.items[index].safe_graphics, regions.items[index + 1].safe_graphics);
-        regions.items[index].length += regions.items[index + 1].length;
+    /// Folds `regions.items[index + 1]` into `index` when it starts where `index` ends. The merged region keeps the later safe-graphics value.
+    fn mergeTouching(regions: *std.ArrayList(Region), index: usize) bool {
+        const left = &regions.items[index];
+        const right = regions.items[index + 1];
+        if (left.offset + left.length != right.offset) return false;
+        left.safe_graphics = @max(left.safe_graphics, right.safe_graphics);
+        left.length += right.length;
         _ = regions.orderedRemove(index + 1);
+        return true;
     }
 
     /// The buffer size the next `grow` needs: double the current one.
@@ -296,7 +281,12 @@ pub const GpuRegionAllocator = struct {
 
     /// Swaps in `new_slice` and `buffer`, which the caller allocates outside the locks because device allocation is slow.
     /// Returns null when the new slice does not grow.
-    pub fn grow(self: *GpuRegionAllocator, io: std.Io, new_slice: []align(buf_align.toByteUnits()) u8, buffer: vk.Buffer, buffer_offset: vk.DeviceSize) ?GrowInfo {
+    pub fn grow(self: *GpuRegionAllocator, io: std.Io, new_slice: []align(buf_align.toByteUnits()) u8, buffer: vk.Buffer, buffer_offset: vk.DeviceSize) ?struct {
+        old_slice: []align(buf_align.toByteUnits()) u8,
+        old_buffer: vk.Buffer,
+        old_buffer_offset: vk.DeviceSize,
+        old_used: vk.DeviceSize,
+    } {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -306,12 +296,9 @@ pub const GpuRegionAllocator = struct {
             new_slice.len / (1024 * 1024),
         });
 
-        const old_info: GrowInfo = .{
-            .old_slice = self.buffer_slice,
-            .old_buffer = self.buffer.load(.monotonic),
-            .old_buffer_offset = self.buffer_offset.load(.monotonic),
-            .old_used = self.used.load(.monotonic),
-        };
+        const old_slice = self.buffer_slice;
+        const old_buffer = self.buffer.load(.monotonic);
+        const old_buffer_offset = self.buffer_offset.load(.monotonic);
 
         self.buffer_slice = new_slice;
         // Freed regions stay reusable: the caller copies [0, used), so their offsets hold.
@@ -323,7 +310,7 @@ pub const GpuRegionAllocator = struct {
 
         log.info("grew to {d} MB", .{self.buffer_slice.len / (1024 * 1024)});
 
-        return old_info;
+        return .{ .old_slice = old_slice, .old_buffer = old_buffer, .old_buffer_offset = old_buffer_offset, .old_used = self.used.load(.monotonic) };
     }
 };
 
@@ -414,6 +401,51 @@ pub const GpuMemory = struct {
     }
 };
 
+/// Per-frame data the CPU writes and shaders read: a host-visible slice for the writes and a
+/// device-local copy for the reads, refreshed by `recordUpload`. Shaders must never read `host`,
+/// which lives in system memory, so every read would cross PCIe.
+pub const HostMirror = struct {
+    host: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
+    device: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
+
+    pub fn init(memory: *GpuMemory, len: usize) !HostMirror {
+        const host = try memory.cpuToGpu().alignedAlloc(u8, cull_buffer_alignment, len);
+        errdefer memory.cpuToGpu().free(host);
+        @memset(host, 0);
+        return .{ .host = host, .device = try memory.gpuOnly().alignedAlloc(u8, cull_buffer_alignment, len) };
+    }
+
+    pub fn deinit(self: HostMirror, memory: *GpuMemory) void {
+        if (self.host.len > 0) memory.cpuToGpu().free(self.host);
+        if (self.device.len > 0) memory.gpuOnly().free(self.device);
+    }
+
+    /// Records the host-to-device copy. The caller orders it after earlier reads of `device`
+    /// and before this frame's reads.
+    pub fn recordUpload(self: HostMirror, memory: *GpuMemory, dev: DeviceProxy, cmd: vk.CommandBuffer) void {
+        self.recordPrefixUpload(memory, dev, cmd, self.host.len);
+    }
+
+    /// Like `recordUpload`, but copies only the first `len` bytes, for a frame that wrote no more.
+    pub fn recordPrefixUpload(self: HostMirror, memory: *GpuMemory, dev: DeviceProxy, cmd: vk.CommandBuffer, len: usize) void {
+        std.debug.assert(len <= self.host.len);
+        const src = memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, self.host.ptr);
+        const dst = memory.backing_allocator.getBufferAndOffset(.gpu_only, self.device.ptr);
+        const copy: vk.BufferCopy = .{ .src_offset = src.offset, .dst_offset = dst.offset, .size = len };
+        dev.cmdCopyBuffer(cmd, src.buffer, dst.buffer, (&copy)[0..1]);
+    }
+
+    /// The descriptor of the device copy.
+    pub fn deviceInfo(self: HostMirror, memory: *GpuMemory) vk.DescriptorBufferInfo {
+        const location = memory.backing_allocator.getBufferAndOffset(.gpu_only, self.device.ptr);
+        return .{ .buffer = location.buffer, .offset = location.offset, .range = self.device.len };
+    }
+
+    pub fn deviceAddress(self: HostMirror, memory: *GpuMemory, dev: DeviceProxy) u64 {
+        return memory.deviceAddress(dev, .gpu_only, self.device.ptr);
+    }
+};
+
 pub fn bufferAddress(dev: DeviceProxy, buffer: vk.Buffer) u64 {
     return dev.getBufferDeviceAddress(&.{ .buffer = buffer });
 }
@@ -483,6 +515,9 @@ pub const MeshUploader = struct {
 
     /// Serializes resource acquisition. Every holder outside it is fully provisioned, so flush-and-wait waits on the GPU.
     admission_mutex: std.Io.Mutex = .init,
+    /// Reservations not yet in the submission batch. Their copies target the buffer they were
+    /// reserved in, so a grow waits for zero and flushes before it copies and retires that buffer.
+    open_reservations: std.atomic.Value(u32) = .init(0),
 
     flusher: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, std.Io) anyerror!void } = null,
     /// Monotonic ns of the last transfer-stall log, to throttle repeated warnings.
@@ -563,8 +598,20 @@ pub const MeshUploader = struct {
         for (sizes, &regions) |size, *slot| {
             if (size > 0) slot.* = try self.allocRegion(io, size);
         }
+        // The second region's allocation may have grown the buffer under the first, and a grow keeps offsets.
+        const current = self.region_allocator.binding();
+        for (&regions) |*slot| if (slot.*) |*region| {
+            region.buffer = current.buffer;
+            region.buffer_offset = current.offset;
+        };
 
+        _ = self.open_reservations.fetchAdd(1, .acq_rel);
         return .{ .borrowed = borrowed, .staging = staging, .regions = regions, .sizes = sizes };
+    }
+
+    /// Marks a reservation's upload as appended to the submission batch.
+    pub fn closeReservation(self: *MeshUploader) void {
+        _ = self.open_reservations.fetchSub(1, .acq_rel);
     }
 
     /// Releases a reservation whose upload never reached submission.
@@ -572,14 +619,13 @@ pub const MeshUploader = struct {
         self.cancelStagingSlices(io, reservation.staging);
         self.freeReservedRegions(io, reservation.regions, reservation.sizes);
         self.returnPool(reservation.borrowed.pool);
+        self.closeReservation();
     }
 
     /// Cancels in reverse so each retraction lets the next earlier entry retract too.
     fn cancelStagingSlices(self: *MeshUploader, io: std.Io, staging: [2]?[]u8) void {
-        var reverse_index: usize = staging.len;
-        while (reverse_index > 0) {
-            reverse_index -= 1;
-            if (staging[reverse_index]) |slice| self.staging_ring.cancel(io, slice);
+        inline for (.{ 1, 0 }) |index| {
+            if (staging[index]) |slice| self.staging_ring.cancel(io, slice);
         }
     }
 
@@ -668,6 +714,9 @@ pub const MeshUploader = struct {
         while (true) {
             if (self.region_allocator.allocRegion(io, buffer_size)) |result| return result;
 
+            // The caller holds `admission_mutex`, so no reservation opens meanwhile, and open ones
+            // reach the batch without it. Flushing after they close submits their copies.
+            while (self.open_reservations.load(.acquire) > 0) std.Thread.yield() catch {};
             try self.flush(io);
 
             // Device allocation is slow, so it happens before the queue locks the frame thread needs.
@@ -840,6 +889,7 @@ pub const MeshUploader = struct {
 };
 
 /// Meshlets per task batch: one task workgroup tests a batch with one lane each.
+/// Must equal `batch_meshlets` in meshlet.glsl; the batch word packs count - 1 into 5 bits there.
 pub const batch_meshlets: u32 = 32;
 
 /// One chunk mesh as the culling shaders see it. Mirrors `Instance` in meshlet.glsl.
@@ -887,6 +937,13 @@ pub const View = extern struct {
     /// List index per `Phase`.
     lists: [3]u32,
     _pad: [3]u32 = @splat(0),
+    /// Camera-relative position per unit clip w, affine in the pixel coordinate:
+    /// `(x * ray_x + y * ray_y + ray_origin) / gl_FragCoord.w`. Fragment stages rebuild the
+    /// position this way so the mesh stage outputs only `gl_Position`. The w components hold the
+    /// texture shift along x, y and z (`textureShift`), so no face outputs a uv. Zero for shadow views.
+    ray_x: [4]f32 align(16) = @splat(0),
+    ray_y: [4]f32 align(16) = @splat(0),
+    ray_origin: [4]f32 align(16) = @splat(0),
 
     pub const Flags = packed struct(u32) {
         occlusion: bool,
@@ -905,7 +962,9 @@ pub const ListState = extern struct {
     count: u32 = 0,
     base: u32,
     capacity: u32,
-    _pad: [2]u32 = @splat(0),
+    /// Nonzero when list_finalize.comp capped the dispatch and dropped batches. The per-frame counter reset must zero it.
+    dropped: u32 = 0,
+    _pad: u32 = 0,
 };
 
 /// GPU counters for the debug overlay. Mirrors `Stats` in meshlet.glsl.
@@ -949,8 +1008,8 @@ comptime {
     // Pin every size and field offset against meshlet.glsl. A same-size field reorder keeps @sizeOf valid.
     const mirrors = .{
         .{ Instance, 48, .{ .{ "origin_scale", 0 }, .{ "data_word", 16 }, .{ "meshlet_count", 20 }, .{ "flags", 24 }, .{ "direction_ends", 28 }, .{ "_pad", 40 } } },
-        .{ View, 224, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "_pad", 212 } } },
-        .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "_pad", 24 } } },
+        .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "_pad", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
+        .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
         .{ Globals, 64, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_history", 56 } } },
         .{ PushConstants, 32, .{ .{ "globals", 0 }, .{ "view", 8 }, .{ "phase", 12 }, .{ "sun", 16 } } },
@@ -996,7 +1055,9 @@ comptime {
 }
 
 const FrameResources = struct {
-    globals: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
+    /// `Globals` then `max_views` views. Every workgroup reads them.
+    globals: HostMirror = .{},
+    /// Device address of the globals' device copy.
     globals_address: u64 = 0,
     /// `FrameCounters` then the batch regions: one allocation, since the backing allocator maps only big ones.
     device: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
@@ -1008,9 +1069,20 @@ const FrameResources = struct {
     readback_offset: vk.DeviceSize = 0,
 
     fn free(self: FrameResources, memory: *GpuMemory) void {
-        if (self.globals.len > 0) memory.cpuToGpu().free(self.globals);
+        self.globals.deinit(memory);
         if (self.device.len > 0) memory.gpuOnly().free(self.device);
         if (self.readback.len > 0) memory.cpuToGpu().free(self.readback);
+    }
+};
+
+/// A half-open run of instance slots.
+const SlotRange = struct {
+    begin: u32,
+    end: u32,
+
+    fn merge(self: SlotRange, other: ?SlotRange) SlotRange {
+        const o = other orelse return self;
+        return .{ .begin = @min(self.begin, o.begin), .end = @max(self.end, o.end) };
     }
 };
 
@@ -1021,8 +1093,18 @@ pub const MeshletScene = struct {
     dev: DeviceProxy,
     memory: *GpuMemory,
 
-    instances: []align(cull_buffer_alignment.toByteUnits()) Instance = &.{},
-    instances_address: u64 = 0,
+    /// CPU-side instances. Shaders read `device_instances`, since every cull and
+    /// mesh dispatch reading host memory over PCIe dominated the frame.
+    instances: []Instance = &.{},
+    /// One host-visible upload source per frame slot. The previous frame may still be copying
+    /// from its slot, so the CPU only writes the current slot's staging.
+    instance_staging: [VulkanContext.max_frames_in_flight][]align(cull_buffer_alignment.toByteUnits()) Instance = @splat(&.{}),
+    device_instances: []align(cull_buffer_alignment.toByteUnits()) Instance = &.{},
+    /// Per frame slot, slots written since that slot's last recorded upload.
+    dirty_instances: [VulkanContext.max_frames_in_flight]?SlotRange = @splat(null),
+    /// The last recorded upload and its frame number. A match at the next upload means that
+    /// frame never reached submit, so its range must upload again.
+    recorded_upload: ?struct { range: SlotRange, frame: u64 } = null,
     /// Task batches each slot's mesh needs. Their sum bounds every batch list.
     slot_batches: []u32 = &.{},
     total_batches: u32 = 0,
@@ -1066,24 +1148,41 @@ pub const MeshletScene = struct {
 
     pub fn deinit(self: *MeshletScene) void {
         for (self.frames) |frame| frame.free(self.memory);
-        if (self.instances.len > 0) self.memory.cpuToGpu().free(self.instances);
+        self.allocator.free(self.instances);
+        for (self.instance_staging) |staging| if (staging.len > 0) self.memory.cpuToGpu().free(staging);
+        if (self.device_instances.len > 0) self.memory.gpuOnly().free(self.device_instances);
         if (self.instance_visibility.len > 0) self.memory.gpuOnly().free(self.instance_visibility);
         self.allocator.free(self.slot_batches);
         self.index_pool.deinit(self.allocator);
     }
 
     fn allocInstanceBuffers(self: *MeshletScene, capacity: usize) !void {
-        const instances = try self.memory.cpuToGpu().alignedAlloc(Instance, cull_buffer_alignment, capacity);
-        errdefer self.memory.cpuToGpu().free(instances);
+        const instances = try self.allocator.alloc(Instance, capacity);
+        errdefer self.allocator.free(instances);
+        var staging: [VulkanContext.max_frames_in_flight][]align(cull_buffer_alignment.toByteUnits()) Instance = undefined;
+        var staged: usize = 0;
+        errdefer for (staging[0..staged]) |slice| self.memory.cpuToGpu().free(slice);
+        for (&staging) |*slice| {
+            slice.* = try self.memory.cpuToGpu().alignedAlloc(Instance, cull_buffer_alignment, capacity);
+            staged += 1;
+        }
+        const device_instances = try self.memory.gpuOnly().alignedAlloc(Instance, cull_buffer_alignment, capacity);
+        errdefer self.memory.gpuOnly().free(device_instances);
         const visibility = try self.memory.gpuOnly().alignedAlloc(u32, cull_buffer_alignment, 2 * capacity);
         // Only the tail lacks initialization. The copy below overwrites the prefix wholesale.
         @memset(instances[self.instances.len..], .inactive);
         @memcpy(instances[0..self.instances.len], self.instances);
-        if (self.instances.len > 0) self.memory.cpuToGpu().free(self.instances);
+        self.allocator.free(self.instances);
+        for (self.instance_staging) |slice| if (slice.len > 0) self.memory.cpuToGpu().free(slice);
+        if (self.device_instances.len > 0) self.memory.gpuOnly().free(self.device_instances);
         if (self.instance_visibility.len > 0) self.memory.gpuOnly().free(self.instance_visibility);
 
         self.instances = instances;
-        self.instances_address = self.memory.deviceAddress(self.dev, .cpu_to_gpu, instances.ptr);
+        self.instance_staging = staging;
+        self.device_instances = device_instances;
+        // The fresh device copy holds garbage, so the next upload covers every slot.
+        self.dirty_instances = @splat(.{ .begin = 0, .end = @intCast(capacity) });
+        self.recorded_upload = null;
         self.instance_visibility = visibility;
         const visibility_info = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, visibility.ptr);
         self.instance_visibility_buffer = visibility_info.buffer;
@@ -1101,8 +1200,8 @@ pub const MeshletScene = struct {
     fn allocFrame(self: *MeshletScene, batch_capacity: u32) !FrameResources {
         var frame: FrameResources = .{};
         errdefer frame.free(self.memory);
-        frame.globals = try self.memory.cpuToGpu().alignedAlloc(u8, cull_buffer_alignment, @sizeOf(Globals) + max_views * @sizeOf(View));
-        frame.globals_address = self.memory.deviceAddress(self.dev, .cpu_to_gpu, frame.globals.ptr);
+        frame.globals = try .init(self.memory, @sizeOf(Globals) + max_views * @sizeOf(View));
+        frame.globals_address = frame.globals.deviceAddress(self.memory, self.dev);
         frame.device = try self.memory.gpuOnly().alignedAlloc(u8, cull_buffer_alignment, @sizeOf(FrameCounters) + @as(usize, batch_capacity) * batch_region_count * @sizeOf([2]u32));
         const device_info = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, frame.device.ptr);
         frame.device_buffer = device_info.buffer;
@@ -1138,13 +1237,50 @@ pub const MeshletScene = struct {
             .flags = .{ .transparent = transparent },
             .direction_ends = Instance.packDirectionEnds(mesh.direction_ends),
         };
+        self.markSlotDirty(mesh.gpu_index);
         self.setSlotBatches(mesh.gpu_index, mesh.batchCount());
     }
 
     /// Deactivates a slot without freeing its index (retirement happens later).
     pub fn markInactive(self: *MeshletScene, gpu_index: u32) void {
         self.instances[gpu_index].meshlet_count = 0;
+        self.markSlotDirty(gpu_index);
         self.setSlotBatches(gpu_index, 0);
+    }
+
+    fn markSlotDirty(self: *MeshletScene, gpu_index: u32) void {
+        for (&self.dirty_instances) |*dirty| dirty.* = (SlotRange{ .begin = gpu_index, .end = gpu_index + 1 }).merge(dirty.*);
+    }
+
+    /// Records the copy of this frame's globals and its first `view_count` views into the device
+    /// copy the shaders read. The views past them are unwritten and unread this frame.
+    pub fn recordGlobalsUpload(self: *MeshletScene, cmd: vk.CommandBuffer, frame_idx: u32, view_count: u32) void {
+        std.debug.assert(view_count <= max_views);
+        self.frames[frame_idx].globals.recordPrefixUpload(self.memory, self.dev, cmd, @sizeOf(Globals) + @as(usize, view_count) * @sizeOf(View));
+    }
+
+    /// Records the copy of every slot written since this frame slot's last submitted upload into
+    /// the device instances, staged through the slot's own host buffer. Call it with barriers
+    /// ordering it after the previous frame's reads and before this frame's culls.
+    pub fn recordInstanceUpload(self: *MeshletScene, cmd: vk.CommandBuffer, frame_idx: u32) void {
+        const frame_number = self.vk_ctx.frame_number.load(.acquire);
+        const dirty = &self.dirty_instances[frame_idx];
+        // An unsubmitted frame keeps its number and frame slot, so its range merges back here.
+        if (self.recorded_upload) |upload| {
+            if (upload.frame == frame_number) dirty.* = upload.range.merge(dirty.*);
+        }
+        self.recorded_upload = null;
+        const range = dirty.* orelse return;
+        dirty.* = null;
+        self.recorded_upload = .{ .range = range, .frame = frame_number };
+
+        const staging = self.instance_staging[frame_idx];
+        @memcpy(staging[range.begin..range.end], self.instances[range.begin..range.end]);
+        const src = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, staging.ptr);
+        const dst = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, self.device_instances.ptr);
+        const first: vk.DeviceSize = @as(vk.DeviceSize, range.begin) * @sizeOf(Instance);
+        const copy: vk.BufferCopy = .{ .src_offset = src.offset + first, .dst_offset = dst.offset + first, .size = @as(vk.DeviceSize, range.end - range.begin) * @sizeOf(Instance) };
+        self.dev.cmdCopyBuffer(cmd, src.buffer, dst.buffer, (&copy)[0..1]);
     }
 
     pub fn releaseInstance(self: *MeshletScene, gpu_index: u32) void {
@@ -1198,7 +1334,12 @@ pub const MeshletScene = struct {
         self.slot_batches = try self.allocator.realloc(self.slot_batches, new_capacity);
         @memset(self.slot_batches[old_capacity..], 0);
         try self.index_pool.ensureTotalCapacity(self.allocator, new_capacity);
-        for (old_capacity..new_capacity) |i| self.index_pool.appendAssumeCapacity(@intCast(i));
+        // The pool pops from the end, so push descending to hand out the lowest new index first.
+        var index = new_capacity;
+        while (index > old_capacity) {
+            index -= 1;
+            self.index_pool.appendAssumeCapacity(@intCast(index));
+        }
     }
 
     fn tryShrinkMaxAllocatedIndex(self: *MeshletScene, freed_gpu_index: u32) void {
@@ -1217,7 +1358,7 @@ pub const MeshletScene = struct {
         const device_address = bufferAddress(self.dev, frame.device_buffer) + frame.device_offset;
         const visibility_address = bufferAddress(self.dev, self.instance_visibility_buffer);
         const globals: Globals = .{
-            .instances = self.instances_address,
+            .instances = self.memory.deviceAddress(self.dev, .gpu_only, self.device_instances.ptr),
             .instance_visibility = visibility_address + self.instance_visibility_offset,
             .shadow_history = visibility_address + self.shadowHistoryRange().offset,
             .faces = faces_address,
@@ -1226,13 +1367,13 @@ pub const MeshletScene = struct {
             .stats = device_address + @offsetOf(FrameCounters, "stats"),
             .instance_count = self.max_allocated_index,
         };
-        @memcpy(frame.globals[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
+        @memcpy(frame.globals.host[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }
 
     pub fn writeView(self: *MeshletScene, frame_idx: u32, view_index: u32, view: View) void {
         std.debug.assert(view_index < max_views);
         const offset = @sizeOf(Globals) + @as(usize, view_index) * @sizeOf(View);
-        @memcpy(self.frames[frame_idx].globals[offset..][0..@sizeOf(View)], std.mem.asBytes(&view));
+        @memcpy(self.frames[frame_idx].globals.host[offset..][0..@sizeOf(View)], std.mem.asBytes(&view));
     }
 
     /// Zero counters and every list empty, each pointing at its batch region. The frame's
@@ -1260,6 +1401,10 @@ pub const MeshletScene = struct {
         return self.frames[frame_idx].readback[0];
     }
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}
 
 /// A 1 MiB region allocator over a fake buffer handle, backed by `gpa`.
 fn testRegionAllocator(gpa: std.mem.Allocator) !GpuRegionAllocator {

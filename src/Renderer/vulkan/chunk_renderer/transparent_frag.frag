@@ -14,10 +14,7 @@ layout(location = 0) out vec4 out_accum;
 layout(location = 1) out vec4 out_reveal;
 layout(location = 2) out float out_volume;
 
-layout(location = 0) in vec3 frag_pos;
-layout(location = 1) in vec2 in_uv;
-layout(location = 2) perprimitiveEXT flat in uint block_array_layer;
-layout(location = 3) perprimitiveEXT flat in uint side;
+layout(location = 2) perprimitiveEXT flat in uint face_info;
 layout(set = 0, binding = 0) uniform sampler2D textures[];
 layout(set = 2, binding = 0) uniform sampler2D opaque_depth_texture;
 
@@ -50,8 +47,11 @@ const float sky_dist = 256.0;
 const float sky_dist_max = 2048.0;
 
 void main() {
+    vec3 frag_pos = viewFragPos(pc.globals.views[pc.view], gl_FragCoord);
+    uint block_array_layer = faceMaterial(face_info);
+    uint side = faceDirection(face_info);
     // The texture fetch stays uniform: its implicit derivatives drive mip selection.
-    vec4 unlit_color = texture(textures[nonuniformEXT(block_array_layer)], in_uv);
+    vec4 unlit_color = texture(textures[nonuniformEXT(block_array_layer)], faceUv(frag_pos, side, pc.view));
 
     float fragment_depth = 1.0 / gl_FragCoord.w;
     float bg_depth_raw = texelFetch(opaque_depth_texture, ivec2(gl_FragCoord.xy), 0).r;

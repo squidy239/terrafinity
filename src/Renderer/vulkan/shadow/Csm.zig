@@ -80,8 +80,8 @@ pub const ShadowConfig = struct {
     blur_radius: f32 = 1.0,
     /// Pixelated-shadow cell size in blocks, rounded to a whole number of cells per block; 0 keeps smooth shadows.
     shadow_pixel_size: f32 = 0,
-    /// Outer share of each cascade's radial range over which it cross-fades into the next. Fragments
-    /// in that band filter both cascades, so a wider band costs more.
+    /// Outer share of each cascade's radial range over which it dithers into the next. Each fragment
+    /// in that band filters one of the two cascades, so a wider band costs only the extra lookup.
     cascade_blend: f32 = 0.25,
     /// Fraction of `max_shadow_distance` at which the outermost cascade fades to lit.
     last_cascade_fade: f32 = 0.85,
@@ -208,10 +208,11 @@ pub fn lightDirFromSunDir(sun_dir: Vec3f) Vec3f {
 pub fn clampSunElevation(sun_dir: Vec3f, min_elevation_deg: f32) Vec3f {
     const min_rad = std.math.degreesToRadians(min_elevation_deg);
     const elevation = std.math.asin(std.math.clamp(sun_dir[1], -1.0, 1.0));
-    const horiz_len = @sqrt(sun_dir[0] * sun_dir[0] + sun_dir[2] * sun_dir[2]);
+    const horizontal = sun_dir * Vec3f{ 1.0, 0.0, 1.0 };
+    const horiz_len = @sqrt(dot3f(horizontal, horizontal));
     // At/above the minimum elevation, or straight overhead (degenerate azimuth), leave alone.
     if (elevation >= min_rad or horiz_len < degenerate_horizon_eps) return normalize3f(sun_dir);
-    return @as(Vec3f, @splat(@cos(min_rad))) * Vec3f{ sun_dir[0] / horiz_len, 0.0, sun_dir[2] / horiz_len } + Vec3f{ 0.0, @sin(min_rad), 0.0 };
+    return horizontal * @as(Vec3f, @splat(@cos(min_rad) / horiz_len)) + Vec3f{ 0.0, @sin(min_rad), 0.0 };
 }
 
 /// Lambda-weighted blend between a uniform and a logarithmic ramp.
@@ -358,18 +359,22 @@ pub fn viewProjAtOrigin(box: OrthoBox, view_pos: Vec3d) [16]f32 {
 /// Camera-relative cull planes, in Frustum's inside = normal·p + w >= 0 convention.
 pub fn cullPlanes(box: OrthoBox, view_pos: Vec3d) [6][4]f32 {
     const c: Vec3f = @floatCast(box.center_abs - eyeOrigin(view_pos));
+    const s = box.basis.right;
+    const u = box.basis.up;
     const f = box.basis.forward;
+    const s_c = dot3f(s, c);
+    const u_c = dot3f(u, c);
     const f_c = dot3f(f, c);
-    var planes: [6][4]f32 = undefined;
-    const axes: [2]Vec3f = .{ box.basis.right, box.basis.up };
-    for (axes, 0..) |axis, i| {
-        const a_c = dot3f(axis, c);
-        planes[i * 2] = .{ axis[0], axis[1], axis[2], -a_c + box.radius };
-        planes[i * 2 + 1] = .{ -axis[0], -axis[1], -axis[2], a_c + box.radius };
-    }
-    planes[4] = .{ f[0], f[1], f[2], -f_c - box.near_plane };
-    planes[5] = .{ -f[0], -f[1], -f[2], f_c + box.far_plane };
-    return planes;
+    return .{
+        withW(s, box.radius - s_c),      withW(-s, box.radius + s_c),
+        withW(u, box.radius - u_c),      withW(-u, box.radius + u_c),
+        withW(f, -f_c - box.near_plane), withW(-f, f_c + box.far_plane),
+    };
+}
+
+/// The vector `xyz` with `w` appended, as the GPU's vec4 layout.
+pub fn withW(xyz: Vec3f, w: f32) [4]f32 {
+    return .{ xyz[0], xyz[1], xyz[2], w };
 }
 
 /// One bit per meshlet direction (+x, -x, +y, -y, +z, -z) facing the sun.
@@ -430,8 +435,7 @@ fn mulVec(m: [16]f32, v: [4]f32) [4]f32 {
 }
 
 fn relativeVec(point: Vec3d, view_pos: Vec3d) [4]f32 {
-    const relative: Vec3f = @floatCast(point - eyeOrigin(view_pos));
-    return .{ relative[0], relative[1], relative[2], 1.0 };
+    return withW(@floatCast(point - eyeOrigin(view_pos)), 1.0);
 }
 
 fn testBox() OrthoBox {

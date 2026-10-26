@@ -31,16 +31,22 @@ pub const MaterialGpu = extern struct {
     density: f32,
     fresnel_power: f32,
     min_opacity: f32,
-    // align(16) matches GLSL std430 vec3 slots; without it every block's material reads garbage.
+    // align(16) matches GLSL std430 vec3 slots. Without it, every block's material reads garbage.
     volume_color: [3]f32 align(16),
 };
 
-/// Default material values (matching BlockMaterial's field defaults) used to fill a new
-/// material buffer before the pack's materials.zon overrides individual blocks.
-const default_material_gpu: MaterialGpu = .{ .density = 0.0, .fresnel_power = 5.0, .min_opacity = 0.15, .volume_color = .{ 1.0, 1.0, 1.0 } };
+fn materialGpu(material: BlockMaterial) MaterialGpu {
+    return .{
+        .density = material.density,
+        .fresnel_power = material.fresnel_power,
+        .min_opacity = material.min_opacity,
+        .volume_color = material.volume_color,
+    };
+}
 
 comptime {
-    if (@sizeOf(MaterialGpu) != 32) @compileError("MaterialGpu size mismatch with GLSL std430 layout (expected 32, got " ++ std.fmt.comptimePrint("{}", .{@sizeOf(MaterialGpu)}) ++ ")");
+    // GLSL std430 layout of the material array.
+    std.debug.assert(@sizeOf(MaterialGpu) == 32);
 }
 
 /// GPU-side block material constants loaded from the selected resource pack,
@@ -50,7 +56,12 @@ pub const BlockMaterials = struct {
     vk_ctx: *VulkanContext,
     memory: *gpu.GpuMemory,
 
-    mapped: []MaterialGpu = &.{},
+    /// The materials, indexed by block. Every transparent fragment reads them, so the descriptor
+    /// binds the device copy.
+    materials: gpu.HostMirror = .{},
+    /// The frame number that recorded the one upload, or null before it. A match means that
+    /// frame never reached submit, so the next frame records it again.
+    upload_frame: ?u64 = null,
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
     descriptor_set: vk.DescriptorSet = .null_handle,
@@ -72,9 +83,10 @@ pub const BlockMaterials = struct {
 
         const indexer = std.enums.EnumIndexer(World.Block);
         const count = indexer.count;
-        const slice = try self.memory.cpuToGpu().alloc(MaterialGpu, count);
-        errdefer self.memory.cpuToGpu().free(slice);
-        @memset(slice, default_material_gpu);
+        var materials: gpu.HostMirror = try .init(self.memory, count * @sizeOf(MaterialGpu));
+        errdefer materials.deinit(self.memory);
+        const slice = std.mem.bytesAsSlice(MaterialGpu, materials.host);
+        @memset(slice, materialGpu(.{}));
 
         const zon_file: ?std.Io.File = pack.dir.openFile(io, "materials.zon", .{}) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -89,27 +101,30 @@ pub const BlockMaterials = struct {
 
             inline for (@typeInfo(World.Block).@"enum".field_names) |name| {
                 if (!@field(World.Block, name).isVisible()) continue;
-                const mat = &@field(parsed, name);
-                const material_index = indexer.indexOf(@field(World.Block, name));
-                slice[material_index] = .{
-                    .density = mat.density,
-                    .fresnel_power = mat.fresnel_power,
-                    .min_opacity = mat.min_opacity,
-                    .volume_color = mat.volume_color,
-                };
+                slice[indexer.indexOf(@field(World.Block, name))] = materialGpu(@field(parsed, name));
             }
         } else {
             std.log.warn("No materials.zon found in pack, using defaults for all blocks", .{});
         }
 
-        self.mapped = slice;
-        errdefer self.mapped = &.{};
+        self.materials = materials;
+        errdefer self.materials = .{};
+        self.upload_frame = null;
         try self.createDescriptorResources();
+    }
+
+    /// Records the materials' upload until a frame carrying it is submitted. Call it inside the
+    /// frame-reset transfer section, whose barriers order it before the transparent pass.
+    pub fn recordUpload(self: *BlockMaterials, cmd: vk.CommandBuffer, frame_number: u64) void {
+        if (self.materials.host.len == 0) return;
+        if (self.upload_frame) |recorded| if (recorded != frame_number) return;
+        self.upload_frame = frame_number;
+        self.materials.recordUpload(self.memory, self.dev, cmd);
     }
 
     pub fn deinit(self: *BlockMaterials) void {
         core.destroyIfValid(self.dev, &self.descriptor_pool, &self.vk_ctx.vkalloc);
-        if (self.mapped.len > 0) self.memory.cpuToGpu().free(self.mapped);
+        self.materials.deinit(self.memory);
         core.destroyIfValid(self.dev, &self.descriptor_set_layout, &self.vk_ctx.vkalloc);
     }
 
@@ -138,12 +153,11 @@ pub const BlockMaterials = struct {
             }, (&self.descriptor_set)[0..1]);
         }
 
-        const info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, self.mapped.ptr);
-        const buf_info: vk.DescriptorBufferInfo = .{
-            .buffer = info.buffer,
-            .offset = info.offset,
-            .range = self.mapped.len * @sizeOf(MaterialGpu),
-        };
+        const buf_info = self.materials.deviceInfo(self.memory);
         self.dev.updateDescriptorSets((&core.bufferWriteDescriptorSet(self.descriptor_set, 0, .storage_buffer, &buf_info))[0..1], null);
     }
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}

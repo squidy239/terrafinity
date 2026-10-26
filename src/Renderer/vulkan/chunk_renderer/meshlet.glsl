@@ -7,9 +7,10 @@
 #extension GL_EXT_buffer_reference2 : require
 
 const uint chunk_size = 32u;
-const uint meshlet_max_faces = 32u, meshlet_header_words = 4u;
+// meshlet_max_faces must equal meshlet.max_faces.
+const uint meshlet_max_faces = 16u, meshlet_header_words = 4u;
 // Batches cover at most this many meshlets: one task workgroup each.
-const uint batch_meshlets = 32u;
+const uint batch_meshlets = 32u; // gpu.batch_meshlets
 
 const uint phase_early = 0u, phase_late = 1u, phase_transparent = 2u;
 
@@ -53,6 +54,11 @@ struct View {
     uint pad0;
     uint pad1;
     uint pad2;
+    // Camera-relative position per unit clip w, affine in the pixel coordinate (viewFragPos).
+    // The w components are the x, y, z texture shifts (faceUv).
+    vec4 ray_x;
+    vec4 ray_y;
+    vec4 ray_origin;
 };
 
 // The leading three words are the indirect mesh-task dispatch.
@@ -63,8 +69,9 @@ struct ListState {
     uint count;
     uint base;
     uint capacity;
+    // Nonzero when list_finalize capped the dispatch and dropped batches.
+    uint dropped;
     uint pad0;
-    uint pad1;
 };
 
 struct Stats {
@@ -144,6 +151,35 @@ vec3 directionInwardNormal(uint direction) {
     vec3 normal = vec3(0.0);
     normal[direction >> 1u] = directionPositive(direction) ? -1.0 : 1.0;
     return normal;
+}
+
+// The mesh stage packs each face's material (low 16 bits) and direction into one per-primitive word,
+// since per-primitive and per-vertex outputs bound how many mesh and fragment warps can launch.
+uint packFaceInfo(uint material, uint direction) {
+    return material | (direction << 16u);
+}
+
+uint faceMaterial(uint face_info) {
+    return face_info & 0xFFFFu;
+}
+
+uint faceDirection(uint face_info) {
+    return face_info >> 16u;
+}
+
+// The camera-relative position under a fragment, rebuilt from its pixel and clip w so the mesh
+// stage needs no position output. Pass gl_FragCoord.
+vec3 viewFragPos(View view, vec4 frag_coord) {
+    return (frag_coord.x * view.ray_x.xyz + frag_coord.y * view.ray_y.xyz + view.ray_origin.xyz) / frag_coord.w;
+}
+
+// Texture coordinates run in world blocks along the face's in-plane axes. Face corners sit on whole
+// block coordinates and textures repeat per block, so the camera-relative position plus the view's
+// per-axis shift (the ray w components, `textureShift`) is the uv; faces output none.
+vec2 faceUv(vec3 frag_pos, uint direction, uint view_index) {
+    uvec3 axes = directionAxes(direction);
+    vec3 shift = vec3(pc.globals.views[view_index].ray_x.w, pc.globals.views[view_index].ray_y.w, pc.globals.views[view_index].ray_origin.w);
+    return vec2(frag_pos[axes.y] + shift[axes.y], frag_pos[axes.z] + shift[axes.z]);
 }
 
 uint directionEnd(Instance instance, uint direction) {

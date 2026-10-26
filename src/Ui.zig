@@ -909,11 +909,11 @@ fn drawGeneralSettings(self: *Ui, io: std.Io, options: *Game.Options) void {
     if (self.settingsSection(@src(), "World Streaming", settingsId("streaming"), true)) |section| {
         defer section.deinit();
         drawFields(options, settings_root_id, "streaming.", .{
-            .{ "Minimum Detail Level", "lowest_level", -8, 24 },
-            .{ "Maximum Detail Level", "highest_level", 0, 24 },
+            .{ "Minimum Detail Level", "lowest_level", Config.lowest_level_range.min, Config.lowest_level_range.max },
+            .{ "Maximum Detail Level", "highest_level", Config.highest_level_range.min, Config.highest_level_range.max },
             .{ "Horizontal Render Distance", "render_distance_x", 6, 64 },
             .{ "Vertical Render Distance", "render_distance_y", 6, 64 },
-            .{ "LOD Overlap (chunks)", "lod_overlap", -4, 8 },
+            .{ "LOD Overlap (chunks)", "lod_overlap", Config.lod_overlap_range.min, Config.lod_overlap_range.max },
         });
         settingsInterval("Mesh Unload Interval (ms)", &options.mesh_unload_frequency_ms, settingsId("streaming.mesh_unload_frequency_ms"));
         settingsInterval("Autosave Interval (ms)", &options.save_frequency_ms, settingsId("streaming.save_frequency_ms"));
@@ -1058,8 +1058,8 @@ fn drawRenderSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator, optio
             .{ "Sun Size", "sun_angular_radius", 0, 0.2 },
             .{ "Distant Planet Count", "planet_count", 0, 4 },
             .{ "Star Density", "star_density", 0, 200 },
-            .{ "Minimum Star Brightness", "star_brightness_min", 0, 1 },
-            .{ "Maximum Star Brightness", "star_brightness_max", 0, 1 },
+            .{ "Minimum Star Brightness", "star_brightness_min", Config.star_brightness_range.min, Config.star_brightness_range.max },
+            .{ "Maximum Star Brightness", "star_brightness_max", Config.star_brightness_range.min, Config.star_brightness_range.max },
             .{ "Horizon Transition", "transition_power", 0, 8 },
             .{ "Exposure", "exposure", 0, 4 },
         });

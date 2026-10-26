@@ -8,8 +8,11 @@ const Chunk = @import("../world/Chunk.zig");
 pub const Direction = Chunk.Encoding.FaceRotation;
 pub const direction_count = std.enums.values(Direction).len;
 
-/// Faces per meshlet. A mesh workgroup emits four vertices and two triangles per face.
-pub const max_faces = 32;
+/// Faces per meshlet. A mesh workgroup emits four vertices and two triangles per face. The GPU reserves
+/// output space for a full meshlet per workgroup, so 16 (64 vertices) launches about twice the warps of 32.
+pub const max_faces = 16;
+/// Vertices a full meshlet emits, which bounds the useful mesh workgroup size.
+pub const max_vertices = 4 * max_faces;
 /// Words per header.
 pub const header_words = @sizeOf(Header) / @sizeOf(u32);
 
@@ -54,6 +57,24 @@ pub const Header = extern struct {
 
 comptime {
     if (@sizeOf(Header) != 16) @compileError("Header must stay 16 bytes to match meshlet.glsl");
+}
+
+// meshlet.glsl (`headerInfo`, `boundsRange`, `directionAxes`) and chunk.mesh decode these fields with literal shifts.
+comptime {
+    for ([_][]const u8{ "u", "v", "layer", "u_extent_minus_one", "v_extent_minus_one", "palette_index" }, 0..) |name, i| {
+        if (@bitOffsetOf(Face, name) != i * 5 or @bitSizeOf(@FieldType(Face, name)) != 5) @compileError("Face layout must match chunk.mesh");
+    }
+    for ([_][]const u8{ "min_x", "min_y", "min_z", "max_x", "max_y", "max_z" }, 0..) |name, i| {
+        if (@bitOffsetOf(Bounds, name) != i * 5 or @bitSizeOf(@FieldType(Bounds, name)) != 5) @compileError("Bounds layout must match boundsRange");
+    }
+    if (@bitOffsetOf(Info, "direction") != 0 or @bitSizeOf(Direction) != 3 or
+        @bitOffsetOf(Info, "face_count_minus_one") != 3 or @bitOffsetOf(Info, "palette_count_minus_one") != 8)
+        @compileError("Info layout must match headerInfo");
+    if (max_faces > 32 or max_faces % 2 != 0) @compileError("face and palette counts are 5-bit minus-one fields in the shaders, and the palette packs two per word");
+    // Direction / 2 is the axis and even directions face the positive axis.
+    for (std.enums.values(Direction), 0..) |direction, i| {
+        if (@backingInt(direction) != i) @compileError("Direction values must match directionAxes");
+    }
 }
 
 /// Which chunk axis each face coordinate runs along, as indices into xyz.

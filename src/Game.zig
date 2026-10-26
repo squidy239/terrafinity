@@ -220,16 +220,23 @@ fn TaskFuture(comptime function: anytype) type {
 }
 
 /// A background task the frame starts only after the previous run finishes.
+/// `is_running` clears as soon as `function` returns, so the frame can poll it without awaiting.
 fn BackgroundTask(comptime function: anytype) type {
+    const Args = std.meta.ArgsTuple(@TypeOf(function));
     return struct {
         is_running: std.atomic.Value(bool) = .init(false),
         future: TaskFuture(function) = null,
 
         /// Reaps the finished previous run and starts the next one with `is_running` set.
-        fn start(task: *@This(), io: std.Io, args: std.meta.ArgsTuple(@TypeOf(function))) !void {
+        fn start(task: *@This(), io: std.Io, args: Args) !void {
             if (task.future) |*f| try f.await(io);
             task.is_running.store(true, .seq_cst);
-            task.future = io.concurrent(function, args) catch io.async(function, args);
+            task.future = io.concurrent(run, .{ task, args }) catch io.async(run, .{ task, args });
+        }
+
+        fn run(task: *@This(), args: Args) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
+            defer task.is_running.store(false, .seq_cst);
+            return @call(.auto, function, args);
         }
 
         /// Cancels the task and waits for it. A run that ended because of the cancel is not a fault.
@@ -570,7 +577,6 @@ fn startStreamPass(self: *@This(), io: std.Io, allocator: std.mem.Allocator) !vo
 
 /// The only caller of `streamer.pass`. `stream_task.is_running` keeps passes from overlapping.
 fn streamPass(self: *@This(), io: std.Io, allocator: std.mem.Allocator) Io.Cancelable!void {
-    defer self.stream_task.is_running.store(false, .seq_cst);
     const host: StreamHost = .{ .game = self, .allocator = allocator };
     const unload_interval_ms = self.snapshotOptions(io).mesh_unload_frequency_ms;
     // A canceled pass would drop the completions it took, stranding their loads.
@@ -604,17 +610,14 @@ fn startSave(self: *@This(), io: std.Io, frequency_ms: u64) !void {
 }
 
 fn saveFuture(self: *@This(), io: std.Io) !void {
-    defer self.save_task.is_running.store(false, .seq_cst);
     try self.world.trySaveAll(io);
 }
 
-/// Background entity-drain body: runs every due timer once, then clears the
-/// running flag so the next frame starts it again.
+/// Background entity-drain body: runs every due timer once.
 fn updateEntities(self: *@This(), io: std.Io, allocator: std.mem.Allocator) !void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
-    defer self.drain_task.is_running.store(false, .seq_cst);
     // Cancellation is teardown, not a fault. Every other update error is fatal.
     self.entity_registry.drain(io, allocator, &self.world, EntityRegistry.nowNs(io)) catch |err| if (err != error.Canceled) return err;
 }

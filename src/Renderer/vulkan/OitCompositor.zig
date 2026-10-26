@@ -6,6 +6,7 @@ const DeviceProxy = vk.DeviceProxy;
 
 const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
 const core = @import("core.zig");
+const Csm = @import("shadow/Csm.zig");
 
 const composite_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("comp_vert_spv")));
 const composite_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("comp_frag_spv")));
@@ -128,8 +129,7 @@ pub const OitCompositor = struct {
     /// Day/night light for the volume scatter term. Absorption stays position-independent,
     /// so entry and exit pairs cancel. The sun term enters here.
     pub fn volumeScatterLight(sun_dir: @Vector(3, f32)) f32 {
-        const t = std.math.clamp((sun_dir[1] + 0.1) / 0.35, 0.0, 1.0);
-        const sun_day = t * t * (3.0 - 2.0 * t);
+        const sun_day = Csm.sunDayFromSunDir(sun_dir);
         const sun_up = @max(sun_dir[1], 0);
         return std.math.lerp(scatter_ambient_min, scatter_ambient_max, sun_day) + sun_up * sun_day;
     }
@@ -161,10 +161,10 @@ pub const OitCompositor = struct {
         for (pre_comp_barriers[0..4], read_images) |*barrier, image| {
             barrier.* = core.makeImageBarrier2(image, .color_attachment_optimal, .shader_read_only_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true }, color_aspect);
         }
-        const src_stage, const src_access = switch (ctx.swapchain_old_layout) {
-            .undefined => .{ @as(vk.PipelineStageFlags2, .{ .top_of_pipe = true }), @as(vk.AccessFlags2, .{}) },
-            .present_src_khr => .{ @as(vk.PipelineStageFlags2, .{ .color_attachment_output = true }), @as(vk.AccessFlags2, .{}) },
-            else => .{ @as(vk.PipelineStageFlags2, .{ .all_commands = true }), @as(vk.AccessFlags2, .{ .memory_write = true }) },
+        const src_stage: vk.PipelineStageFlags2, const src_access: vk.AccessFlags2 = switch (ctx.swapchain_old_layout) {
+            .undefined => .{ .{ .top_of_pipe = true }, .{} },
+            .present_src_khr => .{ .{ .color_attachment_output = true }, .{} },
+            else => .{ .{ .all_commands = true }, .{ .memory_write = true } },
         };
         pre_comp_barriers[4] = core.makeImageBarrier2(
             ctx.output_image,
