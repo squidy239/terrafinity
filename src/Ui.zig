@@ -14,6 +14,7 @@ const Game = @import("Game.zig");
 const Key = @import("Key.zig");
 const utils = @import("libs/utils.zig");
 const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
+const RenderOptions = @import("Renderer.zig").RenderOptions;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const generator_loader = @import("world/generator_loader.zig");
@@ -87,8 +88,6 @@ config_path: []const u8,
 /// Owned by the loop thread, which reads it for input and edits it here.
 keymap: *Key.Keymap,
 keymap_path: []const u8,
-/// The binding slot waiting for the next button press, set from the settings page.
-key_capture: ?Key.Slot = null,
 worlds_path: []const u8,
 textures: Textures,
 ui_window: *dvui.Window,
@@ -108,13 +107,10 @@ world_list_dirty: bool = true,
 config_dirty: bool = false,
 /// Recent in-game frame times for the debug overlay's graph.
 frame_times: FrameTimes = .{},
-/// The Texture Pack row's text. It persists between frames and resets when the settings page closes.
-pack_entry: ?[256]u8 = null,
 
 menu_state: struct {
-    /// The full-screen page over the game view. `.settings` carries whether a game is open,
-    /// `.inventory` the picked-up slot.
-    page: union(enum) { game, main, settings: bool, newgame, esc, inventory: ?GridSlot } = .main,
+    /// The full-screen page over the game view. `.inventory` carries the picked-up slot.
+    page: union(enum) { game, main, settings: SettingsPage, newgame, esc, inventory: ?GridSlot } = .main,
     /// Preferences live beside the page so navigation never resets them.
     debug_info: bool = true,
 
@@ -132,13 +128,18 @@ menu_state: struct {
     pub fn inGame(self: @This()) bool {
         return switch (self.page) {
             .main, .newgame => false,
-            .settings => |in_game| in_game,
+            .settings => |settings| settings.in_game,
             else => true,
         };
     }
 
-    /// Opens the escape menu in a game, or closes it or the inventory when one is open.
+    /// Leaves an open settings group for the group list. Otherwise opens the escape menu in a
+    /// game, or closes it or the inventory when one is open.
     pub fn handleEsc(self: *@This()) void {
+        if (self.page == .settings and self.page.settings.group != null) {
+            self.page.settings.group = null;
+            return;
+        }
         if (!self.inGame()) return;
         self.page = switch (self.page) {
             .esc, .inventory => .game,
@@ -278,29 +279,27 @@ fn drawFrame(self: *Ui, io: std.Io, gpa: std.mem.Allocator, frame_time: std.Io.T
         }
 
         const menu = &self.menu_state;
-        if (menu.inGame()) {
-            // Recorded even while the overlay is hidden, so opening it shows recent history.
-            self.frame_times.record(dvui.secondsSinceLastFrame());
-            if (menu.debug_info) self.debugInfo();
-            _ = dvui.label(@src(), "+", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .color_fill = .transparent, .font = .{ .size = 32 } });
-            if (menu.page != .inventory) self.hotbar();
-        }
+        // Recorded even while the HUD is hidden, so opening it shows recent history.
+        if (menu.inGame()) self.frame_times.record(dvui.secondsSinceLastFrame());
         switch (menu.page) {
-            .game => {},
+            // The HUD belongs to play. Under a page its widgets would still take that page's
+            // clicks and wheel, because dvui hands an event to the first widget that matches.
+            .game => {
+                if (menu.debug_info) self.debugInfo();
+                _ = dvui.label(@src(), "+", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .color_fill = .transparent, .font = .{ .size = 32 } });
+                self.hotbar();
+            },
             .inventory => |*held| self.inventoryMenu(held),
             .esc => self.escMenu(),
             .main => self.mainPage(io, gpa) catch |err| showWorldError(frame_time, err),
-            .settings => |in_game| self.settingsMenu(io, gpa, in_game) catch |err| std.log.err("settingsMenu failed: {}", .{err}),
+            .settings => |*settings| self.settingsMenu(io, gpa, settings) catch |err| std.log.err("settingsMenu failed: {}", .{err}),
             .newgame => self.newGameMenu(io, gpa) catch |err| showWorldError(frame_time, err),
         }
         // Only an open game sets the flag, and leaving the game clears it.
         if (menu.terrain_developer_settings) self.drawTerrainDeveloperSettings(io, gpa);
     }
     _ = try self.ui_window.end(.{});
-    if (self.menu_state.page == .settings) return;
-    self.key_capture = null;
-    self.pack_entry = null;
-    if (!self.config_dirty) return;
+    if (self.menu_state.page == .settings or !self.config_dirty) return;
     self.config_dirty = false;
     try self.config.save(io, self.config_path, self.config_lock);
 }
@@ -405,7 +404,7 @@ fn escMenu(self: *Ui) void {
     }
 
     if (dvui.button(@src(), "Settings", .{}, button_options)) {
-        self.menu_state.page = .{ .settings = true };
+        self.menu_state.page = .{ .settings = .{ .in_game = true } };
         return;
     }
 
@@ -472,10 +471,7 @@ const debug_panel_style: dvui.Options = .{
 
 fn debugInfo(self: *Ui) void {
     var fmt_buffer: [16000]u8 = undefined;
-    const box = dvui.box(@src(), .{}, .{
-        .gravity_x = 0.0,
-        .gravity_y = 0.0,
-    });
+    const box = dvui.box(@src(), .{}, .{});
     defer box.deinit();
     const text = dvui.textLayout(@src(), .{}, debug_panel_style.override(.{
         .padding = .{ .w = 32, .h = 32 },
@@ -537,22 +533,66 @@ fn debugInfo(self: *Ui) void {
     self.frame_times.draw();
 }
 
-fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, in_game: bool) !void {
+/// The settings page: a list of group buttons, or the open group's settings. Leaving the page
+/// drops its edit state.
+const SettingsPage = struct {
+    in_game: bool,
+    group: ?SettingsGroup = null,
+    /// The binding slot that waits for the next button press.
+    key_capture: ?Key.Slot = null,
+    /// The Texture Pack row's text, kept between frames.
+    pack_entry: ?[256]u8 = null,
+};
+
+const SettingsGroup = enum {
+    controls,
+    key_bindings,
+    player,
+    rendering,
+    sky,
+    shadows,
+    screenshots,
+    world_streaming,
+    storage,
+    tools,
+    admin,
+
+    fn title(group: SettingsGroup) []const u8 {
+        return switch (group) {
+            inline else => |tag| comptime itemName(@tagName(tag)),
+        };
+    }
+};
+
+/// The group list's headings and their buttons, in page order.
+const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
+    .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player } },
+    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .shadows, .screenshots } },
+    .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
+};
+
+fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, settings: *SettingsPage) !void {
     const page = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .both });
     defer page.deinit();
 
-    if (!in_game) self.sidebar();
-    const settings = dvui.scrollArea(@src(), .{ .vertical_bar = .auto }, .{
+    if (!settings.in_game) {
+        self.sidebar();
+        // A sidebar click replaces the page that `settings` points into.
+        if (self.menu_state.page != .settings) return;
+    }
+    // A scroll area per group, so every group opens scrolled to its top.
+    const scroll = dvui.scrollArea(@src(), .{ .vertical_bar = .auto }, .{
         .expand = .both,
         .background = true,
         .color_fill = solid(48, 77, 84, 225),
+        .id_extra = if (settings.group) |group| @backingInt(group) + 1 else 0,
     });
-    defer settings.deinit();
+    defer scroll.deinit();
 
     const content = pageContent(0);
     defer content.deinit();
 
-    if (in_game) {
+    if (settings.in_game and settings.group == null) {
         const game_mode_row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .gravity_x = 0.5, .padding = .{ .y = 4, .h = 4 } });
         defer game_mode_row.deinit();
         dvui.labelNoFmt(@src(), "Game Mode", .{}, .{ .gravity_y = 0.5, .padding = .{ .x = 8, .w = 8 } });
@@ -569,34 +609,49 @@ fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, in_game: bo
     const first_config = self.config.*;
     self.config_lock.unlock(io);
 
-    const first_render = &first_config.game_config.render_options;
     var working_config = first_config;
     const options = &working_config.game_config;
-    options.render_options.selected_pack = try allocator.dupe(u8, first_render.selected_pack);
+    options.render_options.selected_pack = try allocator.dupe(u8, first_config.game_config.render_options.selected_pack);
 
-    dvui.labelNoFmt(@src(), "Settings", .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
-    drawGeneralSettings(self, io, options);
-    drawRenderSettings(self, io, allocator, options);
+    if (settings.group) |group| {
+        // The group draws once more after a Back click, so the click applies at the end.
+        const back = dvui.button(@src(), "< Back", .{}, .{ .margin = .{ .y = 8 } });
+        defer if (back) {
+            settings.group = null;
+        };
+        dvui.labelNoFmt(@src(), group.title(), .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
+        const box = configBox(@src(), @backingInt(group), solid(24, 40, 28, 255), .{ .x = 16, .w = 16, .y = 8, .h = 8 });
+        defer box.deinit();
+        self.drawSettingsGroup(io, allocator, options, settings);
+    } else {
+        dvui.labelNoFmt(@src(), "Settings", .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
+        settingsGroupList(settings);
+    }
+    try self.commitSettings(io, allocator, first_config, &working_config);
+}
 
+/// Stores the edited copy of `first_config` and takes ownership of its pack name.
+fn commitSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator, first_config: Config, working_config: *Config) !void {
     working_config.normalize();
+    const first_render = &first_config.game_config.render_options;
+    const render = &working_config.game_config.render_options;
 
     // eql matches slices by pointer, so share the pack slice and compare its content separately.
-    var working_no_pack = working_config;
+    var working_no_pack = working_config.*;
     working_no_pack.game_config.render_options.selected_pack = first_render.selected_pack;
-    const config_changed = !std.meta.eql(first_config, working_no_pack) or !std.mem.eql(u8, first_render.selected_pack, options.render_options.selected_pack);
-    const swapchain_changed = first_render.present_mode != options.render_options.present_mode or
-        first_render.anti_aliasing != options.render_options.anti_aliasing;
+    const config_changed = !std.meta.eql(first_config, working_no_pack) or !std.mem.eql(u8, first_render.selected_pack, render.selected_pack);
     if (config_changed) {
         // The working pack moves into config below. Free it if the lock path exits early.
-        errdefer allocator.free(options.render_options.selected_pack);
+        errdefer allocator.free(render.selected_pack);
         try self.config_lock.lock(io);
         allocator.free(self.config.game_config.render_options.selected_pack);
-        self.config.* = working_config;
+        self.config.* = working_config.*;
         self.config_lock.unlock(io);
-    } else allocator.free(options.render_options.selected_pack);
+    } else allocator.free(render.selected_pack);
 
-    if (swapchain_changed) self.vk_ctx.requestSwapchainRecreate();
-
+    if (first_render.present_mode != render.present_mode or first_render.anti_aliasing != render.anti_aliasing) {
+        self.vk_ctx.requestSwapchainRecreate();
+    }
     self.config_dirty = self.config_dirty or config_changed;
 }
 
@@ -635,8 +690,17 @@ fn configBox(src: std.lang.SourceLocation, id: usize, color_fill: dvui.ColorOrGr
     });
 }
 
-fn settingsSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8, id: usize, default_open: bool) ?*dvui.BoxWidget {
-    return self.collapsibleSection(src, label, id, default_open, 8);
+/// Draws a button per settings group under its category heading. A click opens that group.
+/// Admin edits the open world, so it lists only in a game.
+fn settingsGroupList(settings: *SettingsPage) void {
+    for (settings_categories) |category| {
+        settingsSubheading(category.title, settingsId(category.title));
+        for (category.groups) |candidate| {
+            if (candidate == .admin and !settings.in_game) continue;
+            const style = section_header_style.override(.{ .expand = .horizontal, .id_extra = @backingInt(candidate) });
+            if (dvui.button(@src(), candidate.title(), .{}, style)) settings.group = candidate;
+        }
+    }
 }
 
 /// Draws a toggle header and returns the open section's box, or null when collapsed.
@@ -650,17 +714,6 @@ fn configSliderInt(name: []const u8, value: anytype, spec: generator_api.Spec, m
     if (!configSlider(name, &float_value, spec, min, max, id)) return;
     if (@typeInfo(@TypeOf(value.*)).int.signedness == .unsigned and float_value < 0) return;
     value.* = @intFromFloat(float_value);
-}
-
-fn settingsInterval(name: []const u8, value: *u64, id: usize) void {
-    configTextNumber(u64, name, value, id);
-    value.* = @max(value.*, 1);
-}
-
-fn settingsCheckbox(label: []const u8, value: *bool, id: usize) void {
-    const row = configRow(label, id);
-    defer row.deinit();
-    _ = dvui.checkbox(@src(), value, "", .{ .id_extra = configId(id, "value") });
 }
 
 fn settingsEnum(label: []const u8, comptime T: type, value: *T, id: usize) void {
@@ -680,56 +733,110 @@ fn settingsSubheading(label: []const u8, id: usize) void {
     });
 }
 
-fn settingsComponents(label: []const u8, names: []const []const u8, values: []f32, min: f64, max: f64, id: usize) void {
-    for (values, names) |*value, name| {
-        var label_buffer: [96]u8 = undefined;
-        const component_label = std.mem.print(&label_buffer, "{s} {s}", .{ label, name }) catch unreachable;
-        _ = configSlider(component_label, value, .{}, min, max, configId(id, name));
+/// Slider rows `.{ label, field, min, max }`, for continuous amounts the user judges by
+/// dragging: sensitivities, strengths, and 0..1 blends.
+fn settingsSliders(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
+    inline for (rows) |row| {
+        _ = configSlider(row[0], &@field(target, row[1]), .{}, row[2], row[3], configId(parent_id, prefix ++ row[1]));
     }
 }
 
-fn settingsColor(label: []const u8, color: *[4]f32, id: usize) void {
-    settingsComponents(label, &.{ "Red", "Green", "Blue", "Alpha" }, color, 0, 1, id);
+/// Typed number rows `.{ label, field, min, max }` with a null bound left open. Text entry
+/// beats a slider for counts, sizes, and wide or large-magnitude ranges, where an exact value
+/// matters and a slider cannot reach it.
+fn settingsNumbers(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
+    inline for (rows) |row| {
+        const value = &@field(target, row[1]);
+        settingsNumber(@TypeOf(value.*), row[0], value, row[2], row[3], configId(parent_id, prefix ++ row[1]));
+    }
+}
+
+/// Numeric text field that writes `value` only while the text parses within the bounds.
+fn settingsNumber(comptime T: type, name: []const u8, value: *T, min: ?T, max: ?T, id: usize) void {
+    const row = configRow(name, id);
+    defer row.deinit();
+    // Finite float bounds reject overflowing input such as "1e99".
+    const bounded_min: ?T = min orelse if (@typeInfo(T) == .float) -std.math.floatMax(T) else null;
+    const bounded_max: ?T = max orelse if (@typeInfo(T) == .float) std.math.floatMax(T) else null;
+    _ = dvui.textEntryNumber(@src(), T, .{
+        .value = value,
+        .placeholder = name,
+        .min = bounded_min,
+        .max = bounded_max,
+    }, .{ .id_extra = id, .expand = .horizontal });
+}
+
+/// Checkbox rows `.{ label, field }`.
+fn settingsToggles(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
+    inline for (rows) |row| {
+        const id = configId(parent_id, prefix ++ row[1]);
+        const checkbox_row = configRow(row[0], id);
+        defer checkbox_row.deinit();
+        _ = dvui.checkbox(@src(), &@field(target, row[1]), "", .{ .id_extra = configId(id, "value") });
+    }
+}
+
+/// Dropdown rows `.{ label, field }`.
+fn settingsEnums(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
+    inline for (rows) |row| {
+        const value = &@field(target, row[1]);
+        settingsEnum(row[0], @TypeOf(value.*), value, configId(parent_id, prefix ++ row[1]));
+    }
+}
+
+/// Hex color rows `.{ label, field }` over `[4]f32` colors.
+fn settingsColors(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
+    inline for (rows) |row| settingsColor(row[0], &@field(target, row[1]), configId(parent_id, prefix ++ row[1]));
+}
+
+/// Edits a color as one hex code. The sky writes these colors straight to a UNORM target, so a
+/// byte per channel is all that reaches the screen. Alpha stays untouched: the shaders read `.xyz`.
+fn settingsColor(name: []const u8, color: *[4]f32, id: usize) void {
+    const row = configRow(name, id);
+    defer row.deinit();
+    var hex_value: dvui.Color = .{
+        .r = colorByte(color[0]),
+        .g = colorByte(color[1]),
+        .b = colorByte(color[2]),
+    };
+    const result = dvui.textEntryColor(@src(), .{ .value = &hex_value, .allow_alpha = false }, .{
+        .id_extra = id,
+        .expand = .horizontal,
+    });
+    if (!result.changed) return;
+    const bytes: [3]u8 = .{ hex_value.r, hex_value.g, hex_value.b };
+    for (color[0..3], bytes) |*channel, byte| channel.* = @as(f32, @floatFromInt(byte)) / 255;
+}
+
+/// One 0..1 color channel as the byte the hex field shows.
+fn colorByte(channel: f32) u8 {
+    return @intFromFloat(@round(std.math.clamp(channel, 0, 1) * 255));
 }
 
 fn settingsVector(label: []const u8, vector: *[4]f32, id: usize) void {
-    settingsComponents(label, &.{ "X", "Y", "Z" }, vector[0..3], -1, 1, id);
-}
-
-/// Draws one widget per `.{ label, field }` row, picked by the field's type. Number rows
-/// add `min, max`. Each row's id is `configId(parent_id, prefix ++ field)`.
-fn drawFields(target: anytype, parent_id: usize, comptime prefix: []const u8, comptime rows: anytype) void {
-    inline for (rows) |row| {
-        const value = &@field(target, row[1]);
-        const id = configId(parent_id, prefix ++ row[1]);
-        switch (@typeInfo(@TypeOf(value.*))) {
-            .float => _ = configSlider(row[0], value, .{}, row[2], row[3], id),
-            .int => configSliderInt(row[0], value, .{}, row[2], row[3], id),
-            .bool => settingsCheckbox(row[0], value, id),
-            .@"enum" => settingsEnum(row[0], @TypeOf(value.*), value, id),
-            .array => settingsColor(row[0], value, id),
-            else => @compileError("no settings widget for field " ++ row[1]),
-        }
+    const axis_names: [3][]const u8 = .{ "X", "Y", "Z" };
+    for (vector[0..3], axis_names) |*value, name| {
+        var label_buffer: [96]u8 = undefined;
+        const component_label = std.mem.print(&label_buffer, "{s} {s}", .{ label, name }) catch unreachable;
+        settingsNumber(f32, component_label, value, -1, 1, configId(id, name));
     }
 }
 
 fn drawAdvancedSkySettings(sky: *SkyConfig, root_id: usize) void {
     settingsSubheading("Sky Colors", configId(root_id, "colors"));
-    drawFields(sky, root_id, "", .{
-        .{ "Sun Color", "sun_color" },
-        .{ "Sun Glow Color", "sun_glow_color" },
-        .{ "Moon Color", "moon_color" },
-        .{ "Zenith Color", "zenith_color" },
-        .{ "Horizon Color", "horizon_color" },
-        .{ "Ground Color", "ground_color" },
-        .{ "Sun Scattering Color", "sun_scatter" },
+    settingsColors(sky, root_id, "", .{
+        .{ "Sun", "sun_color" },
+        .{ "Sun Glow", "sun_glow_color" },
+        .{ "Moon", "moon_color" },
+        .{ "Zenith", "zenith_color" },
+        .{ "Horizon", "horizon_color" },
+        .{ "Ground", "ground_color" },
+        .{ "Sun Scattering", "sun_scatter" },
     });
 
     settingsSubheading("Moon", configId(root_id, "moon"));
-    drawFields(sky, root_id, "", .{
-        .{ "Moon Size", "moon_angular_radius", 0, 0.2 },
-        .{ "Moon Phase", "moon_phase", 0, 1 },
-    });
+    settingsNumbers(sky, root_id, "", .{.{ "Size (radians)", "moon_angular_radius", 0, 0.2 }});
+    settingsSliders(sky, root_id, "", .{.{ "Phase", "moon_phase", 0, 1 }});
 
     settingsSubheading("Distant Planets", configId(root_id, "planets"));
     for (&sky.planet_dirs, &sky.planet_colors, &sky.planet_radii, 0..) |*direction, *color, *radius, i| {
@@ -739,57 +846,45 @@ fn drawAdvancedSkySettings(sky: *SkyConfig, root_id: usize) void {
         settingsSubheading(label, planet_id);
         settingsVector("Direction", direction, configId(planet_id, "direction"));
         settingsColor("Color", color, configId(planet_id, "color"));
-        _ = configSlider("Size", radius, .{}, 0, 0.2, configId(planet_id, "radius"));
+        settingsNumber(f32, "Size (radians)", radius, 0, 0.2, configId(planet_id, "radius"));
     }
 
     settingsSubheading("Star Field", configId(root_id, "stars"));
-    drawFields(sky, root_id, "", .{.{ "Star Pattern Seed", "star_seed", 0, 1000 }});
+    settingsNumbers(sky, root_id, "", .{.{ "Star Pattern Seed", "star_seed", 0, null }});
 }
 
 fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
     settingsSubheading("Cascade Distribution", configId(root_id, "distribution"));
-    drawFields(shadow, root_id, "", .{
-        .{ "Depth Format", "depth_format" },
-        .{ "Distribution Balance", "pssm_lambda", 0, 1 },
-        .{ "Nearest Cascade Radius", "min_split_radius", 1, 1000 },
-    });
+    settingsEnums(shadow, root_id, "", .{.{ "Depth Format", "depth_format" }});
+    settingsSliders(shadow, root_id, "", .{.{ "Distribution Balance", "pssm_lambda", 0, 1 }});
+    settingsNumbers(shadow, root_id, "", .{.{ "Nearest Cascade Radius (blocks)", "min_split_radius", 1, 1000 }});
 
     settingsSubheading("Tile Cache", configId(root_id, "tiles"));
-    drawFields(shadow, root_id, "", .{
-        .{ "Tile Size (texels)", "shadow_tile_size", Csm.min_tile_size, 2048 },
-        .{ "Redraw Budget (ms)", "shadow_budget_ms", Csm.min_budget_ms, 16 },
-    });
+    settingsNumbers(shadow, root_id, "", .{.{ "Tile Size (texels)", "shadow_tile_size", Csm.min_tile_size, 2048 }});
 
     settingsSubheading("Sun Tracking", configId(root_id, "relatch"));
-    drawFields(shadow, root_id, "", .{
-        .{ "Relatch Distribution", "relatch_lambda", 0, 1 },
-        .{ "Nearest Relatch (frames)", "relatch_min_frames", 1, 4096 },
-        .{ "Farthest Relatch (frames)", "relatch_max_frames", 1, 16384 },
-        .{ "Min Sun Movement (texels)", "light_step_texels", 0, 16 },
-    });
-
-    settingsSubheading("Shadow Filtering", configId(root_id, "filtering"));
-    drawFields(shadow, root_id, "", .{
-        .{ "Cascade Blend", "cascade_blend", 0, 1 },
-        .{ "Outer Fade", "last_cascade_fade", 0, 1 },
-        .{ "Blur Radius (blocks)", "blur_radius", 0, 32 },
-        .{ "Pixelation (blocks)", "shadow_pixel_size", 0, 1 },
-        .{ "Normal Bias", "normal_bias_scale", 0, 16 },
+    settingsSliders(shadow, root_id, "", .{.{ "Relatch Distribution", "relatch_lambda", 0, 1 }});
+    settingsNumbers(shadow, root_id, "", .{
+        .{ "Nearest Relatch (frames)", "relatch_min_frames", 1, null },
+        .{ "Farthest Relatch (frames)", "relatch_max_frames", 1, null },
+        .{ "Min Sun Movement (texels)", "light_step_texels", 0, null },
     });
 
     settingsSubheading("Shadow Bias", configId(root_id, "bias"));
-    drawFields(shadow, root_id, "", .{
+    settingsNumbers(shadow, root_id, "", .{
         .{ "Constant Bias", "depth_bias_constant", -16, 16 },
         .{ "Slope Bias", "depth_bias_slope", -16, 16 },
         .{ "Bias Clamp", "depth_bias_clamp", 0, 16 },
+        .{ "Normal Bias", "normal_bias_scale", 0, 16 },
     });
 
-    settingsSubheading("Advanced Limits", configId(root_id, "limits"));
-    drawFields(shadow, root_id, "", .{
+    settingsSubheading("Limits", configId(root_id, "limits"));
+    settingsNumbers(shadow, root_id, "", .{
         .{ "Minimum Sun Elevation (degrees)", "min_sun_elevation_deg", 0, 45 },
-        .{ "Maximum Depth Range", "max_depth_range", 1, 131072 },
+        .{ "Maximum Depth Range (blocks)", "max_depth_range", 1, 131072 },
         .{ "Minimum Chunk Size (texels)", "min_chunk_texels", 0, 16 },
     });
+    settingsToggles(shadow, root_id, "", .{.{ "Debug Cascade Colors", "debug_cascade_colors" }});
 }
 
 fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator) void {
@@ -864,84 +959,21 @@ fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Alloca
     }
 }
 
-fn drawGeneralSettings(self: *Ui, io: std.Io, options: *Game.Options) void {
-    if (self.settingsSection(@src(), "Controls", settingsId("controls"), true)) |section| {
-        defer section.deinit();
-        drawFields(options, settings_root_id, "controls.", .{
-            .{ "Mouse Sensitivity", "mouse_sensitivity", 0, 5 },
-            .{ "Scroll Sensitivity", "scroll_sensitivity", 0, 5 },
-        });
-    }
-
-    if (self.settingsSection(@src(), "Key Bindings", settingsId("keymap"), false)) |section| {
-        defer section.deinit();
-        self.drawKeyBindings(io);
-    }
-
-    if (self.settingsSection(@src(), "Player", settingsId("player"), true)) |section| {
-        defer section.deinit();
-        _ = configSlider("Width (blocks)", &options.player_width, .{}, 0.2, 8, settingsId("player.width"));
-        _ = configSlider("Height (blocks)", &options.player_height, .{}, 1, 16, settingsId("player.height"));
-        drawFields(options, settings_root_id, "player.", .{
-            .{ "Step Height (blocks)", "step_height", 0, 4 },
-            .{ "Step Climb Speed (blocks/s)", "step_climb_speed", 1, 64 },
-            .{ "Jump Height (blocks)", "jump_height", 0, 8 },
-            .{ "Movement Speed (blocks/s)", "move_speed", 0, 64 },
-            .{ "Sprint Multiplier", "sprint_multiplier", 1, 3 },
-        });
-    }
-
-    if (self.settingsSection(@src(), "Admin", settingsId("admin"), false)) |section| {
-        defer section.deinit();
-        dvui.labelNoFmt(@src(), "Shrinking a grid deletes the items that no longer fit.", .{}, .{ .font = .{ .size = 16 }, .color_text = .red, .padding = .{ .x = 8, .w = 8 } });
-        drawFields(options, settings_root_id, "admin.", .{
-            // Wider hotbars would have columns no number key selects.
-            .{ "Hotbar Width", "hotbar_width", 1, Key.hotbar_slot_count },
-            .{ "Hotbar Height", "hotbar_height", 1, 8 },
-            .{ "Inventory Width", "inventory_width", 1, 16 },
-            .{ "Inventory Height", "inventory_height", 1, 8 },
-        });
-        if (self.menu_state.inGame() and dvui.button(@src(), "Terrain Developer Settings", .{}, .{ .margin = .{ .y = 8 } })) {
-            self.menu_state.terrain_developer_settings = true;
-        }
-    }
-
-    if (self.settingsSection(@src(), "World Streaming", settingsId("streaming"), true)) |section| {
-        defer section.deinit();
-        drawFields(options, settings_root_id, "streaming.", .{
-            .{ "Minimum Detail Level", "lowest_level", Config.lowest_level_range.min, Config.lowest_level_range.max },
-            .{ "Maximum Detail Level", "highest_level", Config.highest_level_range.min, Config.highest_level_range.max },
-            .{ "Horizontal Render Distance", "render_distance_x", 6, 64 },
-            .{ "Vertical Render Distance", "render_distance_y", 6, 64 },
-            .{ "LOD Overlap (chunks)", "lod_overlap", Config.lod_overlap_range.min, Config.lod_overlap_range.max },
-        });
-        settingsInterval("Mesh Unload Interval (ms)", &options.mesh_unload_frequency_ms, settingsId("streaming.mesh_unload_frequency_ms"));
-        settingsInterval("Autosave Interval (ms)", &options.save_frequency_ms, settingsId("streaming.save_frequency_ms"));
-    }
-
-    if (self.settingsSection(@src(), "Storage and Tools", settingsId("storage"), false)) |section| {
-        defer section.deinit();
-        configTextNumber(u64, "Terrain Height Cache (bytes)", &options.terrain_height_cache_bytes, settingsId("storage.terrain_height_cache_bytes"));
-        configTextNumber(u64, "Chunk Cache (bytes)", &options.chunk_cache_bytes, settingsId("storage.chunk_cache_bytes"));
-        configTextNumber(u64, "Grid Cache (bytes)", &options.grid_cache_bytes, settingsId("storage.grid_cache_bytes"));
-        configTextNumber(u64, "Entity Cache (bytes)", &options.entity_cache_bytes, settingsId("storage.entity_cache_bytes"));
-        drawFields(options, settings_root_id, "storage.", .{
-            .{ "Sphere Size (blocks)", "sphere_size", 1, 512 },
-            .{ "Sphere Block", "sphere_block" },
-            .{ "Save Mode", "save_mode" },
-        });
-    }
-}
-
 /// Binds `button` to the slot waiting for a press, or cancels the wait on Escape.
 /// Returns true when the editor uses the press.
 pub fn captureButton(self: *Ui, io: std.Io, button: wio.Button) bool {
-    const slot = self.key_capture orelse return false;
-    self.key_capture = null;
+    const capture = self.keyCapture() orelse return false;
+    const slot = capture.* orelse return false;
+    capture.* = null;
     if (button == .escape) return true;
     self.keymap.binding(slot.action).slot(slot.which).* = button;
     self.saveKeymap(io);
     return true;
+}
+
+/// The settings page's binding slot that waits for a press, or null on other pages.
+pub fn keyCapture(self: *Ui) ?*?Key.Slot {
+    return if (self.menu_state.page == .settings) &self.menu_state.page.settings.key_capture else null;
 }
 
 fn saveKeymap(self: *Ui, io: std.Io) void {
@@ -1020,91 +1052,198 @@ fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?wio.Button, uses: *const But
     const column = dvui.box(@src(), .{ .dir = .horizontal }, .{ .id_extra = id, .min_size_content = .width(binding_column_width), .gravity_y = 0.5 });
     defer column.deinit();
     var name_buffer: [64]u8 = undefined;
-    const text = if (std.meta.eql(self.key_capture, slot)) "Press a key..." else if (button.*) |bound| titleCase(@tagName(bound), &name_buffer) else "Unbound";
+    // Binding slots only draw on the settings page.
+    const capture = self.keyCapture().?;
+    const text = if (std.meta.eql(capture.*, slot)) "Press a key..." else if (button.*) |bound| titleCase(@tagName(bound), &name_buffer) else "Unbound";
     const conflict = if (button.*) |bound| uses.get(bound) > 1 else false;
     if (dvui.button(@src(), text, .{}, .{
         .id_extra = id,
         .expand = .horizontal,
         .gravity_y = 0.5,
         .color_fill = if (conflict) .red else null,
-    })) self.key_capture = slot;
+    })) capture.* = slot;
     if (!dvui.button(@src(), "x", .{}, .{ .id_extra = configId(id, "clear"), .gravity_y = 0.5 })) return false;
     button.* = null;
     return true;
 }
 
-fn drawRenderSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator, options: *Game.Options) void {
+fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, options: *Game.Options, settings: *SettingsPage) void {
     const render_options = &options.render_options;
-    if (self.settingsSection(@src(), "Rendering", settingsId("rendering"), true)) |section| {
-        defer section.deinit();
-        drawFields(render_options, settings_root_id, "rendering.", .{.{ "Field of View", "fov", 30, 150 }});
-        configTextNumber(f32, "Day/Night Cycle Length (seconds)", &render_options.day_length_sec, settingsId("rendering.day_length_sec"));
-        drawFields(render_options, settings_root_id, "rendering.", .{
-            .{ "Presentation Mode", "present_mode" },
-            .{ "Anti Aliasing", "anti_aliasing" },
-        });
-        self.texturePackField(io, allocator, &render_options.selected_pack);
-        drawFields(render_options, settings_root_id, "rendering.", .{
-            .{ "See Through Transparent Blocks", "inside_transparent" },
-            .{ "Occlusion Culling", "occlusion_culling" },
-        });
+    switch (settings.group.?) {
+        .controls => settingsSliders(options, settings_root_id, "controls.", .{
+            .{ "Mouse Sensitivity", "mouse_sensitivity", 0, 5 },
+            .{ "Scroll Sensitivity", "scroll_sensitivity", 0, 5 },
+        }),
+        .key_bindings => self.drawKeyBindings(io),
+        .player => drawPlayerSettings(options),
+        .rendering => drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
+        .sky => self.drawSkySettings(render_options),
+        .shadows => self.drawShadowSettings(&render_options.shadow),
+        .screenshots => {
+            settingsEnums(render_options, settings_root_id, "screenshots.", .{.{ "Screenshot Resolution", "screenshot_resolution" }});
+            dvui.labelNoFmt(@src(), "Press F2 to take screenshot. Saved to screenshots/ folder as PNG", .{}, .{ .padding = .{ .y = 4, .h = 4 } });
+        },
+        .world_streaming => drawStreamingSettings(options),
+        .storage => {
+            settingsSubheading("Cache Budgets (bytes)", settingsId("storage.caches"));
+            settingsNumbers(options, settings_root_id, "storage.", .{
+                .{ "Terrain Height Cache", "terrain_height_cache_bytes", 1, null },
+                .{ "Chunk Cache", "chunk_cache_bytes", 1, null },
+                .{ "Grid Cache", "grid_cache_bytes", 1, null },
+                .{ "Entity Cache", "entity_cache_bytes", 1, null },
+            });
+            settingsEnums(options, settings_root_id, "storage.", .{.{ "Save Mode", "save_mode" }});
+        },
+        .tools => {
+            settingsNumbers(options, settings_root_id, "tools.", .{.{ "Sphere Tool Size (blocks)", "sphere_size", 1, 512 }});
+            settingsEnums(options, settings_root_id, "tools.", .{.{ "Sphere Tool Block", "sphere_block" }});
+        },
+        .admin => self.drawAdminSettings(),
     }
+}
 
-    if (self.settingsSection(@src(), "Sky", settingsId("sky"), false)) |section| {
-        defer section.deinit();
-        drawFields(&render_options.sky, settings_root_id, "sky.", .{
-            .{ "Sun Brightness", "sun_intensity", 0, 10 },
-            .{ "Sun Glow Strength", "sun_glow_power", 0, 1000 },
-            .{ "Sun Size", "sun_angular_radius", 0, 0.2 },
-            .{ "Distant Planet Count", "planet_count", 0, 4 },
-            .{ "Star Density", "star_density", 0, 200 },
-            .{ "Minimum Star Brightness", "star_brightness_min", Config.star_brightness_range.min, Config.star_brightness_range.max },
-            .{ "Maximum Star Brightness", "star_brightness_max", Config.star_brightness_range.min, Config.star_brightness_range.max },
-            .{ "Horizon Transition", "transition_power", 0, 8 },
-            .{ "Exposure", "exposure", 0, 4 },
-        });
-
-        if (self.settingsSection(@src(), "Advanced", settingsId("sky.advanced"), false)) |advanced| {
-            defer advanced.deinit();
-            drawAdvancedSkySettings(&render_options.sky, settingsId("sky.advanced"));
-        }
+/// The open world's own settings. The group list shows Admin only while a game is open.
+fn drawAdminSettings(self: *Ui) void {
+    if (dvui.button(@src(), "Terrain Developer Settings", .{}, .{ .margin = .{ .y = 8 } })) {
+        self.menu_state.terrain_developer_settings = true;
     }
+    dvui.labelNoFmt(@src(), "Shrinking a grid deletes the items that no longer fit.", .{}, .{ .font = .{ .size = 16 }, .color_text = .red, .padding = .{ .x = 8, .w = 8 } });
+    const Sizes = Game.GridSizes;
+    const current = self.game.gridSizes();
+    var sizes = current;
+    settingsNumbers(&sizes, settings_root_id, "admin.", .{
+        .{ "Hotbar Width", "hotbar_width", Sizes.hotbar_width_range.min, Sizes.hotbar_width_range.max },
+        .{ "Hotbar Height", "hotbar_height", Sizes.height_range.min, Sizes.height_range.max },
+        .{ "Inventory Width", "inventory_width", Sizes.inventory_width_range.min, Sizes.inventory_width_range.max },
+        .{ "Inventory Height", "inventory_height", Sizes.height_range.min, Sizes.height_range.max },
+    });
+    if (std.meta.eql(sizes, current)) return;
+    self.game.setGridSizes(sizes) catch |err| std.log.err("resizing the player's grids failed: {any}", .{err});
+}
 
-    if (self.settingsSection(@src(), "Shadows", settingsId("shadows"), true)) |section| {
-        defer section.deinit();
-        drawFields(&render_options.shadow, settings_root_id, "shadows.", .{
-            .{ "Enabled", "enabled" },
-            .{ "Cascade Count", "cascade_count", 1, Csm.max_cascades },
-            .{ "Lowest Shadow Level", "lowest_shadow_level", -4, 24 },
-            .{ "Shadow Map Resolution", "shadow_map_size", Csm.min_map_size, Csm.max_map_size },
-            .{ "Shadow Distance", "max_shadow_distance", 1000, 250000 },
-            .{ "Shadow Opacity", "shadow_strength", 0, 1 },
-            .{ "Debug Cascade Colors", "debug_cascade_colors" },
-        });
+fn drawPlayerSettings(options: *Game.Options) void {
+    settingsSubheading("Body", settingsId("player.body"));
+    settingsNumbers(options, settings_root_id, "player.", .{
+        .{ "Width (blocks)", "player_width", 0.2, 8 },
+        .{ "Height (blocks)", "player_height", 1, 16 },
+    });
 
-        if (self.settingsSection(@src(), "Advanced", settingsId("shadows.advanced"), false)) |advanced| {
-            defer advanced.deinit();
-            drawAdvancedShadowSettings(&render_options.shadow, settingsId("shadows.advanced"));
-        }
+    settingsSubheading("Movement", settingsId("player.movement"));
+    settingsNumbers(options, settings_root_id, "player.", .{
+        .{ "Step Height (blocks)", "step_height", 0, 4 },
+        .{ "Step Climb Speed (blocks/s)", "step_climb_speed", 1, 64 },
+        .{ "Jump Height (blocks)", "jump_height", 0, 8 },
+        .{ "Movement Speed (blocks/s)", "move_speed", 0, 64 },
+        .{ "Sprint Multiplier", "sprint_multiplier", 1, 3 },
+    });
+}
+
+fn drawStreamingSettings(options: *Game.Options) void {
+    settingsSubheading("Detail", settingsId("streaming.detail"));
+    settingsNumbers(options, settings_root_id, "streaming.", .{
+        .{ "Minimum Detail Level", "lowest_level", Config.lowest_level_range.min, Config.lowest_level_range.max },
+        .{ "Maximum Detail Level", "highest_level", Config.highest_level_range.min, Config.highest_level_range.max },
+        .{ "Horizontal Render Distance (chunks)", "render_distance_x", 6, 64 },
+        .{ "Vertical Render Distance (chunks)", "render_distance_y", 6, 64 },
+        .{ "LOD Overlap (chunks)", "lod_overlap", Config.lod_overlap_range.min, Config.lod_overlap_range.max },
+    });
+
+    settingsSubheading("Timing", settingsId("streaming.timing"));
+    settingsNumbers(options, settings_root_id, "streaming.", .{
+        .{ "Mesh Unload Interval (ms)", "mesh_unload_frequency_ms", 1, null },
+        .{ "Autosave Interval (ms)", "save_frequency_ms", 1, null },
+    });
+}
+
+fn drawRenderingSettings(io: std.Io, allocator: std.mem.Allocator, render_options: *RenderOptions, pack_entry: *?[256]u8) void {
+    settingsSubheading("Camera", settingsId("rendering.camera"));
+    settingsSliders(render_options, settings_root_id, "rendering.", .{.{ "Field of View (degrees)", "fov", 30, 150 }});
+
+    settingsSubheading("Display", settingsId("rendering.display"));
+    settingsEnums(render_options, settings_root_id, "rendering.", .{
+        .{ "Presentation Mode", "present_mode" },
+        .{ "Anti Aliasing", "anti_aliasing" },
+    });
+    texturePackField(io, allocator, pack_entry, &render_options.selected_pack);
+
+    settingsSubheading("Visibility", settingsId("rendering.visibility"));
+    settingsToggles(render_options, settings_root_id, "rendering.", .{
+        .{ "See Through Transparent Blocks", "inside_transparent" },
+        .{ "Occlusion Culling", "occlusion_culling" },
+    });
+}
+
+fn drawSkySettings(self: *Ui, render_options: *RenderOptions) void {
+    settingsSubheading("Sun", settingsId("sky.sun"));
+    settingsNumbers(render_options, settings_root_id, "sky.", .{.{ "Day/Night Cycle Length (seconds)", "day_length_sec", 0.001, null }});
+    settingsSliders(&render_options.sky, settings_root_id, "sky.", .{.{ "Sun Brightness", "sun_intensity", 0, 10 }});
+    settingsNumbers(&render_options.sky, settings_root_id, "sky.", .{
+        .{ "Sun Glow Strength", "sun_glow_power", 0, 1000 },
+        .{ "Sun Size (radians)", "sun_angular_radius", 0, 0.2 },
+    });
+
+    settingsSubheading("Atmosphere", settingsId("sky.atmosphere"));
+    settingsNumbers(&render_options.sky, settings_root_id, "sky.", .{.{ "Horizon Transition", "transition_power", 0, 8 }});
+    settingsSliders(&render_options.sky, settings_root_id, "sky.", .{.{ "Exposure", "exposure", 0, 4 }});
+
+    settingsSubheading("Night Sky", settingsId("sky.night"));
+    settingsNumbers(&render_options.sky, settings_root_id, "sky.", .{
+        .{ "Distant Planet Count", "planet_count", 0, 4 },
+        .{ "Star Density", "star_density", 0, 200 },
+    });
+    settingsSliders(&render_options.sky, settings_root_id, "sky.", .{
+        .{ "Star Brightness Minimum", "star_brightness_min", Config.star_brightness_range.min, Config.star_brightness_range.max },
+        .{ "Star Brightness Maximum", "star_brightness_max", Config.star_brightness_range.min, Config.star_brightness_range.max },
+    });
+
+    if (self.collapsibleSection(@src(), "Colors and Details", settingsId("sky.advanced"), false, 8)) |advanced| {
+        defer advanced.deinit();
+        drawAdvancedSkySettings(&render_options.sky, settingsId("sky.advanced"));
     }
+}
 
-    if (self.settingsSection(@src(), "Screenshots", settingsId("screenshots"), true)) |section| {
-        defer section.deinit();
-        settingsEnum("Screenshot Resolution", VulkanContext.ScreenshotResolution, &render_options.screenshot_resolution, settingsId("screenshots.resolution"));
-        dvui.labelNoFmt(@src(), "Press F2 to take screenshot. Saved to screenshots/ folder as PNG", .{}, .{ .padding = .{ .y = 4, .h = 4 } });
+fn drawShadowSettings(self: *Ui, shadow: *Csm.ShadowConfig) void {
+    settingsToggles(shadow, settings_root_id, "shadows.", .{.{ "Enabled", "enabled" }});
+
+    settingsSubheading("Cascade Map", settingsId("shadows.map"));
+    settingsNumbers(shadow, settings_root_id, "shadows.", .{
+        .{ "Cascade Count", "cascade_count", 1, Csm.max_cascades },
+        .{ "Lowest Shadow Level", "lowest_shadow_level", -4, 24 },
+        .{ "Shadow Map Resolution (texels)", "shadow_map_size", Csm.min_map_size, Csm.max_map_size },
+        .{ "Shadow Distance (blocks)", "max_shadow_distance", 1000, 250000 },
+    });
+
+    settingsSubheading("Shading", settingsId("shadows.shading"));
+    settingsSliders(shadow, settings_root_id, "shadows.", .{
+        .{ "Shadow Opacity", "shadow_strength", 0, 1 },
+        .{ "Cascade Blend", "cascade_blend", 0, 1 },
+        .{ "Outer Fade", "last_cascade_fade", 0, 1 },
+    });
+
+    settingsSubheading("Filtering", settingsId("shadows.filtering"));
+    settingsNumbers(shadow, settings_root_id, "shadows.", .{
+        .{ "Blur Radius (blocks)", "blur_radius", 0, 32 },
+        .{ "Pixelation (blocks)", "shadow_pixel_size", 0, 1 },
+    });
+
+    settingsSubheading("Redraw", settingsId("shadows.redraw"));
+    settingsNumbers(shadow, settings_root_id, "shadows.", .{.{ "Redraw Budget (ms)", "shadow_budget_ms", Csm.min_budget_ms, 16 }});
+
+    if (self.collapsibleSection(@src(), "Advanced", settingsId("shadows.advanced"), false, 8)) |advanced| {
+        defer advanced.deinit();
+        drawAdvancedShadowSettings(shadow, settingsId("shadows.advanced"));
     }
 }
 
 /// Edits the pack name in `pack_entry` and commits it to `selected_pack` only once it names a
 /// pack that opens, since the game loads the pack at startup and on every world load.
-fn texturePackField(self: *Ui, io: std.Io, allocator: std.mem.Allocator, selected_pack: *[]const u8) void {
-    if (self.pack_entry == null) {
-        self.pack_entry = @splat(0);
-        const entry = &self.pack_entry.?;
-        const len = @min(selected_pack.len, entry.len - 1);
-        @memcpy(entry[0..len], selected_pack.*[0..len]);
+fn texturePackField(io: std.Io, allocator: std.mem.Allocator, pack_entry: *?[256]u8, selected_pack: *[]const u8) void {
+    if (pack_entry.* == null) {
+        pack_entry.* = @splat(0);
+        const len = @min(selected_pack.len, pack_entry.*.?.len - 1);
+        @memcpy(pack_entry.*.?[0..len], selected_pack.*[0..len]);
     }
-    const entry = &self.pack_entry.?;
+    const entry = &pack_entry.*.?;
     const id = settingsId("rendering.selected_pack");
     const text = configTextRow("Texture Pack", entry, id);
     if (std.mem.eql(u8, text, selected_pack.*)) return;
@@ -1217,7 +1356,7 @@ fn itemTooltip(slot: *const dvui.WidgetData, item_type: Item.ItemType) void {
     dvui.tooltip(@src(), .{ .active_rect = slot.borderRectScale().r, .delay = 0 }, "{s}", .{name}, .{});
 }
 
-/// Name shown for an item tag. Each snake_case or PascalCase word starts
+/// Name shown for an item or settings group tag. Each snake_case or PascalCase word starts
 /// uppercase, and a space goes between words ("fine_grass" -> "Fine Grass", "PlaceRod" -> "Place Rod").
 fn itemName(comptime tag: []const u8) []const u8 {
     var name: []const u8 = "";
@@ -1400,26 +1539,17 @@ fn saveGeneratorConfig(self: *Ui, allocator: std.mem.Allocator, io: std.Io, game
 
 const newgame_spawn_id: usize = 0x7370776e6366673f;
 
-fn newgameSpawnId(path: []const u8) usize {
-    return configId(newgame_spawn_id, path);
-}
-
-fn spawnFloatRow(label: []const u8, value: f64, id: usize) f64 {
-    var as_f32: f32 = @floatCast(value);
-    configTextNumber(f32, label, &as_f32, id);
-    return as_f32;
-}
-
 /// Draws only the editable spawn settings. The resolved `pos` and `found` stay hidden.
 fn drawSpawnConfig(spawn: *EntityRegistry.SpawnConfig) void {
     dvui.labelNoFmt(@src(), "Spawn", .{}, .{ .font = .{ .size = 24 } });
-    spawn.center[0] = spawnFloatRow("Center X", spawn.center[0], newgameSpawnId("center_x"));
-    spawn.center[1] = spawnFloatRow("Center Y", spawn.center[1], newgameSpawnId("center_y"));
-    spawn.center[2] = spawnFloatRow("Center Z", spawn.center[2], newgameSpawnId("center_z"));
-    var as_u64: u64 = spawn.range;
-    configTextNumber(u64, "Range", &as_u64, newgameSpawnId("range"));
-    spawn.range = @intCast(@min(as_u64, std.math.maxInt(u32)));
-    settingsEnum("Game Mode", EntityTypes.Player.GameMode, &spawn.mode, newgameSpawnId("mode"));
+    const axis_labels: [3][]const u8 = .{ "Center X", "Center Y", "Center Z" };
+    inline for (axis_labels, 0..) |label, axis| {
+        var coordinate: f32 = @floatCast(spawn.center[axis]);
+        settingsNumber(f32, label, &coordinate, null, null, configId(newgame_spawn_id, label));
+        spawn.center[axis] = coordinate;
+    }
+    settingsNumbers(spawn, newgame_spawn_id, "", .{.{ "Range", "range", null, null }});
+    settingsEnums(spawn, newgame_spawn_id, "", .{.{ "Game Mode", "mode" }});
 }
 
 fn generatorDropdown(self: *Ui, allocator: std.mem.Allocator) !void {
@@ -1483,7 +1613,7 @@ fn sidebar(self: *Ui) void {
         return;
     }
     if (dvui.button(@src(), "Settings", .{}, button_options)) {
-        self.menu_state.page = .{ .settings = false };
+        self.menu_state.page = .{ .settings = .{ .in_game = false } };
         return;
     }
     if (dvui.button(@src(), "Quit", .{}, button_options.override(.{ .color_fill = .olive }))) self.running = false;
@@ -1686,7 +1816,7 @@ fn drawParam(self: *Ui, allocator: std.mem.Allocator, param: *generator_api.Para
         .f32 => _ = configSlider(label, &param.value.f32, param.spec, 0, 1, id),
         .i32 => configSliderInt(label, &param.value.i32, param.spec, -100, 100, id),
         .u32 => configSliderInt(label, &param.value.u32, param.spec, 0, 100, id),
-        .u64 => configTextNumber(u64, label, &param.value.u64, id),
+        .u64 => settingsNumber(u64, label, &param.value.u64, null, null, id),
         .bool => _ = dvui.checkbox(@src(), &param.value.bool, label, .{ .id_extra = id }),
         .string => configTextString(allocator, label, &param.value.string, id),
         .choice => configChoiceDropdown(label, param.spec, &param.value.choice, id),
@@ -1763,20 +1893,6 @@ fn configTextRow(name: []const u8, buffer: []u8, id: usize) []u8 {
     var widget = dvui.textEntry(@src(), .{ .text = .{ .buffer = buffer }, .placeholder = name }, .{ .id_extra = id, .expand = .horizontal });
     defer widget.deinit();
     return widget.textGet();
-}
-
-/// Numeric text field that writes `value` only when the text parses within range.
-fn configTextNumber(comptime T: type, name: []const u8, value: *T, id: usize) void {
-    const row = configRow(name, id);
-    defer row.deinit();
-    // Finite bounds reject overflowing float input such as "1e99".
-    const is_float = @typeInfo(T) == .float;
-    _ = dvui.textEntryNumber(@src(), T, .{
-        .value = value,
-        .placeholder = name,
-        .min = if (is_float) -std.math.floatMax(T) else null,
-        .max = if (is_float) std.math.floatMax(T) else null,
-    }, .{ .id_extra = id, .expand = .horizontal });
 }
 
 fn configTextString(allocator: std.mem.Allocator, name: []const u8, value: *[]const u8, id: usize) void {

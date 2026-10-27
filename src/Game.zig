@@ -114,13 +114,6 @@ pub const Options = struct {
     /// Speed while the player holds the sprint key, as a multiple of `move_speed`. Clamped
     /// to at least 1 so the key can never slow the player down.
     sprint_multiplier: f32 = 1.6,
-    /// Admin sizes of the player's grids in slots. A change resizes the live grids and
-    /// deletes the items that no longer fit.
-    hotbar_width: u32 = 9,
-    hotbar_height: u32 = 1,
-    inventory_width: u32 = 9,
-    inventory_height: u32 = 3,
-
     render_options: Renderer.RenderOptions = .{},
 
     pub const structui_options: dvui.struct_ui.StructOptions(@This()) = .initWithDefaults(.{
@@ -144,21 +137,43 @@ pub const Options = struct {
         };
     }
 
-    /// One grid's size, at least one slot each way.
-    fn gridSize(self: Options, grid: EntityTypes.Player.Grid) [2]u32 {
-        const width, const rows = switch (grid) {
-            .hotbar => .{ self.hotbar_width, self.hotbar_height },
-            .main => .{ self.inventory_width, self.inventory_height },
-        };
-        return .{ @max(width, 1), @max(rows, 1) };
-    }
-
     fn streamSettings(self: Options) ChunkStreamer.Settings {
         return .{
             .lowest_level = self.lowest_level,
             .highest_level = self.highest_level,
             .render_distance = .{ self.render_distance_x, self.render_distance_y },
             .lod_overlap = self.lod_overlap,
+        };
+    }
+};
+
+/// Sizes of the player's grids in slots. The defaults size a new player's grids.
+pub const GridSizes = struct {
+    hotbar_width: u32 = 9,
+    hotbar_height: u32 = 1,
+    inventory_width: u32 = 9,
+    inventory_height: u32 = 3,
+
+    /// Wider hotbars would have columns no number key selects.
+    pub const hotbar_width_range = .{ .min = 1, .max = Key.hotbar_slot_count };
+    pub const inventory_width_range = .{ .min = 1, .max = 16 };
+    pub const height_range = .{ .min = 1, .max = 8 };
+
+    /// Clamps every size into the range the settings page allows.
+    pub fn normalized(self: GridSizes) GridSizes {
+        return .{
+            .hotbar_width = std.math.clamp(self.hotbar_width, hotbar_width_range.min, hotbar_width_range.max),
+            .hotbar_height = std.math.clamp(self.hotbar_height, height_range.min, height_range.max),
+            .inventory_width = std.math.clamp(self.inventory_width, inventory_width_range.min, inventory_width_range.max),
+            .inventory_height = std.math.clamp(self.inventory_height, height_range.min, height_range.max),
+        };
+    }
+
+    /// One grid's width and rows.
+    fn of(self: GridSizes, grid: EntityTypes.Player.Grid) [2]u32 {
+        return switch (grid) {
+            .hotbar => .{ self.hotbar_width, self.hotbar_height },
+            .main => .{ self.inventory_width, self.inventory_height },
         };
     }
 };
@@ -229,7 +244,11 @@ fn BackgroundTask(comptime function: anytype) type {
 
         /// Reaps the finished previous run and starts the next one with `is_running` set.
         fn start(task: *@This(), io: std.Io, args: Args) !void {
-            if (task.future) |*f| try f.await(io);
+            if (task.future) |*f| {
+                // Clear it even on error, or the next start awaits the same future again.
+                defer task.future = null;
+                try f.await(io);
+            }
             task.is_running.store(true, .seq_cst);
             task.future = io.concurrent(run, .{ task, args }) catch io.async(run, .{ task, args });
         }
@@ -441,6 +460,23 @@ pub fn resetSpawn(self: *@This(), io: std.Io) !void {
     try self.saveSpawn(io);
 }
 
+/// The player's grid sizes. The player's grids are the only copy.
+pub fn gridSizes(self: *const @This()) GridSizes {
+    const inventories = &self.player().inventories;
+    const hotbar = inventories.getPtrConst(.hotbar);
+    const main = inventories.getPtrConst(.main);
+    return .{ .hotbar_width = hotbar.width, .hotbar_height = hotbar.height(), .inventory_width = main.width, .inventory_height = main.height() };
+}
+
+/// Resizes the player's grids to `sizes`. Resizing deletes the items that no longer fit.
+pub fn setGridSizes(self: *@This(), sizes: GridSizes) !void {
+    const normalized = sizes.normalized();
+    for (std.enums.values(EntityTypes.Player.Grid)) |grid| {
+        const width, const rows = normalized.of(grid);
+        try self.player().resizeGrid(self.allocator, grid, width, rows);
+    }
+}
+
 /// `spawn` is the only copy after init, so this is its only save path.
 fn saveSpawn(self: *@This(), io: std.Io) !void {
     var world_folder = try std.Io.Dir.cwd().openDir(io, self.world_path, .{});
@@ -533,7 +569,6 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     // Apply any tuning edits before the body integrates this frame.
     const options = self.snapshotOptions(io);
     self.player().applyTuning(options.playerTuning());
-    try self.applyInventorySizes(options);
     if (actions) |held| {
         try self.handleButtonActions(io, held, options, @intCast(frame_ns));
     } else {
@@ -877,22 +912,15 @@ fn editorCallback(io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.Chu
     };
 }
 
-/// Resizes the player's grids to the options. Resizing deletes the items that no longer fit.
-fn applyInventorySizes(self: *@This(), options: Options) !void {
-    for (std.enums.values(EntityTypes.Player.Grid)) |grid| {
-        const width, const rows = options.gridSize(grid);
-        try self.player().resizeGrid(self.allocator, grid, width, rows);
-    }
-}
-
 fn spawnPlayer(game: *@This(), io: std.Io, allocator: std.mem.Allocator, spawn_pos: @Vector(3, f64)) !void {
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "spawnPlayer" });
     defer z.end();
     const options = game.snapshotOptions(io);
-    const hotbar_width, const hotbar_rows = options.gridSize(.hotbar);
+    const sizes: GridSizes = .{};
+    const hotbar_width, const hotbar_rows = sizes.of(.hotbar);
     var hotbar: Item.Inventory = try .init(allocator, hotbar_width, hotbar_rows);
     errdefer hotbar.deinit(allocator);
-    const main_width, const main_rows = options.gridSize(.main);
+    const main_width, const main_rows = sizes.of(.main);
     var main: Item.Inventory = try .init(allocator, main_width, main_rows);
     errdefer main.deinit(allocator);
     const starter_items: [2]Item.ItemType = .{ .PlaceRod, .PlaceSphere };

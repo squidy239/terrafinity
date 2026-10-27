@@ -174,8 +174,8 @@ pub fn deinit(self: *VulkanRenderer, io: std.Io) void {
 
         self.dev.resetCommandPool(self.vk_ctx.upload_command_pool, .{}) catch |err| std.log.err("upload command pool reset failed during deinit: {}", .{err});
         self.dev.resetCommandPool(self.vk_ctx.command_pool, .{ .release_resources = true }) catch |err| std.log.err("command pool reset failed during deinit: {}", .{err});
-        // Main owns the UI command pool and may be mid-recording when deinit runs from a
-        // failed openGame in the UI record path. Resetting it faults the next drawClippedTriangles.
+        // The UI command pool stays as it is: main owns it and may be mid-recording when deinit
+        // runs from a failed openGame in the UI record path. A reset faults the next drawClippedTriangles.
         self.single_time.deinit();
     }
 
@@ -317,7 +317,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     const current_frame = frame_ctx.frame_index;
 
     // The drain runs on a background task. The frame publishes the recorded scene effects
-    // now that beginFrame proves the GPU idle, then starts the next pass. A pass started
+    // before it records the first cull, then starts the next pass. A pass started
     // first would hold `retire_mutex` while the publish waits for it.
     self.chunk.publishPending(io);
     try self.chunk.restartDrain(io);

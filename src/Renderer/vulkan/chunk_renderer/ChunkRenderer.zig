@@ -484,15 +484,37 @@ fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
         if (entry.transparent_mesh) |upload| self.uploader.bindStaging(io, upload.staging_slice, next_val);
     }
 
-    for (entries) |entry| {
-        try self.pushPendingUpload(io, .{
-            .chunk_pos = entry.chunk_pos,
-            .timeline_value = next_val,
-            .pool = entry.pool,
-            .opaque_mesh = if (entry.opaque_mesh) |upload| upload.mesh else null,
-            .transparent_mesh = if (entry.transparent_mesh) |upload| upload.mesh else null,
-        });
+    for (entries, 0..) |entry, queued| {
+        self.pushPendingUpload(io, pendingUpload(entry, next_val)) catch |err| {
+            self.destroyUnqueuedUploads(io, entries[queued..], next_val);
+            return err;
+        };
     }
+}
+
+fn pendingUpload(entry: SubmissionBatch.Entry, timeline_value: u64) PendingMeshUpload {
+    return .{
+        .chunk_pos = entry.chunk_pos,
+        .timeline_value = timeline_value,
+        .pool = entry.pool,
+        .opaque_mesh = if (entry.opaque_mesh) |upload| upload.mesh else null,
+        .transparent_mesh = if (entry.transparent_mesh) |upload| upload.mesh else null,
+    };
+}
+
+/// Frees submitted entries that never reached the pending queue. Their command buffers may still
+/// run, so the pools go back only after the transfer finishes. Their staging is bound and retires normally.
+fn destroyUnqueuedUploads(self: *ChunkRenderer, io: std.Io, entries: []const SubmissionBatch.Entry, timeline_value: u64) void {
+    const result = self.dev.waitSemaphores(&.{
+        .semaphore_count = 1,
+        .p_semaphores = (&self.vk_ctx.transfer_semaphore)[0..1],
+        .p_values = (&timeline_value)[0..1],
+    }, gpu.transfer_wait_timeout_ns) catch .timeout;
+    if (result != .success) {
+        std.log.err("ChunkRenderer: transfer {d} did not finish; leaking {d} unqueued uploads", .{ timeline_value, entries.len });
+        return;
+    }
+    for (entries) |entry| self.destroyPendingUpload(io, pendingUpload(entry, timeline_value));
 }
 
 fn pushPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUpload) !void {

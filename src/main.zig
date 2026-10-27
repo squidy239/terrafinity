@@ -418,7 +418,7 @@ fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, win: *wio.Win
             .button_release => |button| input.buttons.release(button),
             .unfocused => {
                 input.buttons.releaseAll();
-                ui.key_capture = null;
+                if (ui.keyCapture()) |capture| capture.* = null;
             },
             .close => ui.running = false,
             .scroll_vertical => |scroll| if (playing) try ui.game.handleScroll(io, scroll),

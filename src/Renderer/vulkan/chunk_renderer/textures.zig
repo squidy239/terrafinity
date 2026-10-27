@@ -124,9 +124,9 @@ pub const TextureManager = struct {
 
         var dir_iterator = std.Io.Dir.iterate(dir);
         while (try dir_iterator.next(io)) |dir_entry| {
-            if (dir_entry.kind != .file or std.mem.find(u8, dir_entry.name, ".png") == null) continue;
-            const dot = std.mem.findScalar(u8, dir_entry.name, '.') orelse dir_entry.name.len;
-            const block_type = std.meta.stringToEnum(Block, dir_entry.name[0..dot]) orelse continue;
+            // Only `<block>.png` names a texture, so each block gets at most one file.
+            if (dir_entry.kind != .file or !std.mem.endsWith(u8, dir_entry.name, ".png")) continue;
+            const block_type = std.meta.stringToEnum(Block, dir_entry.name[0 .. dir_entry.name.len - ".png".len]) orelse continue;
             if (!block_type.isVisible()) continue;
 
             try entries.append(allocator, .{ .name = try allocator.dupe(u8, dir_entry.name), .block = block_type });

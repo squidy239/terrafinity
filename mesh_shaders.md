@@ -2,7 +2,7 @@
 
 Mesh-only: one task+mesh pipeline, no vertex fallback; drops Apple/MoltenVK until mesh-shader support lands there.
 
-Shipped: a 2D greedy mesher with directional meshlets (32-bit faces, per-meshlet u16 palette); the task/mesh pipeline with per-instance and per-meshlet frustum, facing, and two-phase Hi-Z culling; and cached shadow tiles. See AGENTS.md "Mesh-shader chunk pipeline" and "Cached shadow tiles". Open below: dynamic voxel content (entities, grass, waves, rotating items) and the remaining VRAM ideas. The research notes describe the old u64-face vertex pipeline where they say so.
+Shipped: a 2D greedy mesher with directional meshlets (32-bit faces, per-meshlet u16 palette); the task/mesh pipeline with per-instance and per-meshlet frustum, facing, and two-phase Hi-Z culling; and cached shadow tiles. See AGENTS.md "Mesh-shader chunk pipeline" (its "Shadow tiles" entry). Open below: dynamic voxel content (entities, grass, waves, rotating items) and the remaining VRAM ideas. The research notes describe the old u64-face vertex pipeline where they say so.
 
 ## Open follow-ups (shipped pipeline, profiler-gated)
 

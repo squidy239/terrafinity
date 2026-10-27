@@ -259,8 +259,8 @@ pub const RecordContext = struct {
 };
 
 /// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based
-/// stars) as a single fullscreen pass into the scene's color target, clearing depth to far
-/// so opaque geometry draws in front. No geometry, no textures, no per-frame allocations.
+/// stars) as a single fullscreen pass into the scene's color target, without a depth
+/// attachment. No geometry, no textures, no per-frame allocations.
 pub const SkyRenderer = @This();
 
 allocator: std.mem.Allocator,
@@ -338,7 +338,7 @@ fn updateParamDescriptors(self: *SkyRenderer) void {
     }
 }
 
-/// Recreates the pipeline for the current depth format. Called on init and swapchain recreate.
+/// Recreates the pipeline for the given sample count. Called on init and swapchain recreate.
 /// The sky pass has no depth attachment: the opaque pass clears depth itself, so ZCULL starts
 /// from a clear in the pass that tests against it.
 pub fn createPipelines(self: *SkyRenderer, samples: vk.SampleCountFlags) !void {
