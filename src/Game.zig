@@ -59,6 +59,10 @@ drain_task: BackgroundTask(updateEntities) = .{},
 /// its use until the previous one finishes instead of piling up edits.
 item_use_is_running: std.atomic.Value(bool) = .init(false),
 
+/// Frame-thread scratch for `publishVoxelObjects`, kept so a frame does not allocate.
+appearance_scratch: std.ArrayList(EntityTypes.Appearance) = .empty,
+voxel_object_scratch: std.ArrayList(Renderer.VoxelObject) = .empty,
+
 group: std.Io.Group = .init,
 /// The next frame handles this error and closes the game.
 deferred_error: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(@intFromError(error.NoError)),
@@ -114,6 +118,10 @@ pub const Options = struct {
     /// Speed while the player holds the sprint key, as a multiple of `move_speed`. Clamped
     /// to at least 1 so the key can never slow the player down.
     sprint_multiplier: f32 = 1.6,
+    /// A rolling cube voxel is 2^-voxel_cube_shift blocks wide.
+    voxel_cube_shift: u3 = EntityTypes.VoxelCube.default_voxel_shift,
+    /// The block every rolling cube material paints with.
+    voxel_cube_block: World.Block = .stone,
     render_options: Renderer.RenderOptions = .{},
 
     pub const structui_options: dvui.struct_ui.StructOptions(@This()) = .initWithDefaults(.{
@@ -521,6 +529,8 @@ pub fn deinit(self: *@This(), io: std.Io) void {
     self.world.deinit(io, self.allocator);
     self.generator.deinit();
     self.streamer.deinit(self.allocator);
+    self.appearance_scratch.deinit(self.allocator);
+    self.voxel_object_scratch.deinit(self.allocator);
     self.allocator.free(self.world_path);
     self.* = undefined;
 }
@@ -591,6 +601,7 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     self.publishPlayerBlock(io);
     asyncs.end();
 
+    try self.publishVoxelObjects(io);
     try self.vulkan_renderer.interface.draw(io, .{ .width = viewport[0], .height = viewport[1] }, frame_ctx, self.player().body.pos, self.getCameraFront());
 
     try self.handleErrors();
@@ -745,6 +756,8 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
     self.player().navigateHotbar(actions);
     if (actions.contains(.spawn_explosive)) self.spawnExplosive(io) catch |err|
         std.log.err("error spawning explosive: {any}", .{err});
+    if (actions.contains(.spawn_voxel_test)) self.spawnVoxelCube(io) catch |err|
+        std.log.err("error spawning voxel cube: {any}", .{err});
     const item = self.player().selectedItem() orelse return;
     if (actions.intersectWith(Item.use_actions).count() == 0) return;
     if (self.item_use_is_running.swap(true, .acq_rel)) return;
@@ -771,6 +784,25 @@ fn spawnExplosive(self: *@This(), io: std.Io) !void {
         EntityRegistry.nowNs(io),
     ), .{ .initial_delay_ms = 0 });
     entity.release();
+}
+
+/// Spawns a voxel cube at the player, which then falls under gravity.
+fn spawnVoxelCube(self: *@This(), io: std.Io) !void {
+    const cube: EntityTypes.VoxelCube = .init(io, self.player().body.pos, EntityRegistry.nowNs(io));
+    const entity = try self.entity_registry.spawn(io, self.allocator, &self.world, cube, .{ .initial_delay_ms = 0 });
+    entity.release();
+}
+
+/// Poses every visible entity at the frame's time for the renderer.
+fn publishVoxelObjects(self: *@This(), io: std.Io) !void {
+    try self.entity_registry.appearances.snapshot(io, self.allocator, &self.appearance_scratch);
+    const appearances = self.appearance_scratch.items;
+    try self.voxel_object_scratch.resize(self.allocator, appearances.len);
+    const now_ns = EntityRegistry.nowNs(io);
+    const options = self.snapshotOptions(io);
+    const style: EntityTypes.Appearance.Style = .{ .voxel_cube_shift = options.voxel_cube_shift, .voxel_cube_block = options.voxel_cube_block };
+    for (appearances, self.voxel_object_scratch.items) |appearance, *object| object.* = appearance.voxelObject(now_ns, style);
+    try self.vulkan_renderer.interface.setVoxelObjects(self.voxel_object_scratch.items);
 }
 
 /// Runs the selected hotbar item for one frame's inputs. Item behavior lives in

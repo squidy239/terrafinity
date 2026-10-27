@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const Cache = @import("../libs/Cache.zig").Cache;
 const tracy = @import("tracy");
 
+const Appearances = @import("Appearances.zig");
 pub const Entity = @import("Entity.zig");
 /// Entity identity. See `Entity.Handle`.
 const Handle = Entity.Handle;
@@ -103,6 +104,8 @@ overflow_head: u32 = none,
 /// Lower bound on the earliest overflow deadline. The cascade waits until it reaches the horizon.
 overflow_next_ns: u64 = std.math.maxInt(u64),
 drain_seq: u64 = 0,
+/// What each visible entity looks like. Its lock is a leaf, so any registry lock may be held around it.
+appearances: Appearances = .{},
 
 pub fn init(allocator: std.mem.Allocator, value_count_max: u64) !@This() {
     return .{ .map = try .init(allocator, value_count_max) };
@@ -165,7 +168,7 @@ pub fn spawn(
         // the claim's uuid check.
         const node = &self.timers.items[victim.timer_slot];
         if (node.link != .free and node.uuid == victim.uuid) self.freeSlotLocked(victim.timer_slot);
-        unloadEntity(io, allocator, world, victim);
+        self.unloadEntity(io, allocator, world, victim);
     }
     return result.entity;
 }
@@ -206,10 +209,11 @@ fn insert(self: *@This(), io: std.Io, entity: Entity) !InsertResult {
 }
 
 /// Unload must not reenter this registry: the eviction path holds the scheduler mutex.
-fn unloadEntity(io: std.Io, allocator: std.mem.Allocator, world: *World, entity: Entity) void {
+fn unloadEntity(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *World, entity: Entity) void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
+    self.appearances.remove(io, entity.uuid);
     entity.vtable.unload(entity.ptr, io, world, entity.uuid, allocator);
 }
 
@@ -431,7 +435,7 @@ fn reapDeleted(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: 
 
     if (removed) |value| {
         self.settleClaim(ctx, slot, uuid, .free);
-        unloadEntity(ctx.io, ctx.allocator, ctx.world, value);
+        self.unloadEntity(ctx.io, ctx.allocator, ctx.world, value);
         return;
     }
     entity.release();
@@ -563,10 +567,11 @@ pub fn deinit(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *
             std.debug.panic("entity {d} still referenced during shutdown", .{node.uuid});
         const removed = self.map.remove(io, node.uuid).?;
         self.freeSlotLocked(@intCast(i));
-        unloadEntity(io, allocator, world, removed);
+        self.unloadEntity(io, allocator, world, removed);
     }
     std.debug.assert(self.map.count() == 0);
 
+    self.appearances.deinit(allocator);
     self.map.deinit(allocator);
     self.timers.deinit(allocator);
     std.log.info("entities unloaded", .{});

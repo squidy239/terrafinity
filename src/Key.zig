@@ -44,6 +44,7 @@ pub const Keymap = struct {
     use_item_secondary: Binding = .{ .primary = .mouse_right },
     use_item_tertiary: Binding = .{ .primary = .f },
     spawn_explosive: Binding = .{ .primary = .t },
+    spawn_voxel_test: Binding = .{ .primary = .u },
     hotbar_slot_1: Binding = .{ .primary = .@"1" },
     hotbar_slot_2: Binding = .{ .primary = .@"2" },
     hotbar_slot_3: Binding = .{ .primary = .@"3" },
@@ -111,10 +112,11 @@ pub const Slot = struct { action: Action, which: Binding.Which };
 
 /// Actions that fire once per press instead of while held.
 const single_press: ActionSet = .initMany(&.{
-    .escape_menu,   .fullscreen,    .spawn_explosive, .screenshot,     .debug_menu,
-    .hotbar_left,   .hotbar_right,  .hotbar_up,       .hotbar_down,    .hotbar_slot_1,
-    .hotbar_slot_2, .hotbar_slot_3, .hotbar_slot_4,   .hotbar_slot_5,  .hotbar_slot_6,
-    .hotbar_slot_7, .hotbar_slot_8, .hotbar_slot_9,   .hotbar_slot_10, .inventory,
+    .escape_menu,   .fullscreen,    .spawn_explosive, .spawn_voxel_test, .screenshot,
+    .debug_menu,    .hotbar_left,   .hotbar_right,    .hotbar_up,        .hotbar_down,
+    .hotbar_slot_1, .hotbar_slot_2, .hotbar_slot_3,   .hotbar_slot_4,    .hotbar_slot_5,
+    .hotbar_slot_6, .hotbar_slot_7, .hotbar_slot_8,   .hotbar_slot_9,    .hotbar_slot_10,
+    .inventory,
 });
 
 /// The number of `hotbar_slot_*` actions.

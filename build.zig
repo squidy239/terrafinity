@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "chunk_mesh", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
         .{ .name = "instance_cull", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
         .{ .name = "list_finalize", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
+        .{ .name = "voxelize", .src = "src/Renderer/vulkan/chunk_renderer/voxelize.comp", .deps = &.{meshlet_glsl} },
         .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
         .{ .name = "trans_frag", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
         .{ .name = "comp_vert", .src = "src/Renderer/vulkan/composite_vert.vert" },
@@ -113,6 +114,11 @@ pub fn build(b: *std.Build) void {
     var materials_options: *std.Build.Step.Options = .create(b);
     materials_options.addOption([]const u8, "default", @embedFile("packs/default/blocks/materials.zon"));
     exe.root_module.addOptions("materials", materials_options);
+
+    // The default pack's voxelized models, written to disk when missing like its textures.
+    var models_options: *std.Build.Step.Options = .create(b);
+    models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.obj"));
+    exe.root_module.addOptions("models", models_options);
 
     var build_options: *std.Build.Step.Options = .create(b);
     build_options.addOption(?u32, "test_play", test_play);

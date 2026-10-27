@@ -51,7 +51,7 @@ void main() {
     uint block_array_layer = faceMaterial(face_info);
     uint side = faceDirection(face_info);
     // The texture fetch stays uniform: its implicit derivatives drive mip selection.
-    vec4 unlit_color = texture(textures[nonuniformEXT(block_array_layer)], faceUv(frag_pos, side, pc.view));
+    vec4 unlit_color = texture(textures[nonuniformEXT(block_array_layer)], faceUv(frag_pos, face_info, pc.view));
 
     float fragment_depth = 1.0 / gl_FragCoord.w;
     float bg_depth_raw = texelFetch(opaque_depth_texture, ivec2(gl_FragCoord.xy), 0).r;

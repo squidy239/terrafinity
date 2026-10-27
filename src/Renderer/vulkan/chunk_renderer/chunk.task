@@ -25,13 +25,15 @@ bool facesCamera(uint direction, vec3 relative, uvec3 low, uvec3 high, float sca
 // Returns the face count when the lane's meshlet draws this phase (0 when culled), recording visibility in the late phase.
 uint testMeshlet(View view, uvec2 batch, uint meshlet) {
     Instance instance = pc.globals.instances.items[batch.x];
-    WordBuffer words = pc.globals.faces;
+    WordBuffer words = WordBuffer(instanceWordsAddress(instance));
     uint header_word = instance.data_word + meshlet * meshlet_header_words;
 
     bool shadow = (view.flags & view_shadow) != 0u, occlusion = (view.flags & view_occlusion) != 0u;
+    // Dynamic meshlets have no history, and the cull emits them only to the early phase.
+    bool dynamic = (instance.flags & instance_dynamic) != 0u;
     uint bit = 1u << view.visibility_bit;
     // The early phase draws only a meshlet visible last frame. A clear bit skips the loads and tests below.
-    if (pc.phase == phase_early && occlusion && (words.words[header_word + 3u] & bit) == 0u) return 0u;
+    if (pc.phase == phase_early && occlusion && !dynamic && (words.words[header_word + 3u] & bit) == 0u) return 0u;
 
     uint bounds = words.words[header_word + 1u];
     float scale = instance.origin_scale.w;

@@ -5,6 +5,7 @@ const vk = @import("vulkan");
 const DeviceProxy = vk.DeviceProxy;
 
 const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
+const Chunk = @import("../../world/Chunk.zig");
 const meshlet = @import("../meshlet.zig");
 const core = @import("core.zig");
 
@@ -907,7 +908,9 @@ pub const Instance = extern struct {
 
     pub const Flags = packed struct(u32) {
         transparent: bool,
-        _: u31 = 0,
+        /// A GPU-voxelized object: voxelize.comp writes the whole instance every frame and its meshlets live in the dynamic face buffer.
+        dynamic: bool = false,
+        _: u30 = 0,
     };
 
     pub const inactive: Instance = .{ .origin_scale = @splat(0), .data_word = 0, .meshlet_count = 0, .flags = .{ .transparent = false }, .direction_ends = @splat(0) };
@@ -991,7 +994,67 @@ pub const Globals = extern struct {
     instance_count: u32,
     _pad: u32 = 0,
     shadow_history: u64,
+    /// Meshlets of the dynamic instances, rewritten every frame by voxelize.comp.
+    dynamic_faces: u64,
+    /// voxelize.comp inputs, see `VoxelAddresses`.
+    voxel_objects: u64,
+    voxel_vertices: u64,
+    voxel_triangles: u64,
+    voxel_materials: u64,
+    voxel_palette: u64,
+    voxel_counters: u64,
+    _pad1: [2]u32 = @splat(0),
 };
+
+/// Device addresses of the voxelized objects' buffers, for `Globals`.
+pub const VoxelAddresses = struct {
+    faces: u64,
+    objects: u64,
+    vertices: u64,
+    triangles: u64,
+    materials: u64,
+    palette: u64,
+    counters: u64,
+};
+
+/// Most meshlets one voxelized object holds. Must equal `voxel_meshlet_capacity` in voxelize.comp.
+pub const voxel_meshlet_capacity: u32 = 512;
+/// Palette words every voxelized meshlet reserves: one material per face at most. Must equal voxelize.comp.
+pub const voxel_palette_words: u32 = meshlet.max_faces / 2;
+/// Dynamic face buffer words one voxelized object owns: its headers, then fixed-size meshlets of palette and faces.
+/// Then a summary of the last voxelization: meshlet count and the 3 packed direction-end words, which rebuild the
+/// instance when the object is reused. Must equal `voxel_summary_word` in voxelize.comp.
+pub const voxel_object_words: u32 = voxel_meshlet_capacity * (meshlet.header_words + voxel_palette_words + meshlet.max_faces) + 4;
+/// Task batches a voxelized object can need: its meshlets split into batches per direction.
+pub const voxel_object_batches: u32 = voxel_meshlet_capacity / batch_meshlets + meshlet.direction_count;
+/// Voxels in one object's grid, which is chunk-sized.
+pub const voxel_grid_cells: u32 = Chunk.ChunkSize * Chunk.ChunkSize * Chunk.ChunkSize;
+
+/// One object for voxelize.comp to voxelize. Mirrors `VoxelParams` there.
+pub const VoxelParams = extern struct {
+    /// Rows of the affine model-to-grid map. Grid units are voxels, with voxel centers on whole coordinates.
+    model_to_grid: [3][4]f32 align(16),
+    /// The instance's origin_scale, which the shader writes.
+    origin_scale: [4]f32 align(16),
+    instance: u32,
+    /// First word of the object's region in the dynamic face buffer.
+    data_word: u32,
+    first_triangle: u32,
+    triangle_count: u32,
+    /// The object's texture indices start at this word of the voxel palette buffer.
+    palette_word: u32,
+    palette_count: u32,
+    /// The object's `voxelCounterWords(palette_count)` counters start at this word of the counter buffer.
+    counter_word: u32,
+    /// Nonzero when the object's region already holds this pose's meshlets, so the shader only rewrites the instance.
+    reuse: u32,
+};
+
+/// Counter words voxelize.comp needs for an object with `palette_count` materials: a count, a cursor, and a first
+/// face per direction and material.
+pub fn voxelCounterWords(palette_count: u32) u32 {
+    return 3 * @as(u32, meshlet.direction_count) * palette_count;
+}
 
 /// Push constants shared by every meshlet pipeline stage. Mirrors meshlet.glsl.
 pub const PushConstants = extern struct {
@@ -1011,7 +1074,8 @@ comptime {
         .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "_pad", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 64, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_history", 56 } } },
+        .{ Globals, 128, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_objects", 72 }, .{ "voxel_vertices", 80 }, .{ "voxel_triangles", 88 }, .{ "voxel_materials", 96 }, .{ "voxel_palette", 104 }, .{ "voxel_counters", 112 }, .{ "_pad1", 120 } } },
+        .{ VoxelParams, 96, .{ .{ "model_to_grid", 0 }, .{ "origin_scale", 48 }, .{ "instance", 64 }, .{ "data_word", 68 }, .{ "first_triangle", 72 }, .{ "triangle_count", 76 }, .{ "palette_word", 80 }, .{ "palette_count", 84 }, .{ "counter_word", 88 }, .{ "reuse", 92 } } },
         .{ PushConstants, 32, .{ .{ "globals", 0 }, .{ "view", 8 }, .{ "phase", 12 }, .{ "sun", 16 } } },
     };
     for (mirrors) |mirror| {
@@ -1241,6 +1305,18 @@ pub const MeshletScene = struct {
         self.setSlotBatches(mesh.gpu_index, mesh.batchCount());
     }
 
+    /// Activates a slot for a voxelized object. voxelize.comp rewrites the whole device instance every frame before
+    /// the culls, so the CPU copy only needs a nonzero meshlet count and its batch reserve.
+    pub fn activateVoxelInstance(self: *MeshletScene, gpu_index: u32) void {
+        self.instances[gpu_index] = .inactive;
+        self.instances[gpu_index].meshlet_count = voxel_meshlet_capacity;
+        self.instances[gpu_index].flags.dynamic = true;
+        // A release may have shrunk the bound past this slot while it was inactive.
+        self.max_allocated_index = @max(self.max_allocated_index, gpu_index + 1);
+        self.markSlotDirty(gpu_index);
+        self.setSlotBatches(gpu_index, voxel_object_batches);
+    }
+
     /// Deactivates a slot without freeing its index (retirement happens later).
     pub fn markInactive(self: *MeshletScene, gpu_index: u32) void {
         self.instances[gpu_index].meshlet_count = 0;
@@ -1352,7 +1428,7 @@ pub const MeshletScene = struct {
     }
 
     /// Writes this frame's globals. `faces_address` is the face buffer's device address.
-    pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, faces_address: u64) void {
+    pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, faces_address: u64, voxel: VoxelAddresses) void {
         const frame = &self.frames[frame_idx];
         // Both addresses come from the buffer handles, so no stored copy can go stale.
         const device_address = bufferAddress(self.dev, frame.device_buffer) + frame.device_offset;
@@ -1366,6 +1442,13 @@ pub const MeshletScene = struct {
             .lists = device_address + @offsetOf(FrameCounters, "lists"),
             .stats = device_address + @offsetOf(FrameCounters, "stats"),
             .instance_count = self.max_allocated_index,
+            .dynamic_faces = voxel.faces,
+            .voxel_objects = voxel.objects,
+            .voxel_vertices = voxel.vertices,
+            .voxel_triangles = voxel.triangles,
+            .voxel_materials = voxel.materials,
+            .voxel_palette = voxel.palette,
+            .voxel_counters = voxel.counters,
         };
         @memcpy(frame.globals.host[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }

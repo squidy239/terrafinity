@@ -5,6 +5,7 @@
 
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 
 const uint chunk_size = 32u;
 // meshlet_max_faces must equal meshlet.max_faces.
@@ -16,7 +17,9 @@ const uint phase_early = 0u, phase_late = 1u, phase_transparent = 2u;
 
 const uint view_occlusion = 1u, view_shadow = 2u;
 
-const uint instance_transparent = 1u;
+// A dynamic instance is a GPU-voxelized object (voxelize.comp): its meshlets live in `dynamic_faces`, it draws only
+// in the main early pass, and it keeps no occlusion history, since its meshlets change every frame.
+const uint instance_transparent = 1u, instance_dynamic = 2u;
 
 // Batch word 1: first meshlet (16 bits), count - 1 (5 bits), drawn-early flag.
 const uint batch_count_shift = 16u;
@@ -124,6 +127,18 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     uint pad0;
     // instance_visibility as it stood at frame start. Shadow late culls read it, since earlier tiles of a cascade rewrite the live bits.
     WordBuffer shadow_history;
+    // Meshlets of the dynamic instances, which voxelize.comp rewrites every frame.
+    WordBuffer dynamic_faces;
+    // voxelize.comp inputs: per-object parameters, model vertices and triangles, and a per-voxel material scratch.
+    WordBuffer voxel_objects;
+    WordBuffer voxel_vertices;
+    WordBuffer voxel_triangles;
+    WordBuffer voxel_materials;
+    // Every object's material texture indices, and every object's per-material face counters.
+    WordBuffer voxel_palette;
+    WordBuffer voxel_counters;
+    uint pad1;
+    uint pad2;
     View views[];
 };
 
@@ -153,10 +168,22 @@ vec3 directionInwardNormal(uint direction) {
     return normal;
 }
 
-// The mesh stage packs each face's material (low 16 bits) and direction into one per-primitive word,
-// since per-primitive and per-vertex outputs bound how many mesh and fragment warps can launch.
-uint packFaceInfo(uint material, uint direction) {
-    return material | (direction << 16u);
+// The address of the word buffer holding an instance's meshlets. Callers construct the WordBuffer into a declared
+// local: glslang leaves a ternary's buffer-reference temporary without the aliasing decoration spirv-val requires.
+uvec2 instanceWordsAddress(Instance instance) {
+    return (instance.flags & instance_dynamic) != 0u ? uvec2(pc.globals.dynamic_faces) : uvec2(pc.globals.faces);
+}
+
+// Voxels per block along an axis, as a power of two: 4 for 1/16-block voxels, 0 for blocks and coarser levels.
+// Clamped to the 3 bits packFaceInfo keeps, so a zero or tiny scale cannot spill into the other fields.
+uint scaleShift(float scale) {
+    return scale < 1.0 ? uint(clamp(round(-log2(max(scale, 1.0 / 128.0))), 0.0, 7.0)) : 0u;
+}
+
+// The mesh stage packs each face's material (low 16 bits), direction (3 bits), and scale shift (3 bits) into one
+// per-primitive word, since per-primitive and per-vertex outputs bound how many mesh and fragment warps can launch.
+uint packFaceInfo(uint material, uint direction, uint scale_shift) {
+    return material | (direction << 16u) | (scale_shift << 19u);
 }
 
 uint faceMaterial(uint face_info) {
@@ -164,7 +191,11 @@ uint faceMaterial(uint face_info) {
 }
 
 uint faceDirection(uint face_info) {
-    return face_info >> 16u;
+    return (face_info >> 16u) & 7u;
+}
+
+uint faceScaleShift(uint face_info) {
+    return face_info >> 19u;
 }
 
 // The camera-relative position under a fragment, rebuilt from its pixel and clip w so the mesh
@@ -176,10 +207,13 @@ vec3 viewFragPos(View view, vec4 frag_coord) {
 // Texture coordinates run in world blocks along the face's in-plane axes. Face corners sit on whole
 // block coordinates and textures repeat per block, so the camera-relative position plus the view's
 // per-axis shift (the ray w components, `textureShift`) is the uv; faces output none.
-vec2 faceUv(vec3 frag_pos, uint direction, uint view_index) {
-    uvec3 axes = directionAxes(direction);
+// A voxel of 2^-shift blocks has its corners on the block grid subdivided 2^shift times (VoxelObjects.gridOrigin),
+// so scaling the uv by 2^shift repeats the texture per voxel. The shift is fract(eye + 0.5), so the scaled shift
+// differs from fract((eye + 0.5) * 2^shift) by a whole number and stays exact far from the origin.
+vec2 faceUv(vec3 frag_pos, uint face_info, uint view_index) {
+    uvec3 axes = directionAxes(faceDirection(face_info));
     vec3 shift = vec3(pc.globals.views[view_index].ray_x.w, pc.globals.views[view_index].ray_y.w, pc.globals.views[view_index].ray_origin.w);
-    return vec2(frag_pos[axes.y] + shift[axes.y], frag_pos[axes.z] + shift[axes.z]);
+    return vec2(frag_pos[axes.y] + shift[axes.y], frag_pos[axes.z] + shift[axes.z]) * float(1u << faceScaleShift(face_info));
 }
 
 uint directionEnd(Instance instance, uint direction) {

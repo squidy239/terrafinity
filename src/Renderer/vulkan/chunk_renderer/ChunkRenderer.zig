@@ -21,6 +21,8 @@ const OitCompositor = @import("../OitCompositor.zig").OitCompositor;
 const ShadowRenderer = @import("../shadow/ShadowRenderer.zig").ShadowRenderer;
 const BlockMaterials = @import("BlockMaterials.zig").BlockMaterials;
 const textures = @import("textures.zig");
+const VoxelObject = @import("../../VoxelObject.zig");
+const VoxelObjects = @import("VoxelObjects.zig");
 
 const task_shader_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("chunk_task_spv")));
 const mesh_shader_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("chunk_mesh_spv")));
@@ -28,6 +30,7 @@ const fragment_shader_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @e
 const transparent_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("trans_frag_spv")));
 const instance_cull_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("instance_cull_spv")));
 const list_finalize_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("list_finalize_spv")));
+const voxelize_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("voxelize_spv")));
 
 const RenderBufferKey = union(enum) {
     @"opaque": ChunkPos,
@@ -105,6 +108,7 @@ const Pipelines = struct {
     frame_set_layout: vk.DescriptorSetLayout = .null_handle,
     instance_cull: vk.Pipeline = .null_handle,
     list_finalize: vk.Pipeline = .null_handle,
+    voxelize: vk.Pipeline = .null_handle,
     @"opaque": vk.Pipeline = .null_handle,
     transparent: vk.Pipeline = .null_handle,
     shadow: vk.Pipeline = .null_handle,
@@ -160,6 +164,7 @@ pyramid: *DepthPyramid,
 
 texture_manager: textures.TextureManager,
 block_materials: BlockMaterials,
+voxel_objects: VoxelObjects,
 pipelines: Pipelines = .{},
 meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
 pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
@@ -211,6 +216,7 @@ pub fn init(
         .meshes = .init,
         .texture_manager = undefined,
         .block_materials = undefined,
+        .voxel_objects = undefined,
     };
     self.retired_meshes = .empty;
     self.pending_publications = .empty;
@@ -231,6 +237,9 @@ pub fn init(
     self.block_materials = .{ .dev = vk_ctx.dev, .vk_ctx = vk_ctx, .memory = memory };
     try self.block_materials.load(io, allocator, selected_pack);
     errdefer self.block_materials.deinit();
+
+    try self.voxel_objects.init(io, allocator, vk_ctx, memory, single_time, selected_pack);
+    errdefer self.voxel_objects.deinit();
 
     try self.createLayoutAndComputePipelines();
 }
@@ -274,6 +283,7 @@ pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
 
     self.destroyPipelines();
 
+    self.voxel_objects.deinit();
     self.block_materials.deinit();
     self.texture_manager.deinit();
 }
@@ -285,6 +295,7 @@ fn destroyPipelines(self: *ChunkRenderer) void {
     core.destroyIfValid(self.dev, &self.pipelines.shadow, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.instance_cull, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.list_finalize, vkalloc);
+    core.destroyIfValid(self.dev, &self.pipelines.voxelize, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.layout, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.frame_set_layout, vkalloc);
 }
@@ -890,6 +901,29 @@ fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
 
     self.pipelines.instance_cull = try self.createComputePipeline(instance_cull_spv);
     self.pipelines.list_finalize = try self.createComputePipeline(list_finalize_spv);
+    self.pipelines.voxelize = try self.createComputePipeline(voxelize_spv);
+}
+
+/// Sets the voxelized objects the next frame draws and gives each its scene slot. Call it on the frame thread
+/// before recording, like `publishPending`.
+pub fn setVoxelObjects(self: *ChunkRenderer, objects: []const VoxelObject) !void {
+    try self.voxel_objects.setObjects(self.scene, objects);
+}
+
+/// Voxelizes this frame's objects into the dynamic face buffer and writes their instances. Runs after the
+/// instance upload, which would overwrite the instances, and before the first cull.
+fn recordVoxelize(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const object_count = self.voxel_objects.count();
+    if (object_count == 0) return;
+    const cmd = ctx.cmd_buffer;
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "voxelize" });
+        defer gpu_zone.end();
+        self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.voxelize);
+        self.pushConstants(ctx, gpu.main_view, .early);
+        self.dev.cmdDispatch(cmd, object_count, 1, 1);
+    }
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, scene_stages, .{ .shader_read = true });
 }
 
 fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
@@ -985,6 +1019,7 @@ fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
     self.dev.cmdUpdateBuffer(cmd, frame.device_buffer, frame.device_offset, @sizeOf(gpu.FrameCounters), &counters);
     self.scene.recordGlobalsUpload(cmd, ctx.frame_idx, shadowViewIndex(shadow_tiles));
     self.shadow.recordParamsUpload(cmd, ctx.frame_idx);
+    self.voxel_objects.recordParamsUpload(cmd, ctx.frame_idx);
     const frame_number = self.vk_ctx.frame_number.load(.acquire);
     self.block_materials.recordUpload(cmd, frame_number);
     self.scene.recordInstanceUpload(cmd, ctx.frame_idx);
@@ -1154,6 +1189,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         defer gpu_zone.end();
         self.recordFrameReset(ctx);
     }
+    self.recordVoxelize(ctx);
 
     const main_lists = gpu.mainLists();
     {
@@ -1230,7 +1266,8 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
 
 /// Writes this frame's globals, the main view, and one view per scheduled shadow tile.
 fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: bool) void {
-    self.scene.writeGlobals(ctx.frame_idx, gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset);
+    self.scene.writeGlobals(ctx.frame_idx, gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset, self.voxel_objects.addresses[ctx.frame_idx]);
+    self.voxel_objects.writeParams(ctx.frame_idx);
     const eye: @Vector(3, f32) = @floatCast(ctx.view_pos);
     var planes: [6][4]f32 = undefined;
     for (&planes, Frustum.extractFrustumPlanes(ctx.projview).planes) |*dst, plane| dst.* = plane;

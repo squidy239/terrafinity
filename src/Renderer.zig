@@ -7,6 +7,7 @@ const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const ChunkPos = @import("world/World.zig").ChunkPos;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 pub const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
+pub const VoxelObject = @import("Renderer/VoxelObject.zig");
 
 pub const cameraUp = @Vector(3, f64){ 0, 1, 0 };
 
@@ -46,6 +47,8 @@ pub const VTable = struct {
     /// Returns true when any mesh currently exists for the given position.
     /// May be called from any thread.
     hasMesh: *const fn (*Implementation, std.Io, ChunkPos) bool,
+    /// Sets the voxelized objects the next draw shows. Only call on the main thread.
+    setVoxelObjects: *const fn (*Implementation, []const VoxelObject) anyerror!void,
     draw: *const fn (*Implementation, io: std.Io, target: DrawTarget, frame_ctx: FrameDrawContext, @Vector(3, f64), @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void,
     recreateSwapchain: *const fn (*Implementation, io: std.Io) anyerror!void,
 };
@@ -64,6 +67,12 @@ pub fn removeChunk(self: *@This(), io: std.Io, chunk_pos: ChunkPos) (std.Io.Canc
 /// Returns true when any mesh currently exists for the given position.
 pub fn hasMesh(self: *@This(), io: std.Io, chunk_pos: ChunkPos) bool {
     return self.vtable.hasMesh(self.userdata, io, chunk_pos);
+}
+
+/// Sets the voxelized objects the next draw shows, copying them. The renderer's buffers grow to fit, which frees
+/// buffers only submitted frames used, so call it on the main thread before `draw`, never while a frame is recorded.
+pub fn setVoxelObjects(self: *@This(), objects: []const VoxelObject) anyerror!void {
+    try self.vtable.setVoxelObjects(self.userdata, objects);
 }
 
 /// Draws all loaded chunk meshes to the screen from `viewpos`, looking along the unit

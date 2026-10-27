@@ -3,6 +3,7 @@ const std = @import("std");
 const tracy = @import("tracy");
 const zm = @import("zm");
 
+const VoxelObject = @import("../Renderer/VoxelObject.zig");
 const Sphere = @import("../world/structures/Sphere.zig").Sphere;
 const World = @import("../world/World.zig");
 const Key = @import("../Key.zig");
@@ -329,6 +330,335 @@ pub const Explosive = struct {
     }
 };
 
+/// How a visible entity looks, stored in `EntityRegistry.appearances`. It is a function of time, so the frame poses it
+/// at its own clock and the motion stays smooth however rarely the entity updates.
+pub const Appearance = union(enum) {
+    voxel_cube: VoxelCube.Motion,
+
+    /// User settings that change how entities look without changing what they do.
+    pub const Style = struct {
+        /// A rolling cube voxel is 2^-voxel_cube_shift blocks wide.
+        voxel_cube_shift: u3 = VoxelCube.default_voxel_shift,
+        /// The block every rolling cube material paints with.
+        voxel_cube_block: World.Block = .stone,
+    };
+
+    pub fn voxelObject(self: Appearance, now_ns: u64, style: Style) VoxelObject {
+        return switch (self) {
+            .voxel_cube => |motion| motion.voxelObject(now_ns, style),
+        };
+    }
+};
+
+/// A voxelized cube that tumbles as it falls under the player's body physics, then rolls in random directions on the
+/// ground, tipping over its leading bottom edge, and falls again off ledges. It tests the GPU-voxelized models: the
+/// frame poses it from `Motion` at its own time, so both motions stay smooth between updates.
+pub const VoxelCube = struct {
+    /// The cube removes itself this long after it spawns.
+    const lifetime_ns: u64 = 30 * std.time.ns_per_s;
+    /// Update delay while resting, which only has to notice the ground vanishing or a path opening.
+    const resting_poll_ms: u64 = 100;
+    /// Duration of one quarter turn.
+    const roll_ms: u64 = 500;
+    const roll_ns: u64 = roll_ms * std.time.ns_per_ms;
+    /// Rolls confirmed past the current one, so the cube never waits on an update between rolls.
+    const rolls_ahead: u32 = 2;
+    /// Tumble speed range while falling, in radians per second.
+    const min_spin: f32 = 2;
+    const max_spin: f32 = 6;
+    const quarter_turn = std.math.pi / 2.0;
+    const horizontal_directions: [4]@Vector(3, f64) = .{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
+    /// Edge length in blocks.
+    const size: f64 = 1;
+    /// 1/16-block voxels.
+    pub const default_voxel_shift: u3 = 4;
+    const rules: Physics.Body.Rules = .{ .gravity = true, .collisions = true, .zero_velocity = false };
+    /// A one-entry palette per block. The renderer keeps palettes across frames and compares them by identity, so they
+    /// must be static.
+    const single_block_palettes = palettes: {
+        var table: std.EnumArray(World.Block, [1]World.Block) = undefined;
+        for (std.enums.values(World.Block)) |block| table.set(block, .{block});
+        break :palettes table;
+    };
+
+    fn palette(block: World.Block) []const World.Block {
+        return single_block_palettes.getPtrConst(block);
+    }
+
+    body: Physics.Body,
+    spawn_ns: u64,
+    random: std.Random.DefaultPrng,
+    /// The orientation while falling or resting.
+    spin: Spin,
+    /// The current roll, or null while the body physics moves the cube.
+    roll: ?Roll = null,
+    /// Why the current roll stops after its confirmed rolls.
+    roll_end: RollEnd = .open,
+
+    const RollEnd = enum {
+        /// More rolls may still be confirmed.
+        open,
+        /// The next cell is solid, so the cube turns to another direction.
+        blocked,
+        /// The last confirmed roll ends over air, so the cube falls.
+        ledge,
+    };
+
+    /// How the frame poses the cube.
+    pub const Motion = union(enum) {
+        falling: Falling,
+        rolling: Roll,
+
+        pub fn voxelObject(self: Motion, now_ns: u64, style: Appearance.Style) VoxelObject {
+            return switch (self) {
+                inline else => |motion| motion.voxelObject(now_ns, style),
+            };
+        }
+    };
+
+    /// A constant turn about one axis from `start_ns`. A zero rate holds `initial`.
+    pub const Spin = struct {
+        start_ns: u64,
+        axis: @Vector(3, f32) = .{ 0, 1, 0 },
+        /// Radians per second.
+        rate: f32 = 0,
+        initial: VoxelObject.Rotation,
+
+        fn at(self: Spin, now_ns: u64) VoxelObject.Rotation {
+            const elapsed_s = @as(f64, @floatFromInt(now_ns -| self.start_ns)) / std.time.ns_per_s;
+            const angle: f32 = @floatCast(@mod(elapsed_s * self.rate, std.math.tau));
+            return VoxelObject.multiply(VoxelObject.axisAngle(self.axis, angle), self.initial);
+        }
+    };
+
+    /// The body's state at its last update, which the frame extrapolates to its own time.
+    pub const Falling = struct {
+        /// The frame poses the cube at most this far past the last update, so a late update cannot fling it.
+        const max_extrapolation_s: f64 = 0.1;
+
+        /// Cube center at `at_ns`.
+        position: @Vector(3, f64),
+        velocity: @Vector(3, f64),
+        /// Downward acceleration, 0 while resting.
+        gravity: f64,
+        at_ns: u64,
+        spin: Spin,
+
+        pub fn voxelObject(self: Falling, now_ns: u64, style: Appearance.Style) VoxelObject {
+            const dt = @min(@as(f64, @floatFromInt(now_ns -| self.at_ns)) / std.time.ns_per_s, max_extrapolation_s);
+            const fall: @Vector(3, f64) = .{ 0, -0.5 * self.gravity * dt * dt, 0 };
+            return .{
+                .model = .rolling_cube,
+                .position = self.position + self.velocity * @as(@Vector(3, f64), @splat(dt)) + fall,
+                .rotation = self.spin.at(now_ns),
+                .size = size,
+                .voxel_shift = style.voxel_cube_shift,
+                .palette = palette(style.voxel_cube_block),
+            };
+        }
+    };
+
+    /// Quarter turns along one horizontal direction, each tipping the cube over its leading bottom edge.
+    pub const Roll = struct {
+        /// Cube center at rest before the first roll.
+        start: @Vector(3, f64),
+        /// Unit roll direction along x or z.
+        direction: @Vector(3, f64),
+        start_ns: u64,
+        /// Quarter turns confirmed so far. The cube rests after the last.
+        rolls: u32 = 0,
+        /// Axis-aligned orientation at `start`.
+        orientation: VoxelObject.Rotation,
+
+        /// Quarter turns done at `now_ns`, fractional mid-roll.
+        fn progress(self: Roll, now_ns: u64) f64 {
+            const elapsed: f64 = @floatFromInt(now_ns -| self.start_ns);
+            return @min(elapsed / @as(f64, @floatFromInt(roll_ns)), @as(f64, @floatFromInt(self.rolls)));
+        }
+
+        /// Cube center at rest after `rolls` quarter turns.
+        fn restAfter(self: Roll, rolls: f64) @Vector(3, f64) {
+            return self.start + self.direction * @as(@Vector(3, f64), @splat(rolls));
+        }
+
+        /// Rolling toward `direction` turns about up x direction.
+        fn axis(self: Roll) @Vector(3, f32) {
+            return @floatCast(@Vector(3, f64){ self.direction[2], 0, -self.direction[0] });
+        }
+
+        fn orientationAfter(self: Roll, quarter_turns: f64) VoxelObject.Rotation {
+            const angle: f32 = @floatCast(@mod(quarter_turns, 4) * quarter_turn);
+            return VoxelObject.multiply(VoxelObject.axisAngle(self.axis(), angle), self.orientation);
+        }
+
+        pub fn voxelObject(self: Roll, now_ns: u64, style: Appearance.Style) VoxelObject {
+            const progress_turns = self.progress(now_ns);
+            const step = @floor(progress_turns);
+            const rest = self.restAfter(step);
+            const pivot = rest + (self.direction - @Vector(3, f64){ 0, 1, 0 }) * @as(@Vector(3, f64), @splat(0.5 * size));
+            const arm: @Vector(3, f32) = @floatCast(rest - pivot);
+            const turn = VoxelObject.axisAngle(self.axis(), @floatCast((progress_turns - step) * quarter_turn));
+            return .{
+                .model = .rolling_cube,
+                .position = pivot + @as(@Vector(3, f64), VoxelObject.rotate(turn, arm)),
+                .rotation = self.orientationAfter(progress_turns),
+                .size = size,
+                .voxel_shift = style.voxel_cube_shift,
+                .palette = palette(style.voxel_cube_block),
+            };
+        }
+    };
+
+    /// A cube centered on `position` with a random tumble. `spawn_ns` is on the `EntityRegistry.nowNs` clock.
+    pub fn init(io: std.Io, position: @Vector(3, f64), spawn_ns: u64) @This() {
+        var seed: u64 = undefined;
+        io.random(std.mem.asBytes(&seed));
+        var random: std.Random.DefaultPrng = .init(seed);
+        return .{
+            .body = .{ .pos = position, .mover = .{ .bounding_box = Physics.Mover.boxFor(size, size) }, .last_update = .now(io, .awake) },
+            .spawn_ns = spawn_ns,
+            .spin = randomSpin(random.random(), spawn_ns),
+            .random = random,
+        };
+    }
+
+    fn randomSpin(random: std.Random, start_ns: u64) Spin {
+        var axis: @Vector(3, f32) = .{ 0, 1, 0 };
+        // Rejection sampling inside the unit ball gives a uniform direction.
+        for (0..16) |_| {
+            const candidate: @Vector(3, f32) = .{ random.float(f32) * 2 - 1, random.float(f32) * 2 - 1, random.float(f32) * 2 - 1 };
+            const length_squared = @reduce(.Add, candidate * candidate);
+            if (length_squared > 0.01 and length_squared <= 1) {
+                axis = candidate / @as(@Vector(3, f32), @splat(@sqrt(length_squared)));
+                break;
+            }
+        }
+        return .{ .start_ns = start_ns, .axis = axis, .rate = min_spin + random.float(f32) * (max_spin - min_spin), .initial = VoxelObject.identity };
+    }
+
+    /// Moves the cube by body physics or by its roll, then publishes how it looks.
+    pub fn update(ptr: *Entity.Implementation, ctx: Entity.UpdateContext) error{ Canceled, Unrecoverable, OutOfMemory }!void {
+        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "updateVoxelCube" });
+        defer zone.end();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (ctx.now_ns -| self.spawn_ns >= lifetime_ns) return ctx.delete();
+        var reader: World.Reader = .{ .world = ctx.world };
+        defer reader.clear(ctx.io);
+
+        var resting = false;
+        if (self.roll == null) {
+            self.body.update(ctx.io, ctx.allocator, ctx.world, rules) catch |err| return mapError(err);
+            // A landed body's collision zeroes the velocity gravity added this step.
+            resting = @reduce(.And, self.body.velocity == @as(@Vector(3, f64), @splat(0)));
+            if (resting) try self.startRoll(ctx, &reader, VoxelObject.nearestAxisAligned(self.spin.at(ctx.now_ns)));
+        }
+        if (self.roll != null) {
+            try self.advanceRoll(ctx, &reader);
+            // A roll that ended blocked with no free direction rests; one that ended over a ledge falls.
+            if (self.roll == null) resting = self.roll_end == .blocked;
+        }
+
+        if (self.roll) |roll| {
+            publish(ctx, .{ .voxel_cube = .{ .rolling = roll } });
+            ctx.reschedule(roll_ms / 2);
+            return;
+        }
+        publish(ctx, .{
+            .voxel_cube = .{
+                .falling = .{
+                    .position = self.body.pos,
+                    .velocity = self.body.velocity,
+                    .gravity = if (resting) 0 else self.body.gravity,
+                    // Body time and `EntityRegistry.nowNs` share the awake clock.
+                    .at_ns = @intCast(@max(self.body.last_update.toNanoseconds(), 0)),
+                    .spin = self.spin,
+                },
+            },
+        });
+        ctx.reschedule(if (resting) resting_poll_ms else 0);
+    }
+
+    /// Starts rolling from the body's position in a random free direction, or stays put when every direction is blocked.
+    /// The spin stops at `orientation`, which the roll starts from.
+    fn startRoll(self: *@This(), ctx: Entity.UpdateContext, reader: *World.Reader, orientation: VoxelObject.Rotation) !void {
+        self.spin = .{ .start_ns = ctx.now_ns, .initial = orientation };
+        var directions = horizontal_directions;
+        self.random.random().shuffle(@Vector(3, f64), &directions);
+        for (directions) |direction| {
+            if (try self.collides(ctx, reader, self.body.pos + direction * @as(@Vector(3, f64), @splat(size)))) continue;
+            self.roll = .{ .start = self.body.pos, .direction = direction, .start_ns = ctx.now_ns, .orientation = orientation };
+            self.roll_end = .open;
+            return;
+        }
+    }
+
+    /// Confirms rolls ahead of the motion. Once the cube rests after the last one, it turns at a wall and falls at a ledge.
+    fn advanceRoll(self: *@This(), ctx: Entity.UpdateContext, reader: *World.Reader) !void {
+        const roll = &self.roll.?;
+        const done: u32 = @intFromFloat(@floor(roll.progress(ctx.now_ns)));
+        while (self.roll_end == .open and roll.rolls < done + rolls_ahead) {
+            const next = roll.restAfter(@floatFromInt(roll.rolls + 1));
+            if (try self.collides(ctx, reader, next)) {
+                self.roll_end = .blocked;
+                break;
+            }
+            roll.rolls += 1;
+            if (!try self.isSupported(ctx, reader, next)) self.roll_end = .ledge;
+        }
+        if (done < roll.rolls or self.roll_end == .open) return;
+
+        // At rest after the last roll: hand the cube back to the body physics.
+        const finished = roll.*;
+        const orientation = VoxelObject.nearestAxisAligned(finished.orientationAfter(@floatFromInt(finished.rolls)));
+        self.roll = null;
+        self.body.pos = finished.restAfter(@floatFromInt(finished.rolls));
+        self.body.velocity = @splat(0);
+        self.body.last_update = .now(ctx.io, .awake);
+        self.spin = .{ .start_ns = ctx.now_ns, .initial = orientation };
+        if (self.roll_end == .blocked) try self.startRoll(ctx, reader, orientation);
+    }
+
+    /// A lost appearance only hides the cube until its next update, so running out of memory here is not fatal.
+    fn publish(ctx: Entity.UpdateContext, appearance: Appearance) void {
+        ctx.registry.appearances.set(ctx.io, ctx.allocator, ctx.uuid, appearance) catch std.log.warn("VoxelCube: out of memory publishing its appearance", .{});
+    }
+
+    fn collides(self: *const @This(), ctx: Entity.UpdateContext, reader: *World.Reader, position: @Vector(3, f64)) !bool {
+        return self.body.mover.collides(ctx.io, ctx.allocator, position, reader) catch |err| mapError(err);
+    }
+
+    fn isSupported(self: *const @This(), ctx: Entity.UpdateContext, reader: *World.Reader, position: @Vector(3, f64)) !bool {
+        return self.body.mover.isSupported(ctx.io, ctx.allocator, position, reader) catch |err| mapError(err);
+    }
+
+    fn mapError(err: anyerror) error{ Canceled, Unrecoverable, OutOfMemory } {
+        return switch (err) {
+            error.Canceled => error.Canceled,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.Unrecoverable,
+        };
+    }
+
+    pub const unload = Entity.DestroyUnload(@This()).unload;
+
+    pub fn getInterface(_: *const @This()) Entity.Interface {
+        return .{ .unload = unload, .update = update };
+    }
+};
+
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "VoxelCube roll lands one block ahead per quarter turn and lifts over the pivot mid-roll" {
+    const roll: VoxelCube.Roll = .{ .start = .{ 4, 10, -2 }, .direction = .{ 1, 0, 0 }, .start_ns = 0, .rolls = 3, .orientation = VoxelObject.identity };
+    for ([_]u64{ 0, 1, 2, 3, 5 }) |turns| {
+        const object = roll.voxelObject(turns * VoxelCube.roll_ns, .{});
+        const landed: f64 = @floatFromInt(@min(turns, roll.rolls));
+        try std.testing.expectApproxEqAbs(4 + landed, object.position[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f64, 10), object.position[1], 1e-5);
+    }
+    const halfway = roll.voxelObject(VoxelCube.roll_ns / 2, .{});
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), halfway.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.5 + std.math.sqrt1_2), halfway.position[1], 1e-5);
 }

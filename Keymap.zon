@@ -10,6 +10,7 @@
     .use_item_secondary = .{ .primary = .mouse_right, .alternate = null },
     .use_item_tertiary = .{ .primary = .f, .alternate = null },
     .spawn_explosive = .{ .primary = .t, .alternate = null },
+    .spawn_voxel_test = .{ .primary = .u, .alternate = null },
     .hotbar_slot_1 = .{ .primary = .@"1", .alternate = null },
     .hotbar_slot_2 = .{ .primary = .@"2", .alternate = null },
     .hotbar_slot_3 = .{ .primary = .@"3", .alternate = null },

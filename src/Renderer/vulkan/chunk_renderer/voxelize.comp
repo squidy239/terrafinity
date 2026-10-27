@@ -1,0 +1,378 @@
+#version 460 core
+
+#include "meshlet.glsl"
+
+// Voxelizes one posed triangle model per workgroup into a 32^3 grid, then packs the grid's exposed voxel faces into
+// meshlets in `dynamic_faces` and writes the object's instance, so the chunk cull, task, and mesh stages draw it like
+// a chunk. Faces stay 1x1: the grid changes every frame, so greedy merging would cost more than it saves.
+// A direction's faces are sorted by material and packed 16 to a meshlet, so a meshlet may hold several materials and
+// starts the next one where a 16-material palette would overflow. An object may use any number of materials.
+
+layout(local_size_x = 128) in;
+
+const uint grid_cells = chunk_size * chunk_size * chunk_size;
+// voxel_meshlet_capacity and voxel_meshlet_words must equal gpu.zig's.
+const uint voxel_meshlet_capacity = 512u;
+// A meshlet reserves the largest palette it can need, one material per face (two per word), then its faces.
+const uint voxel_palette_words = meshlet_max_faces / 2u;
+const uint voxel_meshlet_words = voxel_palette_words + meshlet_max_faces;
+const uint voxel_data_start = voxel_meshlet_capacity * meshlet_header_words;
+// After the meshlets: the last voxelization's meshlet count and packed direction ends (gpu.voxel_object_words).
+const uint voxel_summary_word = voxel_data_start + voxel_meshlet_capacity * voxel_meshlet_words;
+// A painted voxel holds (distance to the painting triangle's plane in 1/256 voxels) << 16 | palette index.
+const uint unpainted = 0xFFFFFFFFu;
+const float paint_distance_steps = 256.0;
+
+// Mirrors gpu.VoxelParams.
+struct VoxelParams {
+    // Rows of the affine model-to-grid map. Grid units are voxels, with voxel centers on whole coordinates.
+    vec4 model_to_grid[3];
+    // The instance's origin_scale: absolute position of voxel (0, 0, 0)'s center and the voxel size in blocks.
+    vec4 origin_scale;
+    uint instance;
+    uint data_word;
+    uint first_triangle;
+    uint triangle_count;
+    // The object's materials: texture indices at voxel_palette[palette_word...].
+    uint palette_word;
+    uint palette_count;
+    // The object's counter scratch at voxel_counters[counter_word...]: per group a face count, then per group an
+    // emit cursor, then per group plus one a first meshlet.
+    uint counter_word;
+    // Nonzero when the region already holds this pose's meshlets: only the instance is rewritten.
+    uint reuse;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VoxelParamsBuffer {
+    VoxelParams items[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VertexBuffer {
+    vec4 items[];
+};
+
+// xyz: vertex indices, w: palette index.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TriangleBuffer {
+    uvec4 items[];
+};
+
+// Written and read back by other invocations of the same workgroup, so the writes must be coherent.
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CoherentWords {
+    uint words[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer InstanceWrites {
+    Instance items[];
+};
+
+// Occupancy: bit z of column (x, y) is voxel (x, y, z).
+shared uint s_columns[chunk_size * chunk_size];
+// Each direction's exposed faces and exclusive meshlet end.
+shared uint s_face_totals[6], s_meshlet_ends[6];
+
+uint columnIndex(uint x, uint y) {
+    return x * chunk_size + y;
+}
+
+uint cellIndex(uvec3 cell) {
+    return columnIndex(cell.x, cell.y) * chunk_size + cell.z;
+}
+
+// A model vertex in grid space. Animation replaces this rigid transform, for example with skinning.
+vec3 posedVertex(VoxelParams params, uint index) {
+    vec4 model = vec4(VertexBuffer(pc.globals.voxel_vertices).items[index].xyz, 1.0);
+    return vec3(dot(params.model_to_grid[0], model), dot(params.model_to_grid[1], model), dot(params.model_to_grid[2], model));
+}
+
+// Edge function of p against edge a -> b, evaluated in one canonical endpoint order so the two triangles sharing an
+// edge get exactly opposite values, and a column on that edge flips its parity exactly once.
+float edgeFunction(vec2 a, vec2 b, vec2 p) {
+    bool swapped = a.x > b.x || (a.x == b.x && a.y > b.y);
+    vec2 low = swapped ? b : a, high = swapped ? a : b;
+    float e = (high.x - low.x) * (p.y - low.y) - (high.y - low.y) * (p.x - low.x);
+    return swapped ? -e : e;
+}
+
+// Tie rule: a point exactly on an edge belongs to exactly one of the two counterclockwise triangles sharing it.
+bool insideEdge(vec2 a, vec2 b, float e) {
+    vec2 edge = b - a;
+    return e > 0.0 || (e == 0.0 && (edge.y > 0.0 || (edge.y == 0.0 && edge.x < 0.0)));
+}
+
+// Parity fill along z: every column whose center lies in the triangle's xy projection flips the voxels above the
+// crossing. A closed mesh crosses each column an even number of times, so the voxels inside end up set.
+void fillTriangle(vec3 a, vec3 b, vec3 c) {
+    float area = edgeFunction(a.xy, b.xy, c.xy);
+    // An edge-on triangle crosses no column center; the faces around it close the volume.
+    if (area == 0.0) return;
+    if (area < 0.0) {
+        vec3 swap = b;
+        b = c;
+        c = swap;
+    }
+    ivec2 low = max(ivec2(ceil(min(min(a.xy, b.xy), c.xy))), ivec2(0));
+    ivec2 high = min(ivec2(floor(max(max(a.xy, b.xy), c.xy))), ivec2(chunk_size - 1u));
+    for (int x = low.x; x <= high.x; x++) {
+        for (int y = low.y; y <= high.y; y++) {
+            vec2 p = vec2(x, y);
+            float ea = edgeFunction(b.xy, c.xy, p), eb = edgeFunction(c.xy, a.xy, p), ec = edgeFunction(a.xy, b.xy, p);
+            if (!insideEdge(b.xy, c.xy, ea) || !insideEdge(c.xy, a.xy, eb) || !insideEdge(a.xy, b.xy, ec)) continue;
+            float z = (ea * a.z + eb * b.z + ec * c.z) / (ea + eb + ec);
+            // Voxels whose centers lie above the crossing flip. A crossing below the grid flips the whole column.
+            int first = clamp(int(floor(z)) + 1, 0, int(chunk_size));
+            if (first < int(chunk_size)) atomicXor(s_columns[columnIndex(uint(x), uint(y))], ~0u << uint(first));
+        }
+    }
+}
+
+// Paints the voxels on both sides of the triangle with its material. Projecting along the dominant normal axis keeps
+// the slope along the other axes at most 1, so the inside voxel behind every exposed face sits next to a crossing.
+// Columns within half a voxel of the triangle also count, to reach its edges. Where triangles overlap, the nearest
+// plane wins through atomicMin, so a voxel on an edge keeps one material instead of flickering between them.
+void paintTriangle(vec3 a, vec3 b, vec3 c, uint material, CoherentWords materials, uint base) {
+    vec3 normal = cross(b - a, c - a);
+    vec3 extent = abs(normal);
+    uint d = extent.x >= extent.y && extent.x >= extent.z ? 0u : (extent.y >= extent.z ? 1u : 2u);
+    if (extent[d] == 0.0) return;
+    vec3 unit_normal = normalize(normal);
+    uint u = (d + 1u) % 3u, v = (d + 2u) % 3u;
+    vec2 ua = vec2(a[u], a[v]), ub = vec2(b[u], b[v]), uc = vec2(c[u], c[v]);
+    float orientation = sign(edgeFunction(ua, ub, uc));
+    float depth_low = min(min(a[d], b[d]), c[d]), depth_high = max(max(a[d], b[d]), c[d]);
+    ivec2 low = max(ivec2(ceil(min(min(ua, ub), uc) - 0.5)), ivec2(0));
+    ivec2 high = min(ivec2(floor(max(max(ua, ub), uc) + 0.5)), ivec2(chunk_size - 1u));
+    for (int i = low.x; i <= high.x; i++) {
+        for (int j = low.y; j <= high.y; j++) {
+            vec2 p = vec2(i, j);
+            // Signed distances to the three edges, positive inside.
+            float da = orientation * edgeFunction(ub, uc, p) / length(uc - ub);
+            float db = orientation * edgeFunction(uc, ua, p) / length(ua - uc);
+            float dc = orientation * edgeFunction(ua, ub, p) / length(ub - ua);
+            if (min(min(da, db), dc) < -0.5) continue;
+            float depth = a[d] - (normal[u] * (p.x - ua.x) + normal[v] * (p.y - ua.y)) / normal[d];
+            depth = clamp(depth, depth_low, depth_high);
+            int first = int(floor(depth));
+            for (int k = max(first, 0); k <= min(first + 1, int(chunk_size) - 1); k++) {
+                uvec3 cell;
+                cell[d] = uint(k);
+                cell[u] = uint(i);
+                cell[v] = uint(j);
+                uint distance = uint(min(abs(dot(unit_normal, vec3(cell) - a)) * paint_distance_steps, float(0xFFFFu)));
+                atomicMin(materials.words[base + cellIndex(cell)], (distance << 16u) | material);
+            }
+        }
+    }
+}
+
+// Voxels of column (x, y) whose face toward `direction` borders an empty voxel or the grid edge.
+uint exposedMask(uint x, uint y, uint direction) {
+    uint column = s_columns[columnIndex(x, y)];
+    switch (direction) {
+        case 0u: return x + 1u < chunk_size ? column & ~s_columns[columnIndex(x + 1u, y)] : column;
+        case 1u: return x > 0u ? column & ~s_columns[columnIndex(x - 1u, y)] : column;
+        case 2u: return y + 1u < chunk_size ? column & ~s_columns[columnIndex(x, y + 1u)] : column;
+        case 3u: return y > 0u ? column & ~s_columns[columnIndex(x, y - 1u)] : column;
+        case 4u: return column & ~(column >> 1u);
+        default: return column & ~(column << 1u);
+    }
+}
+
+// The palette index painted on a voxel, or on a painted neighbor when the paint missed it, else 0.
+uint voxelMaterial(CoherentWords materials, uint base, uvec3 cell) {
+    uint painted = materials.words[base + cellIndex(cell)];
+    for (uint direction = 0u; painted == unpainted && direction < 6u; direction++) {
+        ivec3 neighbor = ivec3(cell);
+        neighbor[direction >> 1u] += directionPositive(direction) ? 1 : -1;
+        if (all(greaterThanEqual(neighbor, ivec3(0))) && all(lessThan(neighbor, ivec3(chunk_size)))) painted = materials.words[base + cellIndex(uvec3(neighbor))];
+    }
+    return painted == unpainted ? 0u : painted & 0xFFFFu;
+}
+
+// The object's counter scratch: per group a face count, then an emit cursor, then the group's first face within its
+// direction. A group is direction * palette_count + material, so a direction's faces run sorted by material.
+struct Counters {
+    CoherentWords words;
+    uint base;
+    uint groups;
+};
+
+uint countIndex(Counters counters, uint group) {
+    return counters.base + group;
+}
+
+uint cursorIndex(Counters counters, uint group) {
+    return counters.base + counters.groups + group;
+}
+
+uint startIndex(Counters counters, uint group) {
+    return counters.base + 2u * counters.groups + group;
+}
+
+const uint pass_count = 0u, pass_emit = 1u;
+
+uint meshletStart(uint direction) {
+    return direction == 0u ? 0u : s_meshlet_ends[direction - 1u];
+}
+
+// The index in its meshlet's palette of a face in `group` at `face` within its direction: the non-empty groups
+// before it whose faces reach into the meshlet. A meshlet holds 16 faces, so it spans at most 16 materials.
+uint paletteIndex(Counters counters, uint group, uint first_group, uint meshlet_first_face) {
+    uint index = 0u;
+    for (uint g = group; g > first_group; g--) {
+        uint before = g - 1u;
+        uint count = counters.words.words[countIndex(counters, before)];
+        if (count == 0u) continue;
+        if (counters.words.words[startIndex(counters, before)] + count <= meshlet_first_face) break;
+        index++;
+    }
+    return index;
+}
+
+// Visits this lane's exposed voxel faces. pass_count adds each to its group's count. pass_emit writes each into its
+// direction's meshlets, dropping faces past the direction's last meshlet.
+void visitExposedFaces(uint pass, VoxelParams params, CoherentWords materials, uint material_base, Counters counters, CoherentWords words) {
+    for (uint column = gl_LocalInvocationIndex; column < chunk_size * chunk_size; column += gl_WorkGroupSize.x) {
+        uint x = column / chunk_size, y = column % chunk_size;
+        for (uint direction = 0u; direction < 6u; direction++) {
+            uvec3 axes = directionAxes(direction);
+            for (uint mask = exposedMask(x, y, direction); mask != 0u; mask &= mask - 1u) {
+                uvec3 cell = uvec3(x, y, uint(findLSB(mask)));
+                uint material = min(voxelMaterial(materials, material_base, cell), params.palette_count - 1u);
+                uint group = direction * params.palette_count + material;
+                if (pass == pass_count) {
+                    atomicAdd(counters.words.words[countIndex(counters, group)], 1u);
+                    continue;
+                }
+                uint face_index = counters.words.words[startIndex(counters, group)] + atomicAdd(counters.words.words[cursorIndex(counters, group)], 1u);
+                uint meshlet = meshletStart(direction) + face_index / meshlet_max_faces;
+                if (meshlet >= s_meshlet_ends[direction]) continue;
+                uint meshlet_first_face = face_index - face_index % meshlet_max_faces;
+                uint palette_index = paletteIndex(counters, group, direction * params.palette_count, meshlet_first_face);
+                // Face bits: u 0..4, v 5..9, layer 10..14, extents 15..24 (zero: 1x1), palette index 25..29.
+                uint face = cell[axes.y] | (cell[axes.z] << 5u) | (cell[axes.x] << 10u) | (palette_index << 25u);
+                words.words[params.data_word + voxel_data_start + meshlet * voxel_meshlet_words + voxel_palette_words + face_index % meshlet_max_faces] = face;
+            }
+        }
+    }
+}
+
+// Writes the object's instance from its region's summary of the last voxelization.
+void writeInstance(VoxelParams params, CoherentWords words) {
+    uint summary = params.data_word + voxel_summary_word;
+    Instance instance;
+    instance.origin_scale = params.origin_scale;
+    instance.data_word = params.data_word;
+    instance.meshlet_count = words.words[summary];
+    instance.flags = instance_dynamic;
+    for (uint i = 0u; i < 3u; i++) instance.direction_ends[i] = words.words[summary + 1u + i];
+    instance.pad0 = 0u;
+    instance.pad1 = 0u;
+    InstanceWrites(pc.globals.instances).items[params.instance] = instance;
+}
+
+void main() {
+    uint object = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    VoxelParams params = VoxelParamsBuffer(pc.globals.voxel_objects).items[object];
+    CoherentWords materials = CoherentWords(pc.globals.voxel_materials);
+    CoherentWords words = CoherentWords(pc.globals.dynamic_faces);
+    uint material_base = object * grid_cells;
+    Counters counters = Counters(CoherentWords(pc.globals.voxel_counters), params.counter_word, 6u * params.palette_count);
+
+    // A reused pose keeps its meshlets. The instance still needs rewriting: a dirty-range instance upload can
+    // overwrite it with the CPU's stub copy. params is uniform, so the whole workgroup returns together.
+    if (params.reuse != 0u) {
+        if (lane == 0u) writeInstance(params, words);
+        return;
+    }
+
+    for (uint i = lane; i < chunk_size * chunk_size; i += gl_WorkGroupSize.x) s_columns[i] = 0u;
+    for (uint i = lane; i < grid_cells; i += gl_WorkGroupSize.x) materials.words[material_base + i] = unpainted;
+    // Counts and cursors; the starts are written before they are read.
+    for (uint i = lane; i < 2u * counters.groups; i += gl_WorkGroupSize.x) counters.words.words[counters.base + i] = 0u;
+    memoryBarrierBuffer();
+    barrier();
+
+    TriangleBuffer triangles = TriangleBuffer(pc.globals.voxel_triangles);
+    for (uint t = lane; t < params.triangle_count; t += gl_WorkGroupSize.x) {
+        uvec4 triangle = triangles.items[params.first_triangle + t];
+        vec3 a = posedVertex(params, triangle.x), b = posedVertex(params, triangle.y), c = posedVertex(params, triangle.z);
+        fillTriangle(a, b, c);
+        paintTriangle(a, b, c, min(triangle.w, params.palette_count - 1u), materials, material_base);
+    }
+    memoryBarrierShared();
+    memoryBarrierBuffer();
+    barrier();
+
+    visitExposedFaces(pass_count, params, materials, material_base, counters, words);
+    memoryBarrierBuffer();
+    barrier();
+
+    // Lay out each direction's groups back to back. Meshlets past the capacity drop their faces.
+    if (lane == 0u) {
+        uint end = 0u;
+        for (uint direction = 0u; direction < 6u; direction++) {
+            uint faces = 0u;
+            for (uint group = direction * params.palette_count; group < (direction + 1u) * params.palette_count; group++) {
+                counters.words.words[startIndex(counters, group)] = faces;
+                faces += counters.words.words[countIndex(counters, group)];
+            }
+            s_face_totals[direction] = faces;
+            end += min((faces + meshlet_max_faces - 1u) / meshlet_max_faces, voxel_meshlet_capacity - end);
+            s_meshlet_ends[direction] = end;
+        }
+        uint summary = params.data_word + voxel_summary_word;
+        words.words[summary] = end;
+        for (uint i = 0u; i < 3u; i++) words.words[summary + 1u + i] = s_meshlet_ends[2u * i] | (s_meshlet_ends[2u * i + 1u] << 16u);
+        writeInstance(params, words);
+    }
+    barrier();
+
+    visitExposedFaces(pass_emit, params, materials, material_base, counters, words);
+    memoryBarrierBuffer();
+    barrier();
+
+    WordBuffer palette = WordBuffer(pc.globals.voxel_palette);
+    for (uint meshlet = lane; meshlet < s_meshlet_ends[5]; meshlet += gl_WorkGroupSize.x) {
+        uint direction = 0u;
+        while (meshlet >= s_meshlet_ends[direction]) direction++;
+        uint first_face = (meshlet - meshletStart(direction)) * meshlet_max_faces;
+        uint face_count = min(meshlet_max_faces, s_face_totals[direction] - first_face);
+        uint meshlet_word = voxel_data_start + meshlet * voxel_meshlet_words;
+
+        // The palette lists the materials of the groups reaching into this meshlet, in group order as paletteIndex
+        // counts. At most one per face, so it fits the reserved words.
+        uint packed_palette[voxel_palette_words];
+        uint palette_count = 0u;
+        for (uint material = 0u; material < params.palette_count; material++) {
+            uint group = direction * params.palette_count + material;
+            uint count = counters.words.words[countIndex(counters, group)];
+            uint start = counters.words.words[startIndex(counters, group)];
+            if (count == 0u || start + count <= first_face || start >= first_face + face_count) continue;
+            uint texture = palette.words[params.palette_word + material] & 0xFFFFu;
+            packed_palette[palette_count / 2u] = (palette_count & 1u) == 0u ? texture : packed_palette[palette_count / 2u] | (texture << 16u);
+            palette_count++;
+        }
+        // The mesh stage reads the faces right after the palette, so the palette ends where the faces begin.
+        uint palette_words = (palette_count + 1u) / 2u;
+        uint data_offset = meshlet_word + voxel_palette_words - palette_words;
+        for (uint i = 0u; i < palette_words; i++) words.words[params.data_word + data_offset + i] = packed_palette[i];
+
+        uvec3 axes = directionAxes(direction);
+        uvec3 low = uvec3(chunk_size - 1u), high = uvec3(0u);
+        for (uint i = 0u; i < face_count; i++) {
+            uint face = words.words[params.data_word + meshlet_word + voxel_palette_words + i];
+            uvec3 cell;
+            cell[axes.y] = face & 31u;
+            cell[axes.z] = (face >> 5u) & 31u;
+            cell[axes.x] = (face >> 10u) & 31u;
+            low = min(low, cell);
+            high = max(high, cell);
+        }
+        uint header_word = params.data_word + meshlet * meshlet_header_words;
+        words.words[header_word] = data_offset;
+        words.words[header_word + 1u] = low.x | (low.y << 5u) | (low.z << 10u) | (high.x << 15u) | (high.y << 20u) | (high.z << 25u);
+        words.words[header_word + 2u] = direction | ((face_count - 1u) << 3u) | ((palette_count - 1u) << 8u);
+        words.words[header_word + 3u] = 0u;
+    }
+}

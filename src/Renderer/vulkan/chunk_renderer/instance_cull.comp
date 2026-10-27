@@ -56,8 +56,11 @@ void main() {
     View view = pc.globals.views[pc.view + gl_WorkGroupID.y];
     bool shadow = (view.flags & view_shadow) != 0u, occlusion = (view.flags & view_occlusion) != 0u;
     bool transparent = (instance.flags & instance_transparent) != 0u;
+    bool dynamic = (instance.flags & instance_dynamic) != 0u;
     float scale = instance.origin_scale.w;
     if ((shadow || pc.phase == phase_early) && transparent) return;
+    // Dynamic instances draw in the main early pass only, without history or Hi-Z tests, and cast no shadow.
+    if (dynamic && (shadow || pc.phase != phase_early)) return;
     // Chunks too small for a cascade's texels never reach its shadow map.
     if (shadow && scale * float(chunk_size) < view.eye.w) return;
 
@@ -65,7 +68,7 @@ void main() {
     uint history_bit = 1u << view.visibility_bit;
     bool visible_last_frame = (pc.globals.instance_visibility.words[instance_index] & history_bit) != 0u;
     // The early pass emits only instances visible last frame, before the frustum test.
-    if (pc.phase == phase_early && occlusion && !visible_last_frame) return;
+    if (pc.phase == phase_early && occlusion && !visible_last_frame && !dynamic) return;
 
     // Faces sit on block faces, so the mesh spans [origin - 0.5, origin + 31.5] blocks.
     vec3 relative = instance.origin_scale.xyz - view.eye.xyz;

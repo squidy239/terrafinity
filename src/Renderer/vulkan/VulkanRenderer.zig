@@ -30,6 +30,7 @@ const vtable: Renderer.VTable = .{
     .addChunk = vtableAddChunk,
     .removeChunk = vtableRemoveChunk,
     .hasMesh = vtableHasMesh,
+    .setVoxelObjects = vtableSetVoxelObjects,
     .draw = vtableDraw,
     .recreateSwapchain = vtableRecreateSwapchain,
 };
@@ -338,6 +339,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     // No-op when unchanged. Must run before any command buffer records.
     try self.shadow.recreate(io, shadow_config);
 
+    // `setVoxelObjects` and `publishPending` add to the batch total checked here.
     try self.scene.ensureBatchCapacity();
 
     try self.dev.resetCommandBuffer(frame_ctx.cmd_buffer, .{});
@@ -459,6 +461,10 @@ fn vtableRemoveChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos:
 
 fn vtableHasMesh(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos) bool {
     return rendererFrom(user_data).chunk.hasMesh(io, chunk_pos);
+}
+
+fn vtableSetVoxelObjects(user_data: *Renderer.Implementation, objects: []const Renderer.VoxelObject) anyerror!void {
+    try rendererFrom(user_data).chunk.setVoxelObjects(objects);
 }
 
 fn vtableDraw(user_data: *Renderer.Implementation, io: std.Io, target: Renderer.DrawTarget, frame_ctx: FrameDrawContext, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {

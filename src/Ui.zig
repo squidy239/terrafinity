@@ -548,6 +548,7 @@ const SettingsGroup = enum {
     controls,
     key_bindings,
     player,
+    entities,
     rendering,
     sky,
     shadows,
@@ -566,7 +567,7 @@ const SettingsGroup = enum {
 
 /// The group list's headings and their buttons, in page order.
 const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
-    .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player } },
+    .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player, .entities } },
     .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .shadows, .screenshots } },
     .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
 };
@@ -1076,6 +1077,13 @@ fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, option
         }),
         .key_bindings => self.drawKeyBindings(io),
         .player => drawPlayerSettings(options),
+        .entities => {
+            settingsSubheading("Rolling Cube", settingsId("entities.voxel_cube"));
+            settingsNumbers(options, settings_root_id, "entities.", .{
+                .{ "Voxel Size (log2 voxels per block)", "voxel_cube_shift", 0, null },
+            });
+            settingsEnums(options, settings_root_id, "entities.", .{.{ "Block", "voxel_cube_block" }});
+        },
         .rendering => drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
         .sky => self.drawSkySettings(render_options),
         .shadows => self.drawShadowSettings(&render_options.shadow),

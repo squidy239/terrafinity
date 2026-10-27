@@ -25,7 +25,7 @@ void main()
     vec3 normal = directionInwardNormal(side);
     float sun_day = pc.sun.w;
 
-    frag_color = texture(textures[nonuniformEXT(faceMaterial(face_info))], faceUv(frag_pos, side, pc.view));
+    frag_color = texture(textures[nonuniformEXT(faceMaterial(face_info))], faceUv(frag_pos, face_info, pc.view));
     // directionInwardNormal gives inward normals, so Lambert is dot(normal, -sun_dir).
     float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
     // The ambient term stays unshadowed so shadowed areas keep a floor; only direct sun darkens.

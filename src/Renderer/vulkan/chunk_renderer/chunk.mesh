@@ -28,7 +28,7 @@ shared vec3 s_face_min[meshlet_max_faces], s_face_size[meshlet_max_faces];
 void main() {
     View view = pc.globals.views[pc.view];
     Instance instance = pc.globals.instances.items[payload.instance];
-    WordBuffer words = pc.globals.faces;
+    WordBuffer words = WordBuffer(instanceWordsAddress(instance));
     uint header_word = instance.data_word + payload.meshlets[gl_WorkGroupID.x] * meshlet_header_words;
     uint data_word = instance.data_word + words.words[header_word];
     HeaderInfo header = headerInfo(words.words[header_word + 2u]);
@@ -74,6 +74,7 @@ void main() {
         gl_MeshVerticesEXT[vertex].gl_Position = view.projview * vec4(position, 1.0);
     }
 
+    uint scale_shift = scaleShift(scale);
     // Both triangles of a face share its palette lookup.
     for (uint face_index = gl_LocalInvocationIndex; face_index < face_count; face_index += gl_WorkGroupSize.x) {
         uint base = face_index * 4u;
@@ -82,7 +83,7 @@ void main() {
         if (!depth_only) {
             uint palette_index = (s_faces[face_index] >> 25u) & 31u;
             uint material = (s_palette[palette_index / 2u] >> (16u * (palette_index & 1u))) & 0xFFFFu;
-            uint face_info = packFaceInfo(material, direction);
+            uint face_info = packFaceInfo(material, direction, scale_shift);
             out_face_info[face_index * 2u] = face_info;
             out_face_info[face_index * 2u + 1u] = face_info;
         }
