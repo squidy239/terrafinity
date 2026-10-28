@@ -12,11 +12,18 @@ pub const Rotation = [3]@Vector(3, f32);
 
 pub const identity: Rotation = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
 
+/// The finest voxel the face packing (`scaleShift` in meshlet.glsl) represents: 1/1024 block.
+pub const max_voxel_shift: i5 = 10;
+/// The coarsest voxel: 1024 blocks.
+pub const min_voxel_shift: i5 = -10;
+
 /// A closed polygon model, loaded from `models/<name>.obj` in the selected pack. Voxelization fills between surface
 /// crossings, so the mesh must be closed. Loading centers it and scales its largest extent to one model unit.
 /// Each distinct `usemtl` name is a material, numbered by first appearance; faces before any `usemtl` use material 0.
 pub const Model = enum {
     rolling_cube,
+    /// The player's third-person avatar. It faces +z.
+    player,
 
     pub fn fileName(self: Model) []const u8 {
         return switch (self) {
@@ -32,8 +39,9 @@ position: @Vector(3, f64),
 rotation: Rotation = identity,
 /// Blocks per model unit.
 size: f32 = 1,
-/// A voxel is 2^-voxel_shift blocks wide.
-voxel_shift: u3 = 4,
+/// A voxel is 2^-voxel_shift blocks wide, so a negative shift makes voxels larger than a block. Those keep their
+/// corners on the block grid and repeat block textures per block.
+voxel_shift: i5 = 4,
 /// Block per model material; a material past the end takes the last block. Any length works, since each meshlet
 /// holds one material. It must stay valid until the next `Renderer.setVoxelObjects`.
 palette: []const Block,

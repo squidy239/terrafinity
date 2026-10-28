@@ -129,16 +129,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     WordBuffer shadow_history;
     // Meshlets of the dynamic instances, which voxelize.comp rewrites every frame.
     WordBuffer dynamic_faces;
-    // voxelize.comp inputs: per-object parameters, model vertices and triangles, and a per-voxel material scratch.
-    WordBuffer voxel_objects;
-    WordBuffer voxel_vertices;
-    WordBuffer voxel_triangles;
-    WordBuffer voxel_materials;
-    // Every object's material texture indices, and every object's per-material face counters.
-    WordBuffer voxel_palette;
-    WordBuffer voxel_counters;
-    uint pad1;
-    uint pad2;
+    // voxelize.comp's VoxelFrame: every voxel buffer and the frame's counts.
+    WordBuffer voxel_frame;
     View views[];
 };
 
@@ -175,12 +167,12 @@ uvec2 instanceWordsAddress(Instance instance) {
 }
 
 // Voxels per block along an axis, as a power of two: 4 for 1/16-block voxels, 0 for blocks and coarser levels.
-// Clamped to the 3 bits packFaceInfo keeps, so a zero or tiny scale cannot spill into the other fields.
+// Clamped to VoxelObject.max_voxel_shift, so a zero or tiny scale cannot overflow the uv scale.
 uint scaleShift(float scale) {
-    return scale < 1.0 ? uint(clamp(round(-log2(max(scale, 1.0 / 128.0))), 0.0, 7.0)) : 0u;
+    return scale < 1.0 ? uint(clamp(round(-log2(max(scale, 1.0 / 1024.0))), 0.0, 10.0)) : 0u;
 }
 
-// The mesh stage packs each face's material (low 16 bits), direction (3 bits), and scale shift (3 bits) into one
+// The mesh stage packs each face's material (low 16 bits), direction (3 bits), and scale shift (the rest) into one
 // per-primitive word, since per-primitive and per-vertex outputs bound how many mesh and fragment warps can launch.
 uint packFaceInfo(uint material, uint direction, uint scale_shift) {
     return material | (direction << 16u) | (scale_shift << 19u);

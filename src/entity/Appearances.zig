@@ -48,6 +48,7 @@ fn testAppearance(height: f64) Appearance {
         .gravity = 0,
         .at_ns = 0,
         .spin = .{ .start_ns = 0, .initial = VoxelObject.identity },
+        .size = 1,
     } } };
 }
 

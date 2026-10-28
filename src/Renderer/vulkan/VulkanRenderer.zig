@@ -339,7 +339,11 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     // No-op when unchanged. Must run before any command buffer records.
     try self.shadow.recreate(io, shadow_config);
 
-    // `setVoxelObjects` and `publishPending` add to the batch total checked here.
+    // Culled before voxelizing, so off-screen objects take no voxelize work, pool space, or scene slots.
+    try self.chunk.cullVoxelObjects(projview, view_pos);
+    // `beginFrame` waited on this slot's previous submission, so its voxel demand readback is complete.
+    try self.chunk.applyVoxelFeedback(current_frame);
+    // `cullVoxelObjects`, `applyVoxelFeedback`, and `publishPending` add to the batch total checked here.
     try self.scene.ensureBatchCapacity();
 
     try self.dev.resetCommandBuffer(frame_ctx.cmd_buffer, .{});

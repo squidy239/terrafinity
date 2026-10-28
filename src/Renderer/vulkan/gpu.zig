@@ -996,62 +996,104 @@ pub const Globals = extern struct {
     shadow_history: u64,
     /// Meshlets of the dynamic instances, rewritten every frame by voxelize.comp.
     dynamic_faces: u64,
-    /// voxelize.comp inputs, see `VoxelAddresses`.
-    voxel_objects: u64,
-    voxel_vertices: u64,
-    voxel_triangles: u64,
-    voxel_materials: u64,
-    voxel_palette: u64,
-    voxel_counters: u64,
-    _pad1: [2]u32 = @splat(0),
+    /// This frame's `VoxelFrame`.
+    voxel_frame: u64,
 };
 
-/// Device addresses of the voxelized objects' buffers, for `Globals`.
+/// The voxelized objects' addresses `Globals` carries.
 pub const VoxelAddresses = struct {
     faces: u64,
-    objects: u64,
-    vertices: u64,
-    triangles: u64,
-    materials: u64,
-    palette: u64,
-    counters: u64,
+    frame: u64,
 };
 
-/// Most meshlets one voxelized object holds. Must equal `voxel_meshlet_capacity` in voxelize.comp.
-pub const voxel_meshlet_capacity: u32 = 512;
+/// Voxels along a voxelized brick's edge, which is a chunk's, so a brick's faces use the chunk meshlet format.
+pub const voxel_brick_size: u32 = Chunk.ChunkSize;
+pub const voxel_brick_columns: u32 = voxel_brick_size * voxel_brick_size;
+pub const voxel_brick_cells: u32 = voxel_brick_columns * voxel_brick_size;
 /// Palette words every voxelized meshlet reserves: one material per face at most. Must equal voxelize.comp.
 pub const voxel_palette_words: u32 = meshlet.max_faces / 2;
-/// Dynamic face buffer words one voxelized object owns: its headers, then fixed-size meshlets of palette and faces.
-/// Then a summary of the last voxelization: meshlet count and the 3 packed direction-end words, which rebuild the
-/// instance when the object is reused. Must equal `voxel_summary_word` in voxelize.comp.
-pub const voxel_object_words: u32 = voxel_meshlet_capacity * (meshlet.header_words + voxel_palette_words + meshlet.max_faces) + 4;
-/// Task batches a voxelized object can need: its meshlets split into batches per direction.
-pub const voxel_object_batches: u32 = voxel_meshlet_capacity / batch_meshlets + meshlet.direction_count;
-/// Voxels in one object's grid, which is chunk-sized.
-pub const voxel_grid_cells: u32 = Chunk.ChunkSize * Chunk.ChunkSize * Chunk.ChunkSize;
+/// Words one voxelized meshlet takes in its pool: its header, palette, and faces.
+pub const voxel_meshlet_stride: u32 = meshlet.header_words + voxel_palette_words + meshlet.max_faces;
+/// The most meshlets a brick can need: a checkerboard exposes all six faces of half its voxels.
+pub const voxel_brick_max_meshlets: u32 = 3 * voxel_brick_cells / meshlet.max_faces;
+/// Per-brick state words (voxelize.comp `state_words`) and result words (`result_words`).
+pub const voxel_state_words: u32 = 4;
+pub const voxel_result_words: u32 = 5;
 
-/// One object for voxelize.comp to voxelize. Mirrors `VoxelParams` there.
+/// voxelize.comp's passes, in dispatch order. Must equal the `pass_*` constants there.
+pub const VoxelPass = enum(u32) { bin_count, bin_scan, bin_scatter, fill, emit };
+
+/// The counters voxelize.comp raises past capacity, so the CPU can grow the pools. Must equal `demand_*` there.
+pub const VoxelDemand = enum(u32) { bins, pages, meshlet_words };
+pub const voxel_demand_words = 4;
+
+/// One object for voxelize.comp. Mirrors `VoxelParams` there.
 pub const VoxelParams = extern struct {
-    /// Rows of the affine model-to-grid map. Grid units are voxels, with voxel centers on whole coordinates.
+    /// Rows of the affine model-to-grid map. Grid units are voxels, with voxel centers on whole coordinates and
+    /// voxel (0, 0, 0) at brick (0, 0, 0)'s first voxel.
     model_to_grid: [3][4]f32 align(16),
-    /// The instance's origin_scale, which the shader writes.
-    origin_scale: [4]f32 align(16),
-    instance: u32,
-    /// First word of the object's region in the dynamic face buffer.
-    data_word: u32,
     first_triangle: u32,
     triangle_count: u32,
-    /// The object's texture indices start at this word of the voxel palette buffer.
+    first_brick: u32,
+    bricks: [3]u32,
+    /// The object's texture indices start at this word of the palette buffer.
     palette_word: u32,
     palette_count: u32,
-    /// The object's `voxelCounterWords(palette_count)` counters start at this word of the counter buffer.
+    /// The object's group counters start here, `voxelCounterWords(palette_count)` per brick.
     counter_word: u32,
-    /// Nonzero when the object's region already holds this pose's meshlets, so the shader only rewrites the instance.
+    /// The object's triangles are bin work items `work_first...`, none when reused.
+    work_first: u32,
+    /// Nonzero when last frame's meshlets of this pose are copied instead of voxelized again.
     reuse: u32,
+    _pad: u32 = 0,
 };
 
-/// Counter words voxelize.comp needs for an object with `palette_count` materials: a count, a cursor, and a first
-/// face per direction and material.
+/// One brick of an object: one dynamic instance. Mirrors `VoxelBrick` in voxelize.comp.
+pub const VoxelBrick = extern struct {
+    /// The instance's origin_scale: absolute position of the brick's voxel (0, 0, 0) center, and the voxel size.
+    origin_scale: [4]f32 align(16),
+    object: u32,
+    instance: u32,
+    /// The brick's position in its object's brick grid.
+    position: [3]u32,
+    /// With reuse, the same brick's index in last frame's table.
+    previous: u32,
+    _pad: [2]u32 = @splat(0),
+
+    pub const no_previous: u32 = std.math.maxInt(u32);
+};
+
+/// Every voxel buffer address and this frame's counts. Mirrors `VoxelFrameBuffer` in voxelize.comp.
+pub const VoxelFrame = extern struct {
+    objects: u64,
+    bricks: u64,
+    vertices: u64,
+    triangles: u64,
+    palette: u64,
+    counters: u64,
+    pages: u64,
+    occupancy: u64,
+    parity: u64,
+    state: u64,
+    bin_starts: u64,
+    bins: u64,
+    results: u64,
+    demand: u64,
+    object_count: u32 = 0,
+    brick_count: u32 = 0,
+    work_count: u32 = 0,
+    /// The meshlet pool this frame writes.
+    pool: u32 = 0,
+    bin_capacity: u32,
+    page_capacity: u32,
+    /// Words per meshlet pool.
+    meshlet_capacity: u32,
+    /// Bricks each result pool holds.
+    brick_capacity: u32,
+};
+
+/// Counter words voxelize.comp needs per brick of an object with `palette_count` materials: a count, a cursor, and
+/// a first face per direction and material.
 pub fn voxelCounterWords(palette_count: u32) u32 {
     return 3 * @as(u32, meshlet.direction_count) * palette_count;
 }
@@ -1074,8 +1116,10 @@ comptime {
         .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "_pad", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 128, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_objects", 72 }, .{ "voxel_vertices", 80 }, .{ "voxel_triangles", 88 }, .{ "voxel_materials", 96 }, .{ "voxel_palette", 104 }, .{ "voxel_counters", 112 }, .{ "_pad1", 120 } } },
-        .{ VoxelParams, 96, .{ .{ "model_to_grid", 0 }, .{ "origin_scale", 48 }, .{ "instance", 64 }, .{ "data_word", 68 }, .{ "first_triangle", 72 }, .{ "triangle_count", 76 }, .{ "palette_word", 80 }, .{ "palette_count", 84 }, .{ "counter_word", 88 }, .{ "reuse", 92 } } },
+        .{ Globals, 80, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "_pad", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 } } },
+        .{ VoxelParams, 96, .{ .{ "model_to_grid", 0 }, .{ "first_triangle", 48 }, .{ "triangle_count", 52 }, .{ "first_brick", 56 }, .{ "bricks", 60 }, .{ "palette_word", 72 }, .{ "palette_count", 76 }, .{ "counter_word", 80 }, .{ "work_first", 84 }, .{ "reuse", 88 }, .{ "_pad", 92 } } },
+        .{ VoxelBrick, 48, .{ .{ "origin_scale", 0 }, .{ "object", 16 }, .{ "instance", 20 }, .{ "position", 24 }, .{ "previous", 36 }, .{ "_pad", 40 } } },
+        .{ VoxelFrame, 144, .{ .{ "objects", 0 }, .{ "demand", 104 }, .{ "object_count", 112 }, .{ "brick_count", 116 }, .{ "work_count", 120 }, .{ "pool", 124 }, .{ "bin_capacity", 128 }, .{ "page_capacity", 132 }, .{ "meshlet_capacity", 136 }, .{ "brick_capacity", 140 } } },
         .{ PushConstants, 32, .{ .{ "globals", 0 }, .{ "view", 8 }, .{ "phase", 12 }, .{ "sun", 16 } } },
     };
     for (mirrors) |mirror| {
@@ -1169,8 +1213,9 @@ pub const MeshletScene = struct {
     /// The last recorded upload and its frame number. A match at the next upload means that
     /// frame never reached submit, so its range must upload again.
     recorded_upload: ?struct { range: SlotRange, frame: u64 } = null,
-    /// Task batches each slot's mesh needs. Their sum bounds every batch list.
+    /// Task batches each slot's mesh needs. Their sum plus `voxel_batches` bounds every batch list.
     slot_batches: []u32 = &.{},
+    voxel_batches: u32 = 0,
     total_batches: u32 = 0,
     /// Free slots as a stack: pop allocates and append frees. Lowest first so the scene stays dense from 0.
     index_pool: std.ArrayList(u32) = .empty,
@@ -1306,15 +1351,23 @@ pub const MeshletScene = struct {
     }
 
     /// Activates a slot for a voxelized object. voxelize.comp rewrites the whole device instance every frame before
-    /// the culls, so the CPU copy only needs a nonzero meshlet count and its batch reserve.
+    /// the culls, so the CPU copy only needs a nonzero meshlet count. Its batch reserve covers one partial batch per
+    /// direction; the meshlets themselves are covered by `reserveVoxelBatches`.
     pub fn activateVoxelInstance(self: *MeshletScene, gpu_index: u32) void {
         self.instances[gpu_index] = .inactive;
-        self.instances[gpu_index].meshlet_count = voxel_meshlet_capacity;
+        self.instances[gpu_index].meshlet_count = voxel_brick_max_meshlets;
         self.instances[gpu_index].flags.dynamic = true;
         // A release may have shrunk the bound past this slot while it was inactive.
         self.max_allocated_index = @max(self.max_allocated_index, gpu_index + 1);
         self.markSlotDirty(gpu_index);
-        self.setSlotBatches(gpu_index, voxel_object_batches);
+        self.setSlotBatches(gpu_index, meshlet.direction_count);
+    }
+
+    /// Reserves batches for every full batch of voxelized meshlets a frame can draw. The voxel meshlet pool bounds
+    /// those meshlets, so the reserve follows the pool instead of each brick's worst case.
+    pub fn reserveVoxelBatches(self: *MeshletScene, batches: u32) void {
+        self.total_batches = self.total_batches - self.voxel_batches + batches;
+        self.voxel_batches = batches;
     }
 
     /// Deactivates a slot without freeing its index (retirement happens later).
@@ -1443,12 +1496,7 @@ pub const MeshletScene = struct {
             .stats = device_address + @offsetOf(FrameCounters, "stats"),
             .instance_count = self.max_allocated_index,
             .dynamic_faces = voxel.faces,
-            .voxel_objects = voxel.objects,
-            .voxel_vertices = voxel.vertices,
-            .voxel_triangles = voxel.triangles,
-            .voxel_materials = voxel.materials,
-            .voxel_palette = voxel.palette,
-            .voxel_counters = voxel.counters,
+            .voxel_frame = voxel.frame,
         };
         @memcpy(frame.globals.host[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }

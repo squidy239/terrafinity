@@ -11,6 +11,19 @@ const Entity = @import("Entity.zig");
 const Item = @import("Item.zig");
 const Physics = @import("Physics.zig");
 
+/// A one-entry palette per block. The renderer keeps palettes across frames and compares them by identity, so they
+/// must be static.
+const single_block_palettes = palettes: {
+    var table: std.EnumArray(World.Block, [1]World.Block) = undefined;
+    for (std.enums.values(World.Block)) |block| table.set(block, .{block});
+    break :palettes table;
+};
+
+/// A static palette that paints every material with `block`.
+fn singleBlockPalette(block: World.Block) []const World.Block {
+    return single_block_palettes.getPtrConst(block);
+}
+
 /// The pinned player. Only the frame thread touches it, so it needs no locks. Other
 /// tasks get copies of what they need.
 pub const Player = struct {
@@ -21,6 +34,9 @@ pub const Player = struct {
     /// The hotbar slot the player holds.
     selected: Item.Inventory.Slot = .{},
     view_direction: @Vector(3, f32),
+    camera_view: CameraView = .first_person,
+    /// Blocks between the player and a third-person camera, before a wall pulls it in.
+    camera_distance: f64 = 6,
 
     jump_held: bool = false,
     jump_rising: bool = false,
@@ -30,6 +46,44 @@ pub const Player = struct {
     jump_buffer_ns: u64 = 0,
 
     body: Physics.Body,
+
+    /// Where the camera sits. The camera view key steps through them in order.
+    pub const CameraView = enum {
+        first_person,
+        /// Behind the player, looking where the player looks.
+        third_person_back,
+        /// In front of the player, looking back at it.
+        third_person_front,
+
+        pub fn next(self: CameraView) CameraView {
+            const views = std.enums.values(CameraView);
+            return views[(@backingInt(self) + 1) % views.len];
+        }
+    };
+
+    /// Third-person camera distance range, in blocks.
+    const min_camera_distance: f64 = 1;
+    const max_camera_distance: f64 = 64;
+
+    /// Moves a third-person camera closer for positive `steps`. One whole step halves the distance, so the zoom feels
+    /// even near and far.
+    pub fn zoomCamera(self: *@This(), steps: f32) void {
+        const zoomed = self.camera_distance * @exp2(-@as(f64, steps));
+        self.camera_distance = std.math.clamp(zoomed, min_camera_distance, max_camera_distance);
+    }
+
+    /// The avatar posed at the body, turned to the player's yaw. Its largest extent spans `height` blocks.
+    pub fn avatar(self: *const @This(), height: f32, style: Appearance.Style) VoxelObject {
+        const yaw = std.math.degreesToRadians(self.view_direction[1]);
+        return .{
+            .model = .player,
+            .position = self.body.pos,
+            .rotation = VoxelObject.axisAngle(.{ 0, 1, 0 }, yaw),
+            .size = height,
+            .voxel_shift = style.voxel_shift,
+            .palette = singleBlockPalette(style.player_avatar_block),
+        };
+    }
 
     /// The player's item grids. The selected item always comes from the hotbar.
     pub const Grid = enum { hotbar, main };
@@ -62,23 +116,14 @@ pub const Player = struct {
     const walk_accel_air: f64 = 20.0;
     const walk_accel_water: f64 = 40.0;
     const walk_decel_water: f64 = 40.0;
-    const walk_terminal_speed: f64 = 60.0;
     const coyote_window_ns: u64 = 100 * std.time.ns_per_ms;
     const jump_buffer_window_ns: u64 = 150 * std.time.ns_per_ms;
     /// Fraction of upward speed that stays when the player releases the jump key early.
     const jump_cut_factor: f64 = 0.5;
-    const max_physics_dt: f64 = 0.1;
     /// Keeps the fly speed inside the i32 range.
     const max_fly_speed_log2: f32 = 31;
     /// Step settle walks one block per resolve pass, so keep the step within reach.
     const max_step_height: f64 = 4.0;
-
-    const fluid_drag: f64 = 8.0;
-    const fluid_swim_accel: f64 = 24.0;
-    const fluid_swim_speed: f64 = 4.0;
-    const fluid_speed_loss: f64 = 1.0;
-    /// Buoyancy-weighted submersion past which the body cannot jump.
-    const fluid_jump_block: f64 = 0.3;
 
     /// One frame of walking input.
     pub const WalkInput = struct {
@@ -146,7 +191,7 @@ pub const Player = struct {
     pub fn walk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *World, input: WalkInput) !void {
         const zone = tracy.Zone.begin(.{ .src = @src(), .name = "walkMove" });
         defer zone.end();
-        const dt_s = @min(@as(f64, @floatFromInt(input.elapsed_ns)) / std.time.ns_per_s, max_physics_dt);
+        const dt_s = @min(@as(f64, @floatFromInt(input.elapsed_ns)) / std.time.ns_per_s, Physics.Body.max_step_s);
 
         var block_reader: World.Reader = .{ .world = world };
         defer block_reader.clear(io);
@@ -164,12 +209,11 @@ pub const Player = struct {
         const moving = input.wish[0] != 0 or input.wish[1] != 0;
 
         // A step in progress counts as ground, so the body can launch off it.
-        const buoyant = medium.buoyancy * fluid;
-        const jumped = self.applyJump(&velocity, on_ground or climbing, buoyant, input);
+        const jumped = self.applyJump(&velocity, (on_ground or climbing) and !medium.blocksJump(), input);
         if (jumped) mover.climb_target_y = null;
 
         // Sprint scales the target, so it still has to fight the same fluid drag.
-        const speed = sprint * base_speed / (1 + fluid_speed_loss * fluid * medium.resistance);
+        const speed = sprint * base_speed / medium.walkSlowdown();
         const control = if (fluid > 0) walk_accel_water else if (on_ground) walk_accel_ground else walk_accel_air;
         const decel = base_speed * @as(f64, if (fluid > 0) walk_decel_water else walk_decel_ground);
         const steers = on_ground or fluid > 0;
@@ -182,18 +226,13 @@ pub const Player = struct {
             current;
         velocity[0] = horizontal[0];
         velocity[2] = horizontal[1];
-
-        if (fluid > 0) applyFluid(&velocity, medium, buoyant, self.body.gravity, input.jump, dt_s);
-
-        velocity[1] = @max(velocity[1], -walk_terminal_speed);
         self.body.velocity = velocity;
     }
 
-    /// Jump feel: coyote time, an input buffer, and release-to-shorten. A step in
-    /// progress counts as ground, and a jump abandons the step. Returns whether a jump
-    /// fired, so the caller can cancel any pending climb.
-    fn applyJump(self: *@This(), velocity: *@Vector(3, f64), grounded: bool, buoyant: f64, input: WalkInput) bool {
-        const can_jump = grounded and buoyant < fluid_jump_block;
+    /// Jump feel: coyote time, an input buffer, and release-to-shorten. `can_jump` holds on ground or a step in
+    /// progress, out of deep fluid; a jump abandons the step. Returns whether a jump fired, so the caller can cancel
+    /// any pending climb.
+    fn applyJump(self: *@This(), velocity: *@Vector(3, f64), can_jump: bool, input: WalkInput) bool {
         const jump_pressed = input.jump;
         const jump_edge = jump_pressed and !self.jump_held;
         self.jump_held = jump_pressed;
@@ -210,21 +249,6 @@ pub const Player = struct {
         if (!jump_pressed and velocity[1] > 0) velocity[1] *= jump_cut_factor;
         if (!jump_pressed or velocity[1] <= 0) self.jump_rising = false;
         return false;
-    }
-
-    /// Buoyancy lifts with the submerged fraction and drag drains every axis, scaled by
-    /// the fluid's resistance. The swim clamp only applies to a buoyant fluid, so leaves
-    /// slow the fall instead of holding the body at swim speed.
-    fn applyFluid(velocity: *@Vector(3, f64), medium: Physics.Mover.Medium, buoyant: f64, gravity: f64, jump_pressed: bool, dt_s: f64) void {
-        const submerged = medium.fluid_fraction;
-        const drag = @min(1.0, fluid_drag * medium.resistance * dt_s * submerged);
-        velocity[0] -= velocity[0] * drag;
-        velocity[2] -= velocity[2] * drag;
-        velocity[1] += gravity * buoyant * dt_s;
-        velocity[1] -= velocity[1] * drag;
-        if (buoyant <= 0) return;
-        if (jump_pressed) velocity[1] = @min(velocity[1] + fluid_swim_accel * dt_s, fluid_swim_speed);
-        velocity[1] = std.math.clamp(velocity[1], -fluid_swim_speed, fluid_swim_speed);
     }
 
     /// Moves a horizontal velocity toward a target by at most `max_delta`.
@@ -259,7 +283,12 @@ pub const Player = struct {
         defer zone.end();
 
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        self.body.update(ctx.io, ctx.allocator, ctx.world, rules(self.game_mode)) catch |err| switch (err) {
+        var reader: World.Reader = .{ .world = ctx.world };
+        defer reader.clear(ctx.io);
+        var step_rules = rules(self.game_mode);
+        // `walk` records the jump key, which also swims up.
+        step_rules.swim_up = self.jump_held;
+        self.body.update(ctx.io, ctx.allocator, &reader, step_rules) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return error.Unrecoverable,
         };
@@ -337,12 +366,17 @@ pub const Appearance = union(enum) {
 
     /// User settings that change how entities look without changing what they do.
     pub const Style = struct {
-        /// A rolling cube voxel is 2^-voxel_cube_shift blocks wide.
-        voxel_cube_shift: u3 = VoxelCube.default_voxel_shift,
-        /// The block every rolling cube material paints with.
+        /// 1/16-block voxels.
+        pub const default_voxel_shift: i5 = 4;
+
+        /// Every entity's voxels are 2^-voxel_shift blocks wide.
+        voxel_shift: i5 = default_voxel_shift,
+        /// The blocks each entity type paints with. Temporary until models carry their own materials.
         voxel_cube_block: World.Block = .stone,
+        player_avatar_block: World.Block = .wood,
     };
 
+    /// Poses the entity at `now_ns`.
     pub fn voxelObject(self: Appearance, now_ns: u64, style: Style) VoxelObject {
         return switch (self) {
             .voxel_cube => |motion| motion.voxelObject(now_ns, style),
@@ -354,8 +388,6 @@ pub const Appearance = union(enum) {
 /// ground, tipping over its leading bottom edge, and falls again off ledges. It tests the GPU-voxelized models: the
 /// frame poses it from `Motion` at its own time, so both motions stay smooth between updates.
 pub const VoxelCube = struct {
-    /// The cube removes itself this long after it spawns.
-    const lifetime_ns: u64 = 30 * std.time.ns_per_s;
     /// Update delay while resting, which only has to notice the ground vanishing or a path opening.
     const resting_poll_ms: u64 = 100;
     /// Duration of one quarter turn.
@@ -368,25 +400,23 @@ pub const VoxelCube = struct {
     const max_spin: f32 = 6;
     const quarter_turn = std.math.pi / 2.0;
     const horizontal_directions: [4]@Vector(3, f64) = .{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
-    /// Edge length in blocks.
-    const size: f64 = 1;
-    /// 1/16-block voxels.
-    pub const default_voxel_shift: u3 = 4;
     const rules: Physics.Body.Rules = .{ .gravity = true, .collisions = true, .zero_velocity = false };
-    /// A one-entry palette per block. The renderer keeps palettes across frames and compares them by identity, so they
-    /// must be static.
-    const single_block_palettes = palettes: {
-        var table: std.EnumArray(World.Block, [1]World.Block) = undefined;
-        for (std.enums.values(World.Block)) |block| table.set(block, .{block});
-        break :palettes table;
-    };
 
-    fn palette(block: World.Block) []const World.Block {
-        return single_block_palettes.getPtrConst(block);
+    /// The pose shared by both motions.
+    fn cubeObject(position: @Vector(3, f64), rotation: VoxelObject.Rotation, size: f64, style: Appearance.Style) VoxelObject {
+        return .{
+            .model = .rolling_cube,
+            .position = position,
+            .rotation = rotation,
+            .size = @floatCast(size),
+            .voxel_shift = style.voxel_shift,
+            .palette = singleBlockPalette(style.voxel_cube_block),
+        };
     }
 
     body: Physics.Body,
-    spawn_ns: u64,
+    /// Edge length in blocks, fixed at spawn so the body never grows into a wall.
+    size: f64,
     random: std.Random.DefaultPrng,
     /// The orientation while falling or resting.
     spin: Spin,
@@ -443,18 +473,13 @@ pub const VoxelCube = struct {
         gravity: f64,
         at_ns: u64,
         spin: Spin,
+        /// Edge length in blocks.
+        size: f64,
 
         pub fn voxelObject(self: Falling, now_ns: u64, style: Appearance.Style) VoxelObject {
             const dt = @min(@as(f64, @floatFromInt(now_ns -| self.at_ns)) / std.time.ns_per_s, max_extrapolation_s);
             const fall: @Vector(3, f64) = .{ 0, -0.5 * self.gravity * dt * dt, 0 };
-            return .{
-                .model = .rolling_cube,
-                .position = self.position + self.velocity * @as(@Vector(3, f64), @splat(dt)) + fall,
-                .rotation = self.spin.at(now_ns),
-                .size = size,
-                .voxel_shift = style.voxel_cube_shift,
-                .palette = palette(style.voxel_cube_block),
-            };
+            return cubeObject(self.position + self.velocity * @as(@Vector(3, f64), @splat(dt)) + fall, self.spin.at(now_ns), self.size, style);
         }
     };
 
@@ -469,6 +494,8 @@ pub const VoxelCube = struct {
         rolls: u32 = 0,
         /// Axis-aligned orientation at `start`.
         orientation: VoxelObject.Rotation,
+        /// Edge length in blocks, which each quarter turn advances.
+        size: f64,
 
         /// Quarter turns done at `now_ns`, fractional mid-roll.
         fn progress(self: Roll, now_ns: u64) f64 {
@@ -478,10 +505,10 @@ pub const VoxelCube = struct {
 
         /// Cube center at rest after `rolls` quarter turns.
         fn restAfter(self: Roll, rolls: f64) @Vector(3, f64) {
-            return self.start + self.direction * @as(@Vector(3, f64), @splat(rolls));
+            return self.start + self.direction * @as(@Vector(3, f64), @splat(rolls * self.size));
         }
 
-        /// Rolling toward `direction` turns about up x direction.
+        /// Rolling toward `direction` turns about up cross `direction`.
         fn axis(self: Roll) @Vector(3, f32) {
             return @floatCast(@Vector(3, f64){ self.direction[2], 0, -self.direction[0] });
         }
@@ -495,28 +522,22 @@ pub const VoxelCube = struct {
             const progress_turns = self.progress(now_ns);
             const step = @floor(progress_turns);
             const rest = self.restAfter(step);
-            const pivot = rest + (self.direction - @Vector(3, f64){ 0, 1, 0 }) * @as(@Vector(3, f64), @splat(0.5 * size));
+            const pivot = rest + (self.direction - @Vector(3, f64){ 0, 1, 0 }) * @as(@Vector(3, f64), @splat(0.5 * self.size));
             const arm: @Vector(3, f32) = @floatCast(rest - pivot);
             const turn = VoxelObject.axisAngle(self.axis(), @floatCast((progress_turns - step) * quarter_turn));
-            return .{
-                .model = .rolling_cube,
-                .position = pivot + @as(@Vector(3, f64), VoxelObject.rotate(turn, arm)),
-                .rotation = self.orientationAfter(progress_turns),
-                .size = size,
-                .voxel_shift = style.voxel_cube_shift,
-                .palette = palette(style.voxel_cube_block),
-            };
+            return cubeObject(pivot + @as(@Vector(3, f64), VoxelObject.rotate(turn, arm)), self.orientationAfter(progress_turns), self.size, style);
         }
     };
 
-    /// A cube centered on `position` with a random tumble. `spawn_ns` is on the `EntityRegistry.nowNs` clock.
-    pub fn init(io: std.Io, position: @Vector(3, f64), spawn_ns: u64) @This() {
+    /// A cube `size` blocks wide centered on `position` with a random tumble. `spawn_ns` is on the
+    /// `EntityRegistry.nowNs` clock.
+    pub fn init(io: std.Io, position: @Vector(3, f64), size: f64, spawn_ns: u64) @This() {
         var seed: u64 = undefined;
         io.random(std.mem.asBytes(&seed));
         var random: std.Random.DefaultPrng = .init(seed);
         return .{
             .body = .{ .pos = position, .mover = .{ .bounding_box = Physics.Mover.boxFor(size, size) }, .last_update = .now(io, .awake) },
-            .spawn_ns = spawn_ns,
+            .size = size,
             .spin = randomSpin(random.random(), spawn_ns),
             .random = random,
         };
@@ -541,15 +562,13 @@ pub const VoxelCube = struct {
         const zone = tracy.Zone.begin(.{ .src = @src(), .name = "updateVoxelCube" });
         defer zone.end();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (ctx.now_ns -| self.spawn_ns >= lifetime_ns) return ctx.delete();
         var reader: World.Reader = .{ .world = ctx.world };
         defer reader.clear(ctx.io);
 
         var resting = false;
         if (self.roll == null) {
-            self.body.update(ctx.io, ctx.allocator, ctx.world, rules) catch |err| return mapError(err);
-            // A landed body's collision zeroes the velocity gravity added this step.
-            resting = @reduce(.And, self.body.velocity == @as(@Vector(3, f64), @splat(0)));
+            self.body.update(ctx.io, ctx.allocator, &reader, rules) catch |err| return mapError(err);
+            resting = self.body.velocity[1] == 0 and try self.isSupported(ctx, &reader, self.body.pos);
             if (resting) try self.startRoll(ctx, &reader, VoxelObject.nearestAxisAligned(self.spin.at(ctx.now_ns)));
         }
         if (self.roll != null) {
@@ -572,6 +591,7 @@ pub const VoxelCube = struct {
                     // Body time and `EntityRegistry.nowNs` share the awake clock.
                     .at_ns = @intCast(@max(self.body.last_update.toNanoseconds(), 0)),
                     .spin = self.spin,
+                    .size = self.size,
                 },
             },
         });
@@ -585,8 +605,8 @@ pub const VoxelCube = struct {
         var directions = horizontal_directions;
         self.random.random().shuffle(@Vector(3, f64), &directions);
         for (directions) |direction| {
-            if (try self.collides(ctx, reader, self.body.pos + direction * @as(@Vector(3, f64), @splat(size)))) continue;
-            self.roll = .{ .start = self.body.pos, .direction = direction, .start_ns = ctx.now_ns, .orientation = orientation };
+            if (try self.collides(ctx, reader, self.body.pos + direction * @as(@Vector(3, f64), @splat(self.size)))) continue;
+            self.roll = .{ .start = self.body.pos, .direction = direction, .start_ns = ctx.now_ns, .orientation = orientation, .size = self.size };
             self.roll_end = .open;
             return;
         }
@@ -651,7 +671,7 @@ test {
 }
 
 test "VoxelCube roll lands one block ahead per quarter turn and lifts over the pivot mid-roll" {
-    const roll: VoxelCube.Roll = .{ .start = .{ 4, 10, -2 }, .direction = .{ 1, 0, 0 }, .start_ns = 0, .rolls = 3, .orientation = VoxelObject.identity };
+    const roll: VoxelCube.Roll = .{ .start = .{ 4, 10, -2 }, .direction = .{ 1, 0, 0 }, .start_ns = 0, .rolls = 3, .orientation = VoxelObject.identity, .size = 1 };
     for ([_]u64{ 0, 1, 2, 3, 5 }) |turns| {
         const object = roll.voxelObject(turns * VoxelCube.roll_ns, .{});
         const landed: f64 = @floatFromInt(@min(turns, roll.rolls));

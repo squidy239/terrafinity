@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
     // The default pack's voxelized models, written to disk when missing like its textures.
     var models_options: *std.Build.Step.Options = .create(b);
     models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.obj"));
+    models_options.addOption([]const u8, "player", @embedFile("packs/default/models/player.obj"));
     exe.root_module.addOptions("models", models_options);
 
     var build_options: *std.Build.Step.Options = .create(b);

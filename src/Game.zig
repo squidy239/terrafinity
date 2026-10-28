@@ -118,10 +118,14 @@ pub const Options = struct {
     /// Speed while the player holds the sprint key, as a multiple of `move_speed`. Clamped
     /// to at least 1 so the key can never slow the player down.
     sprint_multiplier: f32 = 1.6,
-    /// A rolling cube voxel is 2^-voxel_cube_shift blocks wide.
-    voxel_cube_shift: u3 = EntityTypes.VoxelCube.default_voxel_shift,
-    /// The block every rolling cube material paints with.
+    /// Every entity's voxels are 2^-entity_voxel_shift blocks wide.
+    entity_voxel_shift: i5 = EntityTypes.Appearance.Style.default_voxel_shift,
+    /// The block the third-person avatar paints with. Temporary until models carry their own materials.
+    player_avatar_block: World.Block = .wood,
+    /// The block every rolling cube material paints with. Temporary until models carry their own materials.
     voxel_cube_block: World.Block = .stone,
+    /// Edge length in blocks of newly spawned rolling cubes, for their body, rolls, and look.
+    voxel_cube_scale: f32 = 1,
     render_options: Renderer.RenderOptions = .{},
 
     pub const structui_options: dvui.struct_ui.StructOptions(@This()) = .initWithDefaults(.{
@@ -602,7 +606,8 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     asyncs.end();
 
     try self.publishVoxelObjects(io);
-    try self.vulkan_renderer.interface.draw(io, .{ .width = viewport[0], .height = viewport[1] }, frame_ctx, self.player().body.pos, self.getCameraFront());
+    const view = try self.camera(io);
+    try self.vulkan_renderer.interface.draw(io, .{ .width = viewport[0], .height = viewport[1] }, frame_ctx, view.eye, view.front);
 
     try self.handleErrors();
 }
@@ -734,10 +739,17 @@ pub fn handleMouseMotion(self: *@This(), io: std.Io, mouse_motion: wio.Position)
 /// Short of vertical, so the camera's right axis (front × world up) never vanishes or flips sign.
 const max_pitch_degrees: f32 = 89.9;
 
-pub fn handleScroll(self: *@This(), io: std.Io, scroll: f32) !void {
+/// With `change_speed` held, scrolling changes the fly speed; otherwise it zooms a third-person camera.
+pub fn handleScroll(self: *@This(), io: std.Io, scroll: f32, change_speed: bool) !void {
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "handleScroll" });
     defer z.end();
-    if (self.player().game_mode != .Survival) self.player().fly_speed_log2 -= scroll * self.snapshotOptions(io).scroll_sensitivity;
+    const steps = scroll * self.snapshotOptions(io).scroll_sensitivity;
+    const avatar = self.player();
+    if (change_speed) {
+        if (avatar.game_mode != .Survival) avatar.fly_speed_log2 -= steps;
+        return;
+    }
+    if (avatar.camera_view != .first_person) avatar.zoomCamera(steps);
 }
 
 fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, options: Options, elapsed_ns: u64) !void {
@@ -754,6 +766,7 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
         }),
     }
     self.player().navigateHotbar(actions);
+    if (actions.contains(.third_person_mode)) self.player().camera_view = self.player().camera_view.next();
     if (actions.contains(.spawn_explosive)) self.spawnExplosive(io) catch |err|
         std.log.err("error spawning explosive: {any}", .{err});
     if (actions.contains(.spawn_voxel_test)) self.spawnVoxelCube(io) catch |err|
@@ -788,7 +801,7 @@ fn spawnExplosive(self: *@This(), io: std.Io) !void {
 
 /// Spawns a voxel cube at the player, which then falls under gravity.
 fn spawnVoxelCube(self: *@This(), io: std.Io) !void {
-    const cube: EntityTypes.VoxelCube = .init(io, self.player().body.pos, EntityRegistry.nowNs(io));
+    const cube: EntityTypes.VoxelCube = .init(io, self.player().body.pos, self.snapshotOptions(io).voxel_cube_scale, EntityRegistry.nowNs(io));
     const entity = try self.entity_registry.spawn(io, self.allocator, &self.world, cube, .{ .initial_delay_ms = 0 });
     entity.release();
 }
@@ -800,9 +813,56 @@ fn publishVoxelObjects(self: *@This(), io: std.Io) !void {
     try self.voxel_object_scratch.resize(self.allocator, appearances.len);
     const now_ns = EntityRegistry.nowNs(io);
     const options = self.snapshotOptions(io);
-    const style: EntityTypes.Appearance.Style = .{ .voxel_cube_shift = options.voxel_cube_shift, .voxel_cube_block = options.voxel_cube_block };
+    const style: EntityTypes.Appearance.Style = .{
+        .voxel_shift = options.entity_voxel_shift,
+        .voxel_cube_block = options.voxel_cube_block,
+        .player_avatar_block = options.player_avatar_block,
+    };
     for (appearances, self.voxel_object_scratch.items) |appearance, *object| object.* = appearance.voxelObject(now_ns, style);
+    // The first-person camera sits inside the avatar, so only a third-person view draws it.
+    if (self.player().camera_view != .first_person) try self.voxel_object_scratch.append(self.allocator, self.player().avatar(options.player_height, style));
     try self.vulkan_renderer.interface.setVoxelObjects(self.voxel_object_scratch.items);
+}
+
+/// Gap a wall leaves between itself and the pulled-in camera, so the near plane does not cut into the wall.
+const camera_wall_gap: f64 = 0.3;
+/// Distance between the points the camera's wall probe tests.
+const camera_probe_step: f64 = 0.1;
+
+const Camera = struct {
+    eye: @Vector(3, f64),
+    front: @Vector(3, f32),
+};
+
+/// The frame's camera for the player's camera view. A third-person camera moves in front of any solid block between
+/// it and the player.
+fn camera(self: *@This(), io: std.Io) !Camera {
+    const player_pos = self.player().body.pos;
+    const front = self.getCameraFront();
+    const offset_direction: @Vector(3, f32) = switch (self.player().camera_view) {
+        .first_person => return .{ .eye = player_pos, .front = front },
+        .third_person_back => -front,
+        .third_person_front => front,
+    };
+    const direction: @Vector(3, f64) = @floatCast(offset_direction);
+    const distance = try self.clearDistance(io, player_pos, direction, self.player().camera_distance);
+    // Both third-person views look at the player.
+    return .{ .eye = player_pos + direction * @as(@Vector(3, f64), @splat(distance)), .front = -offset_direction };
+}
+
+/// How far from `origin` along the unit `direction` the camera can sit, up to `max_distance`, before it meets a
+/// solid block.
+fn clearDistance(self: *@This(), io: std.Io, origin: @Vector(3, f64), direction: @Vector(3, f64), max_distance: f64) !f64 {
+    var reader: World.Reader = .{ .world = &self.world };
+    defer reader.clear(io);
+    var distance: f64 = camera_probe_step;
+    while (distance <= max_distance) : (distance += camera_probe_step) {
+        const point = origin + direction * @as(@Vector(3, f64), @splat(distance));
+        // Blocks are centered on whole coordinates.
+        const block = try reader.getBlock(io, self.allocator, @intFromFloat(@round(point)), World.standard_level);
+        if (block.isSolid()) return @max(distance - camera_wall_gap, 0);
+    }
+    return max_distance;
 }
 
 /// Runs the selected hotbar item for one frame's inputs. Item behavior lives in

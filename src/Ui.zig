@@ -16,6 +16,7 @@ const utils = @import("libs/utils.zig");
 const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
 const RenderOptions = @import("Renderer.zig").RenderOptions;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
+const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const generator_loader = @import("world/generator_loader.zig");
 const generator_api = @import("world/generators/generator_api.zig");
@@ -1077,13 +1078,7 @@ fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, option
         }),
         .key_bindings => self.drawKeyBindings(io),
         .player => drawPlayerSettings(options),
-        .entities => {
-            settingsSubheading("Rolling Cube", settingsId("entities.voxel_cube"));
-            settingsNumbers(options, settings_root_id, "entities.", .{
-                .{ "Voxel Size (log2 voxels per block)", "voxel_cube_shift", 0, null },
-            });
-            settingsEnums(options, settings_root_id, "entities.", .{.{ "Block", "voxel_cube_block" }});
-        },
+        .entities => drawEntitySettings(options),
         .rendering => drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
         .sky => self.drawSkySettings(render_options),
         .shadows => self.drawShadowSettings(&render_options.shadow),
@@ -1129,11 +1124,15 @@ fn drawAdminSettings(self: *Ui) void {
     self.game.setGridSizes(sizes) catch |err| std.log.err("resizing the player's grids failed: {any}", .{err});
 }
 
+/// The smallest player width or height the settings accept, in blocks.
+const min_player_size: f32 = 0.01;
+
 fn drawPlayerSettings(options: *Game.Options) void {
     settingsSubheading("Body", settingsId("player.body"));
     settingsNumbers(options, settings_root_id, "player.", .{
-        .{ "Width (blocks)", "player_width", 0.2, 8 },
-        .{ "Height (blocks)", "player_height", 1, 16 },
+        // Only a positive size is a box; a zero or negative one would collide with nothing.
+        .{ "Width (blocks)", "player_width", min_player_size, null },
+        .{ "Height (blocks)", "player_height", min_player_size, null },
     });
 
     settingsSubheading("Movement", settingsId("player.movement"));
@@ -1144,6 +1143,20 @@ fn drawPlayerSettings(options: *Game.Options) void {
         .{ "Movement Speed (blocks/s)", "move_speed", 0, 64 },
         .{ "Sprint Multiplier", "sprint_multiplier", 1, 3 },
     });
+}
+
+/// One resolution for every entity; the per-type blocks are temporary until models carry their own materials.
+fn drawEntitySettings(options: *Game.Options) void {
+    settingsNumbers(options, settings_root_id, "entities.", .{
+        .{ "Resolution (log2 voxels per block)", "entity_voxel_shift", VoxelObject.min_voxel_shift, VoxelObject.max_voxel_shift },
+    });
+
+    settingsSubheading("Player", settingsId("entities.player"));
+    settingsEnums(options, settings_root_id, "entities.", .{.{ "Block", "player_avatar_block" }});
+
+    settingsSubheading("Rolling Cube", settingsId("entities.voxel_cube"));
+    settingsNumbers(options, settings_root_id, "entities.", .{.{ "Scale", "voxel_cube_scale", 0.01, null }});
+    settingsEnums(options, settings_root_id, "entities.", .{.{ "Block", "voxel_cube_block" }});
 }
 
 fn drawStreamingSettings(options: *Game.Options) void {

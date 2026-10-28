@@ -27,7 +27,7 @@ pub const Frustum = struct {
         return .{ .planes = planes };
     }
 
-    /// Reserved for later use. Do not delete as dead code.
+    /// Whether the box touches the frustum, testing each plane against the box corner farthest along its normal.
     pub fn boxInFrustum(self: *const Frustum, b_min: @Vector(3, f32), b_max: @Vector(3, f32)) bool {
         for (self.planes) |plane| {
             const normal = @Vector(3, f32){ plane[0], plane[1], plane[2] };

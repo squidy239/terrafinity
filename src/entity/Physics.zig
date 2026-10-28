@@ -4,6 +4,7 @@ const zm = @import("zm");
 
 const World = @import("../world/World.zig");
 const Chunk = @import("../world/Chunk.zig");
+const Block = World.Block;
 
 /// A moving box. Its owner drives it from one thread, so it needs no locks.
 pub const Body = struct {
@@ -16,33 +17,59 @@ pub const Body = struct {
 
     /// Which forces act on the body this step.
     pub const Rules = struct {
+        /// Gravity, the drag and buoyancy of surrounding fluid, and the fall speed cap.
         gravity: bool,
         collisions: bool,
         /// Clears the velocity after the move, so motion lasts one step.
         zero_velocity: bool,
+        /// Pushes the body up through a buoyant fluid this step.
+        swim_up: bool = false,
     };
 
-    pub fn lapUpdateTimer(self: *Body, io: std.Io) std.Io.Duration {
-        const old = self.last_update;
-        self.last_update = .now(io, .awake);
-        return old.durationTo(self.last_update);
-    }
+    /// Largest integration step, so a late update cannot fling the body.
+    pub const max_step_s: f64 = 0.1;
+    /// Fastest fall speed.
+    const terminal_speed: f64 = 60.0;
 
-    pub fn update(self: *Body, io: std.Io, allocator: std.mem.Allocator, world: *World, rules: Rules) !void {
-        const elapsed = @as(f64, @floatFromInt(self.lapUpdateTimer(io).nanoseconds)) / std.time.ns_per_s;
-        const delta_t = @min(elapsed, 0.1);
+    /// Advances the body by the time since its last update, at most `max_step_s`. Blocks come from `reader`, which a
+    /// step without gravity or collisions never reads.
+    pub fn update(self: *Body, io: std.Io, allocator: std.mem.Allocator, reader: *World.Reader, rules: Rules) !void {
+        const now: std.Io.Timestamp = .now(io, .awake);
+        const elapsed = @as(f64, @floatFromInt(self.last_update.durationTo(now).nanoseconds)) / std.time.ns_per_s;
+        self.last_update = now;
+        const delta_t = @min(elapsed, max_step_s);
 
-        if (rules.gravity) self.velocity[1] -= self.gravity * delta_t;
+        if (rules.gravity) {
+            self.applyMedium(try self.mover.mediumAt(io, allocator, self.pos, reader), rules.swim_up, delta_t);
+            self.velocity[1] -= self.gravity * delta_t;
+        }
         defer if (rules.zero_velocity) {
             self.velocity = @splat(0);
         };
         if (rules.collisions) {
-            var reader = World.Reader{ .world = world };
-            defer reader.clear(io);
-            try self.mover.moveAndCollide(io, allocator, self, delta_t, &reader);
+            try self.mover.moveAndCollide(io, allocator, self, delta_t, reader);
         } else {
             self.pos += self.velocity * @as(@Vector(3, f64), @splat(delta_t));
         }
+    }
+
+    /// Applies the drag and buoyancy of the fluid around the body, then caps the fall speed.
+    fn applyMedium(self: *Body, medium: Mover.Medium, swim_up: bool, dt_s: f64) void {
+        if (medium.fluid_fraction > 0) self.applyFluid(medium, swim_up, dt_s);
+        self.velocity[1] = @max(self.velocity[1], -terminal_speed);
+    }
+
+    /// Buoyancy lifts with the submerged fraction and drag drains every axis. The swim clamp only applies to a
+    /// buoyant fluid, so leaves slow the fall instead of holding the body at swim speed.
+    fn applyFluid(self: *Body, medium: Mover.Medium, swim_up: bool, dt_s: f64) void {
+        const fluid = medium.fluid;
+        const velocity = &self.velocity;
+        const drag: @Vector(3, f64) = @splat(@min(1.0, fluid.drag * dt_s * medium.fluid_fraction));
+        velocity[1] += self.gravity * medium.buoyant() * dt_s;
+        velocity.* -= velocity.* * drag;
+        if (medium.buoyant() <= 0) return;
+        if (swim_up) velocity[1] = @min(velocity[1] + fluid.swim_accel * dt_s, fluid.swim_speed);
+        velocity[1] = std.math.clamp(velocity[1], -fluid.swim_speed, fluid.swim_speed);
     }
 };
 
@@ -194,10 +221,29 @@ pub const Mover = struct {
     pub const Medium = struct {
         /// Fraction of the body box inside fluid blocks, 0..1.
         fluid_fraction: f64 = 0,
-        /// Volume-weighted buoyancy of that fluid; 0 when dry.
-        buoyancy: f64 = 0,
-        /// Volume-weighted resistance of that fluid; 0 when dry.
-        resistance: f64 = 0,
+        /// Every property averaged by volume over the overlapped fluid blocks; zero when dry.
+        fluid: Block.FluidProperties = zeroFluid(),
+
+        /// Buoyancy weighted by the submerged fraction.
+        pub fn buoyant(self: Medium) f64 {
+            return self.fluid.buoyancy * self.fluid_fraction;
+        }
+
+        /// Whether the body floats too deep to jump. A dry body never does.
+        pub fn blocksJump(self: Medium) bool {
+            return self.fluid_fraction > 0 and self.buoyant() >= self.fluid.max_jump_submersion;
+        }
+
+        /// Walk speed divides by this.
+        pub fn walkSlowdown(self: Medium) f64 {
+            return 1 + self.fluid.walk_slowdown * self.fluid_fraction;
+        }
+
+        fn zeroFluid() Block.FluidProperties {
+            var fluid: Block.FluidProperties = undefined;
+            inline for (@typeInfo(Block.FluidProperties).@"struct".field_names) |name| @field(fluid, name) = 0;
+            return fluid;
+        }
     };
 
     /// Measures the fluid the body box sits in; it drives swim, wade, and canopy drag.
@@ -205,9 +251,9 @@ pub const Mover = struct {
         const body_volume = @reduce(.Mul, self.highCorner(pos) - self.lowCorner(pos));
         if (body_volume <= 0) return .{};
 
+        const field_names = @typeInfo(Block.FluidProperties).@"struct".field_names;
         var fluid_volume: f64 = 0;
-        var buoyancy: f64 = 0;
-        var resistance: f64 = 0;
+        var sums: Block.FluidProperties = Medium.zeroFluid();
         var cells = self.overlappingCells(pos);
         while (cells.next()) |block_pos| {
             const overlap = self.blockOverlap(block_pos, pos) orelse continue;
@@ -215,15 +261,11 @@ pub const Mover = struct {
             const props = block.fluidProperties() orelse continue;
             const volume = @reduce(.Mul, overlap);
             fluid_volume += volume;
-            buoyancy += props.buoyancy * volume;
-            resistance += props.resistance * volume;
+            inline for (field_names) |name| @field(sums, name) += @field(props, name) * volume;
         }
         if (fluid_volume <= 0) return .{};
-        return .{
-            .fluid_fraction = @min(fluid_volume / body_volume, 1),
-            .buoyancy = buoyancy / fluid_volume,
-            .resistance = resistance / fluid_volume,
-        };
+        inline for (field_names) |name| @field(sums, name) /= fluid_volume;
+        return .{ .fluid_fraction = @min(fluid_volume / body_volume, 1), .fluid = sums };
     }
 
     fn deepestPushOnAxis(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), comptime axis: usize, reader: *World.Reader) !f64 {
@@ -339,20 +381,35 @@ test "Mover push direction and overlap" {
 
 test "Gravity" {
     const testing = std.testing;
-    var body = testBody(testing.io, 1, 1, @splat(0), @splat(0));
-    try testing.io.sleep(.fromMilliseconds(10), .awake);
-    try body.update(testing.io, testing.allocator, undefined, .{ .gravity = true, .collisions = false, .zero_velocity = false });
+    const io = testing.io;
+    const allocator = testing.allocator;
+
+    var world: World = undefined;
+    var generator: World.DefaultGenerator = undefined;
+    try World.makeTestingWorld(&world, &generator, allocator, 256, 256);
+    defer generator.terrain_height_cache.deinit(allocator);
+    defer world.deinit(io, allocator);
+    // Gravity also measures the fluid around the body, so the body needs a world to read.
+    setTestSource(&world, BandSource(.air, .air, 0).getBlocks);
+    var reader = World.Reader{ .world = &world };
+    defer reader.clear(io);
+
+    var body = testBody(io, 1, 1, .{ 0, 8, 0 }, @splat(0));
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try body.update(io, allocator, &reader, .{ .gravity = true, .collisions = false, .zero_velocity = false });
     try testing.expect(body.velocity[1] < 0);
 }
 
 test "Body update without collisions" {
     const testing = std.testing;
     var body = testBody(testing.io, 1, 1, @splat(0), .{ 4, 0, 0 });
+    // Without gravity or collisions the step reads no blocks, so the reader's world stays unread.
+    var reader = World.Reader{ .world = undefined };
 
     // Backdate 50ms so pos advances by velocity * ~0.05. Collisions stay off, so the `undefined` world is never dereferenced.
     body.last_update.nanoseconds -|= std.time.ns_per_s / 20;
     const before: std.Io.Timestamp = body.last_update;
-    try body.update(testing.io, testing.allocator, undefined, free_flight);
+    try body.update(testing.io, testing.allocator, &reader, free_flight);
     try testing.expect(body.last_update.nanoseconds > before.nanoseconds);
 
     // Timer lapped forward; bounds reject a zero timer while tolerating scheduling delay toward the clamp.
@@ -364,7 +421,7 @@ test "Body update without collisions" {
     // Clamp: backdate 1s so the step uses velocity * 0.1. Collisions stay off, so the world stays undereferenced.
     const clamped_base = body.pos[0];
     body.last_update.nanoseconds -|= std.time.ns_per_s;
-    try body.update(testing.io, testing.allocator, undefined, free_flight);
+    try body.update(testing.io, testing.allocator, &reader, free_flight);
     const clamped_step = body.pos[0] - clamped_base;
     try testing.expect(clamped_step > 0.3);
     try testing.expect(clamped_step < 0.5);
@@ -390,7 +447,7 @@ test "Mover lands on a flat floor and reports support" {
     defer reader.clear(io);
 
     body.last_update.nanoseconds -|= std.time.ns_per_s / 20;
-    try body.update(io, allocator, &world, walking);
+    try body.update(io, allocator, &reader, walking);
 
     // Feet stop on the block top at y = -0.5, so the center rests at y = 0.5.
     try testing.expectApproxEqAbs(@as(f64, 0.5), body.pos[1], 0.03);
@@ -430,11 +487,13 @@ test "Mover steps up a one-block rise" {
     setTestSource(&world, BandSource(.stone, .stone, 1).getBlocks);
 
     var body = testBody(io, 1, 2, .{ -2, 0.5, 0.5 }, .{ 4, 0, 0 });
+    var reader = World.Reader{ .world = &world };
+    defer reader.clear(io);
 
     var frames: u32 = 0;
     while (body.pos[0] < 1.0 and frames < 400) : (frames += 1) {
         body.last_update.nanoseconds -|= std.time.ns_per_s / 60;
-        try body.update(io, allocator, &world, walking);
+        try body.update(io, allocator, &reader, walking);
     }
 
     // Walked into the rise, climbed it, and kept going along the top at y = 1.5.
@@ -463,11 +522,11 @@ test "Mover medium measures fluid and leaf overlap" {
     // Box spans y = [-1.5, 0.5]: half in water below -0.5, half in leaves above.
     const pos = @Vector(3, f64){ 0, -0.5, 0 };
     const medium = try mover.mediumAt(io, allocator, pos, &reader);
-    // Both halves are fluid, so the blended buoyancy is water's half and the
-    // resistance averages water's 1 with leaves' 4.
+    // Both halves are fluid, so the blended buoyancy is half of water's 1 and the
+    // drag averages water's 8 with leaves' 32.
     try testing.expectApproxEqAbs(@as(f64, 1.0), medium.fluid_fraction, 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 0.5), medium.buoyancy, 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 2.5), medium.resistance, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), medium.fluid.buoyancy, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 20), medium.fluid.drag, 1e-9);
 
     // Neither water nor leaves blocks the body or counts as ground.
     try testing.expect(!try mover.collides(io, allocator, pos, &reader));

@@ -64,6 +64,9 @@ pub const Keymap = struct {
     fullscreen: Binding = .{ .primary = .f11 },
     screenshot: Binding = .{ .primary = .f2 },
     debug_menu: Binding = .{ .primary = .f3 },
+    third_person_mode: Binding = .{ .primary = .f5 },
+    /// Held while scrolling, the scroll changes the fly speed instead of the third-person zoom.
+    change_speed: Binding = .{ .primary = .left_alt },
 
     /// Reads the keymap at `path`, writing the defaults there first when the file does not exist yet.
     /// A file that fails to parse is an error, so a typo is never overwritten.
@@ -112,11 +115,11 @@ pub const Slot = struct { action: Action, which: Binding.Which };
 
 /// Actions that fire once per press instead of while held.
 const single_press: ActionSet = .initMany(&.{
-    .escape_menu,   .fullscreen,    .spawn_explosive, .spawn_voxel_test, .screenshot,
-    .debug_menu,    .hotbar_left,   .hotbar_right,    .hotbar_up,        .hotbar_down,
-    .hotbar_slot_1, .hotbar_slot_2, .hotbar_slot_3,   .hotbar_slot_4,    .hotbar_slot_5,
-    .hotbar_slot_6, .hotbar_slot_7, .hotbar_slot_8,   .hotbar_slot_9,    .hotbar_slot_10,
-    .inventory,
+    .escape_menu,   .fullscreen,        .spawn_explosive, .spawn_voxel_test, .screenshot,
+    .debug_menu,    .hotbar_left,       .hotbar_right,    .hotbar_up,        .hotbar_down,
+    .hotbar_slot_1, .hotbar_slot_2,     .hotbar_slot_3,   .hotbar_slot_4,    .hotbar_slot_5,
+    .hotbar_slot_6, .hotbar_slot_7,     .hotbar_slot_8,   .hotbar_slot_9,    .hotbar_slot_10,
+    .inventory,     .third_person_mode,
 });
 
 /// The number of `hotbar_slot_*` actions.
@@ -151,6 +154,11 @@ pub const Buttons = struct {
     /// Forgets held buttons when the window loses focus, because their releases go to another window.
     pub fn releaseAll(self: *Buttons) void {
         self.held = .empty;
+    }
+
+    /// Whether a button bound to `action` is held now, for input that arrives between frames, such as scrolling.
+    pub fn holds(self: *const Buttons, keymap: *const Keymap, action: Action) bool {
+        return keymap.get(action).isAnyIn(self.held);
     }
 
     /// Returns this frame's actions and clears the press set for the next frame.

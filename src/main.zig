@@ -421,7 +421,7 @@ fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, win: *wio.Win
                 if (ui.keyCapture()) |capture| capture.* = null;
             },
             .close => ui.running = false,
-            .scroll_vertical => |scroll| if (playing) try ui.game.handleScroll(io, scroll),
+            .scroll_vertical => |scroll| if (playing) try ui.game.handleScroll(io, scroll, input.buttons.holds(ui.keymap, .change_speed)),
             .mouse_relative => |mouse| if (playing and (mouse.x != 0 or mouse.y != 0)) ui.game.handleMouseMotion(io, mouse),
             .size_logical => |size| input.logical_size = size,
             .size_physical => |size| input.resize(ui.vk_ctx, size),

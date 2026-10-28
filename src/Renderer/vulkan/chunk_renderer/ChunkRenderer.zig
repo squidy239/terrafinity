@@ -904,26 +904,53 @@ fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
     self.pipelines.voxelize = try self.createComputePipeline(voxelize_spv);
 }
 
-/// Sets the voxelized objects the next frame draws and gives each its scene slot. Call it on the frame thread
-/// before recording, like `publishPending`.
+/// Sets the posed voxelized objects the next frames draw. Frame-thread only.
 pub fn setVoxelObjects(self: *ChunkRenderer, objects: []const VoxelObject) !void {
-    try self.voxel_objects.setObjects(self.scene, objects);
+    try self.voxel_objects.setObjects(objects);
 }
 
-/// Voxelizes this frame's objects into the dynamic face buffer and writes their instances. Runs after the
-/// instance upload, which would overwrite the instances, and before the first cull.
-fn recordVoxelize(self: *ChunkRenderer, ctx: *const PassContext) void {
-    const object_count = self.voxel_objects.count();
-    if (object_count == 0) return;
+/// Keeps the voxelized objects inside the camera-relative view `projview` and gives each of their bricks a scene
+/// slot. Call it on the frame thread before recording, like `publishPending`, and before `applyVoxelFeedback`.
+pub fn cullVoxelObjects(self: *ChunkRenderer, projview: @Vector(16, f32), view_pos: @Vector(3, f64)) !void {
+    try self.voxel_objects.cull(self.scene, Frustum.extractFrustumPlanes(projview), view_pos);
+}
+
+/// Grows the voxel pools that frame slot `frame_idx`'s last submission overflowed. Call it on the frame thread
+/// before recording, once that slot's fence has been waited on.
+pub fn applyVoxelFeedback(self: *ChunkRenderer, frame_idx: u32) !void {
+    try self.voxel_objects.applyFeedback(self.scene, frame_idx);
+}
+
+/// Invocations per voxelize.comp workgroup.
+const voxelize_workgroup_size: u32 = 128;
+
+/// Voxelizes this frame's objects brick by brick into the dynamic face buffer and writes their instances. Runs after
+/// the instance upload, which would overwrite the instances, and before the first cull. `work` is what
+/// `VoxelObjects.writeParams` returned.
+fn recordVoxelize(self: *ChunkRenderer, ctx: *const PassContext, work: u32) void {
+    const brick_count = self.voxel_objects.brickCount();
+    if (brick_count == 0) return;
+    const work_groups = std.math.divCeil(u32, work, voxelize_workgroup_size) catch unreachable;
     const cmd = ctx.cmd_buffer;
     {
         const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "voxelize" });
         defer gpu_zone.end();
         self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.voxelize);
-        self.pushConstants(ctx, gpu.main_view, .early);
-        self.dev.cmdDispatch(cmd, object_count, 1, 1);
+        const passes: [5]struct { gpu.VoxelPass, u32 } = .{
+            .{ .bin_count, work_groups },
+            .{ .bin_scan, 1 },
+            .{ .bin_scatter, work_groups },
+            .{ .fill, brick_count },
+            .{ .emit, brick_count },
+        };
+        for (passes, 0..) |pass, index| {
+            if (index > 0) core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true });
+            self.pushConstantsRaw(ctx, gpu.main_view, @backingInt(pass[0]));
+            if (pass[1] > 0) self.dev.cmdDispatch(cmd, pass[1], 1, 1);
+        }
     }
     core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, scene_stages, .{ .shader_read = true });
+    self.voxel_objects.recordDemandCopy(cmd, ctx.frame_idx);
 }
 
 fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
@@ -943,11 +970,16 @@ fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
 }
 
 fn pushConstants(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: gpu.Phase) void {
+    self.pushConstantsRaw(ctx, view, @backingInt(phase));
+}
+
+/// Pushes the constants with a raw phase word, which voxelize.comp reads as its pass.
+fn pushConstantsRaw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: u32) void {
     const sun = Csm.normalize3f(ctx.sun_dir);
     const constants: gpu.PushConstants = .{
         .globals = self.scene.frameResources(ctx.frame_idx).globals_address,
         .view = view,
-        .phase = @backingInt(phase),
+        .phase = phase,
         .sun = .{ sun[0], sun[1], sun[2], Csm.sunDayFromSunDir(sun) },
     };
     self.dev.cmdPushConstants(ctx.cmd_buffer, self.pipelines.layout, push_stages, 0, @sizeOf(gpu.PushConstants), &constants);
@@ -1019,7 +1051,7 @@ fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
     self.dev.cmdUpdateBuffer(cmd, frame.device_buffer, frame.device_offset, @sizeOf(gpu.FrameCounters), &counters);
     self.scene.recordGlobalsUpload(cmd, ctx.frame_idx, shadowViewIndex(shadow_tiles));
     self.shadow.recordParamsUpload(cmd, ctx.frame_idx);
-    self.voxel_objects.recordParamsUpload(cmd, ctx.frame_idx);
+    self.voxel_objects.recordUploadAndReset(cmd, ctx.frame_idx);
     const frame_number = self.vk_ctx.frame_number.load(.acquire);
     self.block_materials.recordUpload(cmd, frame_number);
     self.scene.recordInstanceUpload(cmd, ctx.frame_idx);
@@ -1181,6 +1213,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     const depth_conservative = if (ctx.msaa) |msaa| msaa.depth_resolve_mode.min else true;
     const hiz_enabled = ctx.occlusion_culling and depth_conservative;
     self.writeFrameViews(ctx, hiz_enabled);
+    const voxel_work = self.voxel_objects.writeParams(ctx.frame_idx);
     // A HOST→shader barrier makes the host writes to `globals` and the `instances` mirror visible
     // to the device, after every host write and before the instance upload and first cull.
     core.memoryBarrier(ctx.cmd_buffer, self.dev, .{ .host = true }, .{ .host_write = true }, scene_stages.merge(.{ .all_transfer = true }), .{ .shader_read = true, .transfer_read = true });
@@ -1189,7 +1222,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         defer gpu_zone.end();
         self.recordFrameReset(ctx);
     }
-    self.recordVoxelize(ctx);
+    self.recordVoxelize(ctx, voxel_work);
 
     const main_lists = gpu.mainLists();
     {
@@ -1266,8 +1299,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
 
 /// Writes this frame's globals, the main view, and one view per scheduled shadow tile.
 fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: bool) void {
-    self.scene.writeGlobals(ctx.frame_idx, gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset, self.voxel_objects.addresses[ctx.frame_idx]);
-    self.voxel_objects.writeParams(ctx.frame_idx);
+    self.scene.writeGlobals(ctx.frame_idx, gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset, self.voxel_objects.globalsAddresses(ctx.frame_idx));
     const eye: @Vector(3, f32) = @floatCast(ctx.view_pos);
     var planes: [6][4]f32 = undefined;
     for (&planes, Frustum.extractFrustumPlanes(ctx.projview).planes) |*dst, plane| dst.* = plane;
