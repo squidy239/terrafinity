@@ -38,12 +38,14 @@ pub const Bounds = packed struct(u32) {
     _: u2 = 0,
 };
 
-/// Packed meshlet header word: direction, face count - 1, and palette count - 1.
+/// Packed meshlet header word: direction, face count - 1, palette count - 1, and the colored flag.
 pub const Info = packed struct(u32) {
     direction: Direction,
     face_count_minus_one: u5,
     palette_count_minus_one: u5,
-    _: u19 = 0,
+    /// Each pair of palette entries is one RGBA8 color instead of two texture indices. Only voxelized objects set it.
+    colored: bool = false,
+    _: u18 = 0,
 };
 
 pub const Header = extern struct {
@@ -135,4 +137,9 @@ pub const max_mesh_words = blk: {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "Info keeps the colored flag at bit 13, where meshlet.glsl reads it" {
+    const info: Info = .{ .direction = .xplus, .face_count_minus_one = 0, .palette_count_minus_one = 0, .colored = true };
+    try std.testing.expectEqual(@as(u32, 1 << 13), @as(u32, @bitCast(info)));
 }

@@ -37,10 +37,6 @@ pub const ChunkPos = struct {
         return @exp2(@as(f32, @floatFromInt(level - chunk_level)));
     }
 
-    pub inline fn levelToLevelRatio(level1: i32, level2: i32) f64 {
-        return @exp2(@as(f64, @floatFromInt(level1 - level2)));
-    }
-
     pub inline fn toScale(level: i32) f32 {
         return levelToBlockRatioFloat(level) / ChunkSize;
     }
@@ -62,17 +58,6 @@ pub const ChunkPos = struct {
 
     pub fn offset(self: ChunkPos, rotation: Chunk.Encoding.FaceRotation) ChunkPos {
         return self.add(rotation.direction());
-    }
-
-    pub inline fn toLevel(self: ChunkPos, level: i32) ChunkPos {
-        const ratio_vec: @Vector(3, f64) = @splat(levelToLevelRatio(self.level, level));
-        const pos_vec: @Vector(3, f64) = @floatFromInt(self.position);
-        return .{ .position = @trunc(pos_vec * ratio_vec), .level = level };
-    }
-
-    /// Chunk origin in world blocks. Exact only for level >= chunk_level. Finer levels need fromGlobalBlockPos.
-    pub inline fn toGlobalBlockPos(self: ChunkPos) BlockPos {
-        return self.position * @as(@Vector(3, i64), @splat(levelToBlockRatio(self.level)));
     }
 
     pub inline fn toLocalBlockPos(self: ChunkPos) BlockPos {
@@ -201,10 +186,8 @@ const cache_shard_count = if (builtin.is_test) 1 else 256;
 const ChunkMapType = Cache(ChunkPos, ChunkValue, ChunkValue.keyFromValue, chunkPosHash, chunk_cache_layout, cache_shard_count);
 const GridMapType = Cache(ChunkPos, GridValue, GridValue.keyFromValue, chunkPosHash, chunk_cache_layout, cache_shard_count);
 
-/// `skipVictim` re-arms the way it skips, so a fully pinned set never yields a
-/// null victim. Cap the tries per insert so a pathological set fails loudly
-/// instead of spinning. This is a bound, not a guarantee: the selector can
-/// cycle past an evictable way.
+/// Caps the victim-skip tries per insert so a fully pinned set fails loudly instead of spinning. This is a bound,
+/// not a guarantee: the selector can cycle past an evictable way.
 const max_victim_skips = ChunkMapType.Shard.value_count_min *
     (1 << chunk_cache_layout.clock_bits);
 
@@ -265,9 +248,8 @@ pub fn loadChunk(
     return chunk;
 }
 
-/// Saves every modified chunk, waiting on chunk locks, and fails if any chunk
-/// could not be persisted. Destructive callers (e.g. world recreation) must use
-/// this instead of `trySaveAll`, which may skip contending shards.
+/// Saves every modified chunk, waiting on chunk locks, and fails if any chunk could not be persisted. Destructive
+/// callers (e.g. world recreation) must use this instead of `trySaveAll`, which may skip contending shards.
 pub fn saveAll(self: *World, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
@@ -378,7 +360,25 @@ pub const Reader = struct {
         }
 
         self.clear(io);
-        const chunk = try self.world.loadChunk(io, allocator, chunk_pos, false);
+        return self.readThrough(io, try self.world.loadChunk(io, allocator, chunk_pos, false), chunk_pos, local_pos);
+    }
+
+    /// Like `getBlock`, but never loads or generates a chunk: null when the chunk is not cached.
+    pub fn getCachedBlock(self: *Reader, io: std.Io, block_pos: BlockPos, level: i32) !?Block {
+        const chunk_pos: ChunkPos = .fromLocalBlockPos(block_pos, level);
+        const local_pos: @Vector(3, usize) = @intCast(@mod(block_pos, @as(BlockPos, @splat(ChunkSize))));
+
+        if (self.last_chunk_read_cache) |cache| {
+            if (std.meta.eql(cache.chunk_pos, chunk_pos)) return readBlockFromEncoding(cache.chunk.encoding, local_pos);
+        }
+
+        self.clear(io);
+        const chunk = try self.world.fetchChunk(io, chunk_pos) orelse return null;
+        return try self.readThrough(io, chunk, chunk_pos, local_pos);
+    }
+
+    /// Reads one block from a referenced chunk and keeps it as the cached chunk.
+    fn readThrough(self: *Reader, io: std.Io, chunk: *Chunk, chunk_pos: ChunkPos, local_pos: @Vector(3, usize)) !Block {
         errdefer chunk.release();
         try chunk.lockShared(io);
         self.last_chunk_read_cache = .{ .chunk_pos = chunk_pos, .chunk = chunk };
@@ -407,7 +407,11 @@ pub const Editor = struct {
 
     edit_buffer: std.HashMapUnmanaged(
         ChunkPos,
-        struct { grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) },
+        struct {
+            grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment),
+            /// The chunk's faces the flush changed, which its task writes.
+            sides_changed: [6]bool = undefined,
+        },
         HashContext,
         80,
     ) = .empty,
@@ -452,7 +456,7 @@ pub const Editor = struct {
 
         const entry = try self.edit_buffer.getOrPut(self.temp_allocator, chunk_pos);
         if (!entry.found_existing) {
-            const ptr: *[ChunkSize * ChunkSize][ChunkSize]Block = @ptrCast(entry.value_ptr);
+            const ptr: *[ChunkSize * ChunkSize][ChunkSize]Block = @ptrCast(&entry.value_ptr.grid);
             for (ptr) |*row| row.* = @splat(.null);
         }
         self.last_chunk_cache = .{ .chunk_pos = chunk_pos, .grid = &entry.value_ptr.grid };
@@ -504,22 +508,18 @@ pub const Editor = struct {
         {
             const edit = tracy.Zone.begin(.{ .src = @src(), .name = "edit" });
             defer edit.end();
-            // Each task writes only its own slot, indexed by edit-buffer iteration order.
-            const sides_changed = try self.temp_allocator.alloc([6]bool, self.edit_buffer.count());
-            defer self.temp_allocator.free(sides_changed);
+            // Each task writes only its own entry's `sides_changed`.
             var it = self.edit_buffer.iterator();
-            for (sides_changed) |*sides| {
-                const diff_chunk = it.next().?;
+            while (it.next()) |diff_chunk| {
                 const encoding: Chunk.Encoding = .fromBlocks(&diff_chunk.value_ptr.grid);
-                group.async(io, editChunk, .{ self, io, allocator, diff_chunk.key_ptr.*, encoding, sides, &err_store });
+                group.async(io, editChunk, .{ self, io, allocator, diff_chunk.key_ptr.*, encoding, &diff_chunk.value_ptr.sides_changed, &err_store });
             }
             try awaitTasks(&group, io, &err_store);
 
             it = self.edit_buffer.iterator();
-            for (sides_changed) |sides| {
-                const chunk_pos = it.next().?.key_ptr.*;
-                for (sides, std.enums.values(Chunk.Encoding.FaceRotation)) |changed, rotation| {
-                    const neighbor = chunk_pos.offset(rotation);
+            while (it.next()) |diff_chunk| {
+                for (diff_chunk.value_ptr.sides_changed, std.enums.values(Chunk.Encoding.FaceRotation)) |changed, rotation| {
+                    const neighbor = diff_chunk.key_ptr.offset(rotation);
                     // An edited neighbor gets its own remesh callback, so skip the duplicate.
                     if (changed and !self.edit_buffer.contains(neighbor)) try remesh_neighbors.put(neighbor, {});
                 }
@@ -706,9 +706,8 @@ pub const Editor = struct {
         try awaitTasks(group, io, err_store);
     }
 
-    /// Climbs the LOD chain for one parent group, merging and flushing each
-    /// level once. Stops when a level does not change its parent, or at
-    /// max_propagate_level. It does not write to `siblings`.
+    /// Climbs the LOD chain for one parent group, merging and flushing each level once until a level does not change
+    /// its parent or `max_propagate_level` is reached. It does not write to `siblings`.
     fn propagateLodGroup(
         self: *const Editor,
         io: std.Io,
@@ -943,9 +942,6 @@ test "ChunkPos" {
     try testing.expectEqual(32, ChunkPos.levelToBlockRatio(0));
     try testing.expectEqual(64, ChunkPos.levelToBlockRatio(1));
 
-    const pos2 = ChunkPos{ .level = 5, .position = .{ 32, 32, 32 } };
-    try std.testing.expectEqual(BlockPos{ 32768, 32768, 32768 }, pos2.toGlobalBlockPos());
-
     const pos3 = ChunkPos.fromGlobalBlockPos(.{ 32, 64, 32 }, -5);
     try testing.expect(std.meta.eql(pos3, ChunkPos{ .level = -5, .position = .{ 32, 64, 32 } }));
 
@@ -953,10 +949,6 @@ test "ChunkPos" {
     try testing.expect(std.meta.eql(neg6, ChunkPos{ .level = -6, .position = .{ 128, 0, -2 } }));
     const neg8 = ChunkPos.fromGlobalBlockPos(.{ 100, -7, 0 }, -8);
     try testing.expect(std.meta.eql(neg8, ChunkPos{ .level = -8, .position = .{ 800, -56, 0 } }));
-
-    const pos4 = ChunkPos{ .level = 0, .position = .{ 1, 1, 1 } };
-    const pos5 = pos4.toLevel(-5);
-    try testing.expect(std.meta.eql(pos5, ChunkPos{ .level = -5, .position = .{ 32, 32, 32 } }));
 }
 
 pub fn makeTestingWorld(

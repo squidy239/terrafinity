@@ -6,7 +6,6 @@ const tracy = @import("tracy");
 
 const Appearances = @import("Appearances.zig");
 pub const Entity = @import("Entity.zig");
-/// Entity identity. See `Entity.Handle`.
 const Handle = Entity.Handle;
 const EntityTypes = @import("EntityTypes.zig");
 const World = @import("../world/World.zig");
@@ -255,14 +254,8 @@ pub fn markDeleted(self: *@This(), io: std.Io, uuid: Handle) DeleteResult {
     return .marked;
 }
 
-/// Arms or re-arms an entity's timer from now. Zero means the next drain.
-/// Returns false when the uuid is not resident.
-pub fn schedule(self: *@This(), io: std.Io, uuid: Handle, delay_ms: u64) bool {
-    return self.rescheduleAt(io, uuid, nowNs(io), delay_ms);
-}
-
-/// rescheduleAt from a caller-supplied base: an update passes the drain
-/// watermark so its delay excludes the drain's own runtime.
+/// Arms or re-arms an entity's timer `delay_ms` after `base_ns`, where zero means the next drain. An update passes the
+/// drain watermark so its delay excludes the drain's own runtime; returns false when the uuid is not resident.
 pub fn rescheduleAt(self: *@This(), io: std.Io, uuid: Handle, base_ns: u64, delay_ms: u64) bool {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
@@ -421,9 +414,8 @@ fn runDue(self: *@This(), ctx: DrainCtx, slot: u32, uuid: Handle) Entity.UpdateE
     return self.runUpdate(ctx, entity, slot, uuid);
 }
 
-/// Reaps a deleted entity once only the cache holds it, else re-arms a retry.
-/// Checking the refcount and removing share one shard lock, so a concurrent
-/// getAndAddRef lands either before (a ref appears) or after (a miss).
+/// Reaps a deleted entity once only the cache holds it, else re-arms a retry. Checking the refcount and removing
+/// share one shard lock, so a concurrent `getAndAddRef` lands either before (a ref appears) or after (a miss).
 fn reapDeleted(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: Handle) void {
     const shard, const lock = self.map.getShardAndLock(uuid);
     lock.lockUncancelable(ctx.io);
@@ -451,8 +443,8 @@ fn runUpdate(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: Ha
     try self.updateNow(ctx.io, ctx.allocator, ctx.world, entity, ctx.watermark);
 }
 
-/// Ends one detached claim. A mid-flight wake wins over the fallback. Re-arms
-/// stamp the draining generation, so a zero delay waits for the next pass.
+/// Ends one detached claim. A mid-flight wake wins over the fallback, and re-arms stamp the draining generation so a
+/// zero delay waits for the next pass.
 fn settleClaim(self: *@This(), ctx: DrainCtx, slot: u32, uuid: Handle, action: SettleAction) void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
@@ -757,13 +749,13 @@ test "dormant entities sleep until woken" {
 
     var random_uuid: Handle = undefined;
     testing.io.random(std.mem.asBytes(&random_uuid));
-    try testing.expectEqual(false, registry.schedule(testing.io, random_uuid, 0));
-    try testing.expect(registry.schedule(testing.io, uuid, 0));
+    try testing.expectEqual(false, registry.rescheduleAt(testing.io, random_uuid, nowNs(testing.io), 0));
+    try testing.expect(registry.rescheduleAt(testing.io, uuid, nowNs(testing.io), 0));
     try drainAt(&registry, nowNs(testing.io));
     try testing.expectEqual(1, updates.load(.seq_cst));
 
-    try testing.expect(registry.schedule(testing.io, uuid, 0));
-    try testing.expect(registry.schedule(testing.io, uuid, 0));
+    try testing.expect(registry.rescheduleAt(testing.io, uuid, nowNs(testing.io), 0));
+    try testing.expect(registry.rescheduleAt(testing.io, uuid, nowNs(testing.io), 0));
     try drainAt(&registry, nowNs(testing.io));
     try testing.expectEqual(2, updates.load(.seq_cst));
 }
@@ -842,7 +834,7 @@ fn fuzzRegistry(_: void, smith: *std.testing.Smith) !void {
                 _ = registry.markDeleted(testing.io, target);
             },
             .schedule => {
-                _ = registry.schedule(testing.io, target, smith.value(u6));
+                _ = registry.rescheduleAt(testing.io, target, nowNs(testing.io), smith.value(u6));
             },
             .update => {
                 registry.drain(testing.io, testing.allocator, test_world, nowNs(testing.io)) catch |err|

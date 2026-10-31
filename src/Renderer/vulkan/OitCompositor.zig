@@ -44,43 +44,11 @@ pub const OitCompositor = struct {
     descriptor_set: vk.DescriptorSet = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
 
+    /// Creates the sampler, layouts, and descriptor set, which no swapchain change affects.
     pub fn init(vk_ctx: *VulkanContext) !OitCompositor {
-        return .{
-            .dev = vk_ctx.dev,
-            .vk_ctx = vk_ctx,
-            .sampler = try core.createSampler(vk_ctx, .{}),
-        };
-    }
-
-    pub fn deinit(self: *OitCompositor) void {
-        self.destroyTransientResources();
-        core.destroyIfValid(self.dev, &self.sampler, &self.vk_ctx.vkalloc);
-    }
-
-    /// The three OIT targets in binding order: accumulate, reveal, volume weight.
-    fn oitTargets(self: *OitCompositor) [3]*RenderTarget {
-        return .{ &self.accum, &self.reveal, &self.volume_weight };
-    }
-
-    fn destroyTransientResources(self: *OitCompositor) void {
-        core.destroyIfValid(self.dev, &self.composition_pipeline, &self.vk_ctx.vkalloc);
-        core.destroyIfValid(self.dev, &self.composition_layout, &self.vk_ctx.vkalloc);
-        core.destroyIfValid(self.dev, &self.descriptor_pool, &self.vk_ctx.vkalloc);
-        self.descriptor_set = .null_handle;
-        core.destroyIfValid(self.dev, &self.descriptor_set_layout, &self.vk_ctx.vkalloc);
-        for (self.oitTargets()) |target| core.destroyRenderTarget(self.vk_ctx, target);
-    }
-
-    /// Recreates the composition pipeline/layout, descriptor resources, and OIT targets.
-    pub fn recreate(self: *OitCompositor, extent: vk.Extent2D, color_view: vk.ImageView) !void {
-        self.destroyTransientResources();
-
-        const oit_usage: vk.ImageUsageFlags = .{ .color_attachment = true, .sampled = true };
-        const oit_formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16_sfloat };
-        errdefer self.destroyTransientResources();
-        for (self.oitTargets(), oit_formats) |target, format| {
-            target.* = try core.createImageWithMemory(self.vk_ctx, extent, format, oit_usage, color_aspect, .{ .@"1" = true });
-        }
+        var self: OitCompositor = .{ .dev = vk_ctx.dev, .vk_ctx = vk_ctx };
+        errdefer self.deinit();
+        self.sampler = try core.createSampler(vk_ctx, .{});
 
         var bindings: [4]vk.DescriptorSetLayoutBinding = undefined;
         for (&bindings, 0..) |*binding, index| binding.* = .{
@@ -90,7 +58,7 @@ pub const OitCompositor = struct {
             .stage_flags = .{ .fragment = true },
             .p_immutable_samplers = null,
         };
-        self.descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &self.vk_ctx.vkalloc, .{}, &bindings);
+        self.descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &vk_ctx.vkalloc, .{}, &bindings);
 
         const pc_range: vk.PushConstantRange = .{ .stage_flags = .{ .fragment = true }, .offset = 0, .size = @sizeOf(CompositionPushConstants) };
         self.composition_layout = try self.dev.createPipelineLayout(&.{
@@ -99,7 +67,44 @@ pub const OitCompositor = struct {
             .p_set_layouts = (&self.descriptor_set_layout)[0..1],
             .push_constant_range_count = 1,
             .p_push_constant_ranges = (&pc_range)[0..1],
-        }, &self.vk_ctx.vkalloc);
+        }, &vk_ctx.vkalloc);
+
+        const pool_size: vk.DescriptorPoolSize = .{ .type = .combined_image_sampler, .descriptor_count = 4 };
+        self.descriptor_pool = try self.dev.createDescriptorPool(&.{ .max_sets = 1, .pool_size_count = 1, .p_pool_sizes = (&pool_size)[0..1] }, &vk_ctx.vkalloc);
+        try self.dev.allocateDescriptorSets(&.{ .descriptor_pool = self.descriptor_pool, .descriptor_set_count = 1, .p_set_layouts = (&self.descriptor_set_layout)[0..1] }, (&self.descriptor_set)[0..1]);
+        return self;
+    }
+
+    pub fn deinit(self: *OitCompositor) void {
+        self.destroyTransientResources();
+        const vkalloc = &self.vk_ctx.vkalloc;
+        core.destroyIfValid(self.dev, &self.descriptor_pool, vkalloc);
+        core.destroyIfValid(self.dev, &self.composition_layout, vkalloc);
+        core.destroyIfValid(self.dev, &self.descriptor_set_layout, vkalloc);
+        core.destroyIfValid(self.dev, &self.sampler, vkalloc);
+    }
+
+    /// The three OIT targets in binding order: accumulate, reveal, volume weight.
+    fn oitTargets(self: *OitCompositor) [3]*RenderTarget {
+        return .{ &self.accum, &self.reveal, &self.volume_weight };
+    }
+
+    fn destroyTransientResources(self: *OitCompositor) void {
+        core.destroyIfValid(self.dev, &self.composition_pipeline, &self.vk_ctx.vkalloc);
+        for (self.oitTargets()) |target| core.destroyRenderTarget(self.vk_ctx, target);
+    }
+
+    /// Recreates the OIT targets and the composition pipeline for the swapchain's format, and points the descriptors
+    /// at the new views.
+    pub fn recreate(self: *OitCompositor, extent: vk.Extent2D, color_view: vk.ImageView) !void {
+        self.destroyTransientResources();
+
+        const oit_usage: vk.ImageUsageFlags = .{ .color_attachment = true, .sampled = true };
+        const oit_formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16_sfloat };
+        errdefer self.destroyTransientResources();
+        for (self.oitTargets(), oit_formats) |target, format| {
+            target.* = try core.createImageWithMemory(self.vk_ctx, extent, format, oit_usage, color_aspect, .{ .@"1" = true });
+        }
 
         const vert_module = try core.createShaderModule(self.vk_ctx, composite_vert_spv);
         defer self.dev.destroyShaderModule(vert_module, &self.vk_ctx.vkalloc);
@@ -114,10 +119,6 @@ pub const OitCompositor = struct {
             .layout = self.composition_layout,
         });
 
-        const pool_size: vk.DescriptorPoolSize = .{ .type = .combined_image_sampler, .descriptor_count = 4 };
-        self.descriptor_pool = try self.dev.createDescriptorPool(&.{ .max_sets = 1, .pool_size_count = 1, .p_pool_sizes = (&pool_size)[0..1] }, &self.vk_ctx.vkalloc);
-        try self.dev.allocateDescriptorSets(&.{ .descriptor_pool = self.descriptor_pool, .descriptor_set_count = 1, .p_set_layouts = (&self.descriptor_set_layout)[0..1] }, (&self.descriptor_set)[0..1]);
-
         const views: [4]vk.ImageView = .{ color_view, self.accum.view, self.reveal.view, self.volume_weight.view };
         var image_infos: [4]vk.DescriptorImageInfo = undefined;
         for (&image_infos, views) |*info, view| info.* = .{ .sampler = self.sampler, .image_view = view, .image_layout = .shader_read_only_optimal };
@@ -126,8 +127,8 @@ pub const OitCompositor = struct {
         self.dev.updateDescriptorSets(&writes, null);
     }
 
-    /// Day/night light for the volume scatter term. Absorption stays position-independent,
-    /// so entry and exit pairs cancel. The sun term enters here.
+    /// Day/night light for the volume scatter term. Absorption stays position-independent, so
+    /// entry and exit pairs cancel; the sun term enters here.
     pub fn volumeScatterLight(sun_dir: @Vector(3, f32)) f32 {
         const sun_day = Csm.sunDayFromSunDir(sun_dir);
         const sun_up = @max(sun_dir[1], 0);
@@ -146,7 +147,6 @@ pub const OitCompositor = struct {
         scatter_enabled: u32,
         /// Day/night light factor for the scatter color. See volumeScatterLight.
         scatter_light: f32,
-        swapchain_old_layout: vk.ImageLayout,
     };
 
     /// Draws the fullscreen composition of the opaque color and OIT targets into the swapchain, leaving it in the present layout.
@@ -161,17 +161,14 @@ pub const OitCompositor = struct {
         for (pre_comp_barriers[0..4], read_images) |*barrier, image| {
             barrier.* = core.makeImageBarrier2(image, .color_attachment_optimal, .shader_read_only_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true }, color_aspect);
         }
-        const src_stage: vk.PipelineStageFlags2, const src_access: vk.AccessFlags2 = switch (ctx.swapchain_old_layout) {
-            .undefined => .{ .{ .top_of_pipe = true }, .{} },
-            .present_src_khr => .{ .{ .color_attachment_output = true }, .{} },
-            else => .{ .{ .all_commands = true }, .{ .memory_write = true } },
-        };
+        // The pass overwrites every pixel, so the swapchain image starts from UNDEFINED whatever its last use.
+        // The acquire semaphore waits at every stage, so this barrier only has to come after it.
         pre_comp_barriers[4] = core.makeImageBarrier2(
             ctx.output_image,
-            ctx.swapchain_old_layout,
+            .undefined,
             .color_attachment_optimal,
-            src_stage,
-            src_access,
+            .{ .color_attachment_output = true },
+            .{},
             .{ .color_attachment_output = true },
             .{ .color_attachment_write = true, .color_attachment_read = true },
             color_aspect,

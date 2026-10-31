@@ -16,10 +16,6 @@
             .url = "git+https://github.com/castholm/zigglgen#38bfc858ce2182fcb9d5d1819210f97beb4a19d3",
             .hash = "zigglgen-0.5.1-ziggliTOLwAZfmk4DG9VLmHGE2BexC4o_O5yZKW37vfl",
         },
-        .obj = .{
-            .url = "git+https://github.com/chip2n/zig-obj#6070356009e761a4aef82256f1f431037ae97426",
-            .hash = "obj-3.0.2-v8OfivnLAAAgz1LaweX7sbe5ffod4VglAnYFCyjcPr1m",
-        },
         .rocksdb = .{
             .url = "git+https://github.com/squidy239/rocksdb-zig#10bb4c5cad49af3d8c44abd813db8186171e7d51",
             .hash = "rocksdb-11.1.1-z_CUTil7AQCub-eZcyKYBsVDkvYMryBsjCsVSjrdO8u5",
@@ -52,6 +48,10 @@
         .tracy_options = .{
             .url = "git+https://codeberg.org/Games-by-Mason/tracy_options#9cdddf9e6ff175f3975307b6a834a3697316bf1d",
             .hash = "tracy_options-1.0.0+0.13.1-dtgOxE0eAACGuEeQfCFv0wTQZWTUVH5V1AUWWrA55qqg",
+        },
+        .zgltf = .{
+            .url = "git+https://github.com/Deins/zgltf?ref=zig-0.17#9662f4bc3f0fa82036a435938e283678f1e6d2b4",
+            .hash = "zgltf-0.1.0-sX6QAlASAgBAS1CcLgBpcdUrkfNK3jBte3_o6Bc02KnF",
         },
     },
 

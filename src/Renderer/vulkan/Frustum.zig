@@ -38,6 +38,10 @@ pub const Frustum = struct {
     }
 };
 
+test {
+    std.testing.refAllDecls(@This());
+}
+
 test "identity view projection clips to the unit cube" {
     const identity: @Vector(16, f32) = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     const frustum = Frustum.extractFrustumPlanes(identity);

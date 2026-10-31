@@ -1,6 +1,5 @@
-//! One triangle model posed in the world for one frame. The renderer voxelizes it on the GPU every frame into a
-//! 32^3 grid of voxels 2^-voxel_shift blocks wide, so the posed model must fit in 32 voxels per axis; the grid
-//! cuts off anything past that.
+//! One triangle model posed in the world for one frame. The renderer voxelizes it on the GPU into voxels
+//! 2^-voxel_shift blocks wide, in as many 32^3 bricks as its posed bounds cover.
 
 const std = @import("std");
 
@@ -17,9 +16,9 @@ pub const max_voxel_shift: i5 = 10;
 /// The coarsest voxel: 1024 blocks.
 pub const min_voxel_shift: i5 = -10;
 
-/// A closed polygon model, loaded from `models/<name>.obj` in the selected pack. Voxelization fills between surface
-/// crossings, so the mesh must be closed. Loading centers it and scales its largest extent to one model unit.
-/// Each distinct `usemtl` name is a material, numbered by first appearance; faces before any `usemtl` use material 0.
+/// A closed triangle model, loaded from `models/<name>.glb` in the selected pack; voxelization fills between surface
+/// crossings, so the mesh must be closed. Loading centers the rest pose and scales its largest extent to one model
+/// unit, and each glTF material becomes a material, numbered by first use.
 pub const Model = enum {
     rolling_cube,
     /// The player's third-person avatar. It faces +z.
@@ -27,10 +26,32 @@ pub const Model = enum {
 
     pub fn fileName(self: Model) []const u8 {
         return switch (self) {
-            inline else => |model| @tagName(model) ++ ".obj",
+            inline else => |model| @tagName(model) ++ ".glb",
         };
     }
 };
+
+/// The looping animation clips a model may carry, matched by name to its glTF animations. A model without a clip
+/// holds its rest pose for that clip's share of the blend.
+pub const Clip = enum { idle, walk };
+
+/// How a playback measures its time.
+pub const ClipUnit = enum {
+    /// The clip plays at its authored speed.
+    seconds,
+    /// Whole clips, so the caller can set a loop's pace without knowing its length.
+    cycles,
+};
+
+/// One clip posing an object, blended by weight with the object's other playbacks. Clips loop.
+pub const Playback = struct {
+    clip: Clip,
+    unit: ClipUnit,
+    time: f32,
+    weight: f32 = 1,
+};
+
+pub const max_playbacks = 4;
 
 model: Model,
 /// World position of the model origin, in blocks.
@@ -42,9 +63,15 @@ size: f32 = 1,
 /// A voxel is 2^-voxel_shift blocks wide, so a negative shift makes voxels larger than a block. Those keep their
 /// corners on the block grid and repeat block textures per block.
 voxel_shift: i5 = 4,
-/// Block per model material; a material past the end takes the last block. Any length works, since each meshlet
-/// holds one material. It must stay valid until the next `Renderer.setVoxelObjects`.
+/// Puts voxel corners on the block grid subdivided by 2^voxel_shift. Off, voxel corners sit on `position` instead, so
+/// voxels move smoothly with the object and a model whose size fits the voxel keeps its texels on whole voxels, but
+/// block textures no longer repeat on whole blocks.
+snap_to_grid: bool = true,
+/// Block per model material; a material past the end takes the last block, and empty paints the model with its own
+/// glTF colors and textures instead. It need only stay valid for the draw, since the renderer copies it to reuse a pose.
 palette: []const Block,
+/// The clips posing the model. Weights below a total of 1 leave the rest to the rest pose, so none shows it.
+playbacks: [max_playbacks]?Playback = @splat(null),
 
 /// Rotation by `angle` radians about the unit `axis`, counterclockwise looking down the axis.
 pub fn axisAngle(axis: @Vector(3, f32), angle: f32) Rotation {

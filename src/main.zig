@@ -15,6 +15,7 @@ pub const SpatialHash = @import("libs/spatial_hash.zig").SpatialHash;
 const utils = @import("libs/utils.zig");
 const Renderer = @import("Renderer.zig");
 const Ui = @import("Ui.zig");
+const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 pub const generator_loader = @import("world/generator_loader.zig");
 
@@ -102,7 +103,9 @@ pub fn main(init: std.process.Init) !void {
         .textures = try loadTextures(io, gpa, ui_window.backend, &config.game_config.render_options.selected_pack),
     };
     defer ui.deinit(gpa);
-    defer if (ui.menu_state.inGame()) game.deinit(io);
+    // The normal exit below tears the game down before the final device idle. This remains the error-path fallback.
+    var game_deinitialized = false;
+    defer if (!game_deinitialized and ui.menu_state.inGame()) game.deinit(io);
 
     const start_time: std.Io.Timestamp = .now(io, .awake);
     var swapchain_recreate_failures: u32 = 0;
@@ -128,7 +131,13 @@ pub fn main(init: std.process.Init) !void {
         const playing = ui.menu_state.playing();
         try handleEvents(io, &input, &backend, &window, &events, &ui);
         // The previous frame's text focus still holds here, since dvui resets it in `begin`.
-        const action_set = input.buttons.takeActions(&keymap, ui_window.textInputRequested() != null);
+        var action_set = input.buttons.takeActions(&keymap, ui_window.textInputRequested() != null);
+        // A right-drag turns the camera, so the secondary button uses the item only on a click without a drag.
+        if (input.buttons.holds(&keymap, .use_item_secondary)) action_set.remove(.use_item_secondary);
+        if (input.secondary == .clicked) {
+            action_set.insert(.use_item_secondary);
+            input.secondary = .idle;
+        }
         applyActions(action_set, &ui, &window, &window_modes);
         const frame_time: std.Io.Timestamp = .now(io, .awake);
         const elapsed_s = start_time.untilNow(io, .awake).toSeconds();
@@ -169,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
                 .output_image = vk_ctx.swapchain_images[frame_ctx.image_index].image,
                 .output_view = vk_ctx.swapchain_images[frame_ctx.image_index].view,
                 .swapchain_image_layout = &vk_ctx.swapchain_images[frame_ctx.image_index].layout,
-            }, .{ vk_ctx.swapchain_extent.width, vk_ctx.swapchain_extent.height }, if (playing) &action_set else null);
+            }, if (playing) &action_set else null);
         }
 
         try ui.recordCommandBuffer(io, gpa, &backend, ui_cmd_buffers[frame_ctx.frame_index], frame_ctx, frame_time);
@@ -177,7 +186,8 @@ pub fn main(init: std.process.Init) !void {
         try vk_ctx.submitFrameWithExtra(io, frame_ctx, backend.takePrepass(), ui_cmd_buffers[frame_ctx.frame_index], if (was_ingame) frame_ctx.cmd_buffer else null);
 
         vk_ctx.present(io, frame_ctx) catch |err| switch (err) {
-            error.OutOfDate => vk_ctx.swapchain_needs_recreate = true,
+            // `present` already requested the recreation.
+            error.OutOfDate => {},
             error.SurfaceLost => return surfaceLost(err),
             else => std.log.err("present failed: {}", .{err}),
         };
@@ -202,6 +212,11 @@ pub fn main(init: std.process.Init) !void {
         tracy.frameMark(null);
     }
     window.disableRelativeMouse();
+    // Stop every producer before waiting for idle, so no worker can submit while teardown frees GPU memory.
+    if (ui.menu_state.inGame()) {
+        game.deinit(io);
+        game_deinitialized = true;
+    }
     try vk_ctx.deviceWaitIdleLocked(io);
 }
 
@@ -220,6 +235,9 @@ pub const Config = struct {
         };
         defer file.close(io);
         var config = try utils.loadZon(Config, io, file, allocator, allocator);
+        // A missing field leaves the default literal, which the owner later frees.
+        const pack = &config.game_config.render_options.selected_pack;
+        if (pack.ptr == (Renderer.RenderOptions{}).selected_pack.ptr) pack.* = try allocator.dupe(u8, pack.*);
         config.normalize();
         return config;
     }
@@ -235,6 +253,10 @@ pub const Config = struct {
         render_options.shadow = render_options.shadow.sanitized();
         render_options.sky.star_brightness_min = clampTo(render_options.sky.star_brightness_min, star_brightness_range);
         render_options.sky.star_brightness_max = @max(clampTo(render_options.sky.star_brightness_max, star_brightness_range), render_options.sky.star_brightness_min);
+        game_config.entity_style.voxel_shift = clampTo(game_config.entity_style.voxel_shift, voxel_shift_range);
+        game_config.voxel_cube_scale = @max(game_config.voxel_cube_scale, min_entity_size);
+        game_config.player_width = @max(game_config.player_width, min_entity_size);
+        game_config.player_height = @max(game_config.player_height, min_entity_size);
     }
 
     /// Ranges shared by `normalize` and the settings sliders.
@@ -242,6 +264,9 @@ pub const Config = struct {
     pub const highest_level_range = .{ .min = 0, .max = 24 };
     pub const lod_overlap_range = .{ .min = -4, .max = 8 };
     pub const star_brightness_range = .{ .min = 0, .max = 1 };
+    pub const voxel_shift_range = .{ .min = VoxelObject.min_voxel_shift, .max = VoxelObject.max_voxel_shift };
+    /// Smallest player size or cube scale, in blocks.
+    pub const min_entity_size: f32 = 0.01;
 
     fn clampTo(value: anytype, comptime range: anytype) @TypeOf(value) {
         return std.math.clamp(value, range.min, range.max);
@@ -391,8 +416,14 @@ fn recreateWorld(io: std.Io, gpa: std.mem.Allocator, ui: *Ui) void {
 /// Loop-thread input state carried between frames.
 const Input = struct {
     buttons: Key.Buttons = .{},
+    /// The secondary button's gesture: held with the pixels it traveled since it went down, or a click released
+    /// without a drag, which uses the item for one frame.
+    secondary: union(enum) { idle, held: f32, clicked } = .idle,
     logical_size: wio.Size = default_size,
     window_size: wio.Size = default_size,
+
+    /// Total travel, in pixels, below which a secondary press counts as a click instead of a camera drag.
+    const secondary_drag_threshold: f32 = 4;
 
     /// The size until the window reports its real size.
     const default_size: wio.Size = .{ .height = 480, .width = 640 };
@@ -403,26 +434,54 @@ const Input = struct {
         self.window_size = size;
         vk_ctx.setExtentFromWindow(size);
     }
+
+    /// Records a press and starts a possible secondary click.
+    fn pressButton(self: *Input, keymap: *const Key.Keymap, button: wio.Button) void {
+        self.buttons.press(button);
+        if (bindingMatches(keymap.get(.use_item_secondary), button)) self.secondary = .{ .held = 0 };
+    }
+
+    /// Records a release. A secondary release with no drag leaves one item use for this frame.
+    fn releaseButton(self: *Input, keymap: *const Key.Keymap, button: wio.Button) void {
+        self.buttons.release(button);
+        if (!bindingMatches(keymap.get(.use_item_secondary), button)) return;
+        if (self.buttons.holds(keymap, .use_item_secondary)) return;
+        self.secondary = switch (self.secondary) {
+            .held => |drag| if (drag <= secondary_drag_threshold) .clicked else .idle,
+            else => .idle,
+        };
+    }
 };
+
+/// Reports whether `button` is one of `binding`'s two slots.
+fn bindingMatches(binding: Key.Binding, button: wio.Button) bool {
+    for (binding.buttons()) |bound| if (bound) |value| if (value == button) return true;
+    return false;
+}
 
 fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, win: *wio.Window, events: *wio.EventQueue, ui: *Ui) !void {
     const playing = ui.menu_state.playing();
     if (playing) win.enableRelativeMouse(.{ .unaccelerated = true }) else win.disableRelativeMouse();
+    if (!playing and input.secondary == .clicked) input.secondary = .idle;
 
     while (events.pop()) |event| {
         // A press bound in the editor reaches neither dvui nor gameplay, so it cannot click or open a menu.
         if (event == .button_press and ui.captureButton(io, event.button_press)) continue;
         _ = try backend.addEvent(ui.ui_window, event);
         switch (event) {
-            .button_press => |button| input.buttons.press(button),
-            .button_release => |button| input.buttons.release(button),
+            .button_press => |button| input.pressButton(ui.keymap, button),
+            .button_release => |button| input.releaseButton(ui.keymap, button),
             .unfocused => {
                 input.buttons.releaseAll();
+                input.secondary = .idle;
                 if (ui.keyCapture()) |capture| capture.* = null;
             },
             .close => ui.running = false,
             .scroll_vertical => |scroll| if (playing) try ui.game.handleScroll(io, scroll, input.buttons.holds(ui.keymap, .change_speed)),
-            .mouse_relative => |mouse| if (playing and (mouse.x != 0 or mouse.y != 0)) ui.game.handleMouseMotion(io, mouse),
+            .mouse_relative => |mouse| if (playing and (mouse.x != 0 or mouse.y != 0)) {
+                if (input.secondary == .held) input.secondary.held += @as(f32, @floatFromInt(@abs(mouse.x))) + @as(f32, @floatFromInt(@abs(mouse.y)));
+                ui.game.handleMouseMotion(io, mouse, input.buttons.holds(ui.keymap, .use_item_secondary));
+            },
             .size_logical => |size| input.logical_size = size,
             .size_physical => |size| input.resize(ui.vk_ctx, size),
             .scale => |scale| {

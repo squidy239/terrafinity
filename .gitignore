@@ -8,3 +8,5 @@ zig-pkg
 temp_ssh.bash
 screenshots/
 imgui.ini
+#I am using minecraft steve as a test model and it is copyrighted, TODO remove this and make a player model
+packs/default/models/*

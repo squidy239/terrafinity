@@ -4,13 +4,14 @@
 
 // Voxelizes posed triangle models on the GPU. Each object's voxel grid is split into 32^3 bricks, and every brick
 // becomes one dynamic instance in the chunk meshlet format, so the chunk cull, task, and mesh stages draw it like a
-// chunk. pc.phase selects the pass; each pass runs once per frame, in order, with a barrier between:
-//   bin count, bin scan, bin scatter: list every triangle under each brick its box touches.
-//   fill: per brick, parity-fill the binned triangles into the brick's columns and paint their materials.
-//   emit: per brick, apply the parity carried up from the bricks below, then count, allocate, and write meshlets.
-// A direction's faces are sorted by material and packed 16 to a meshlet, so a meshlet may hold several materials and
-// an object may use any number. Faces stay 1x1: the grid changes every frame, so greedy merging would cost more than
-// it saves. Pools the GPU fills (bins, material pages, meshlets) report their demand, and the CPU grows them from it.
+// chunk. pc.phase selects the pass; each runs once per frame, in order, with a barrier between: bin count, bin scan,
+// and bin scatter list every triangle under each brick its box touches; fill parity-fills the binned triangles into
+// the brick's columns and paints each surface voxel with its nearest triangle; emit applies the parity carried up from
+// the bricks below, then counts, allocates, and writes meshlets. Emit writes each exposed face and its palette value
+// into scratch: a block texture index, or the RGBA8 texel or color under the face when the object is painted with its
+// model's materials (palette_count 0). One lane per direction then packs its faces in scratch order into meshlets of
+// at most 16 faces and 16 texture indices or 8 colors, so an object may use any number of materials. Faces stay 1x1:
+// the grid changes every frame, so greedy merging would cost more than it saves.
 
 layout(local_size_x = 128) in;
 
@@ -18,20 +19,30 @@ const uint brick_size = chunk_size;
 const uint brick_columns = brick_size * brick_size;
 const uint brick_cells = brick_columns * brick_size;
 // A meshlet reserves the largest palette it can need, one material per face (two per word), then its faces.
-// voxel_palette_words and voxel_meshlet_words must equal gpu.zig's.
+// voxel_palette_words and voxel_meshlet_stride must equal gpu.zig's.
 const uint voxel_palette_words = meshlet_max_faces / 2u;
 const uint voxel_meshlet_words = voxel_palette_words + meshlet_max_faces;
 // A brick's allocation is all its headers, then all its meshlets.
 const uint voxel_meshlet_stride = meshlet_header_words + voxel_meshlet_words;
-// A painted voxel holds (distance to the painting triangle's plane in 1/256 voxels) << 16 | palette index.
+// A painted voxel holds (distance to the painting triangle's plane, plus how far its column lies outside the
+// triangle, in 1/128 voxels) << 24 | the triangle's index in its model. Paint reaches at most about 1.5 voxels from a
+// plane and half a voxel past an edge, so 8 distance bits cover it.
 const uint unpainted = 0xFFFFFFFFu;
-const float paint_distance_steps = 256.0;
+const float paint_distance_steps = 128.0;
+const uint paint_distance_max = 255u;
+// gpu.voxel_max_model_triangles keeps every model triangle index below this mask.
+const uint paint_triangle_mask = 0xFFFFFFu;
 const uint none = 0xFFFFFFFFu;
+// Must equal gpu.voxel_no_texture and gpu.voxel_texture_clamp.
+const uint no_texture = 0xFFFFFFFFu;
+const uint texture_clamp = 1u;
+// Colors a colored meshlet holds, one palette word each.
+const uint meshlet_colors = voxel_palette_words;
 
 // Must equal gpu.VoxelPass.
 const uint pass_bin_count = 0u, pass_bin_scan = 1u, pass_bin_scatter = 2u, pass_fill = 3u, pass_emit = 4u;
-// Demand counters, must equal gpu.VoxelDemand: bin entries, material pages, meshlet words.
-const uint demand_bins = 0u, demand_pages = 1u, demand_meshlet_words = 2u;
+// Demand counters, must equal gpu.VoxelDemand: bin entries, material pages, meshlet words, scratch words.
+const uint demand_bins = 0u, demand_pages = 1u, demand_meshlet_words = 2u, demand_scratch_words = 3u;
 // Per-brick state words: bin count, bin cursor, material page, failed flag.
 const uint state_words = 4u, state_count = 0u, state_cursor = 1u, state_page = 2u, state_failed = 3u;
 // Per-brick result words: data word, meshlet count, three packed direction-end words.
@@ -43,36 +54,33 @@ struct VoxelParams {
     // voxel (0, 0, 0) at the center of brick (0, 0, 0)'s first voxel.
     vec4 model_to_grid[3];
     uint first_triangle;
-    uint triangle_count;
     uint first_brick;
     uint bricks_x;
     uint bricks_y;
     uint bricks_z;
-    // The object's materials: texture indices at palette[palette_word...].
+    // The object's materials: texture indices at palette[palette_word...]. Zero paints the model's own colors.
     uint palette_word;
     uint palette_count;
-    // Group counters start here, 3 * 6 * palette_count words per brick.
-    uint counter_word;
     // This object's triangles are bin work items work_first... (none when reused).
     uint work_first;
-    // Nonzero when last frame's meshlets of this pose are copied instead of voxelized again.
-    uint reuse;
+    // The model's material 0 in the frame's material table.
+    uint first_material;
+    // The object's bone 0 in bones.
+    uint first_bone;
     uint pad0;
+    uint pad1;
 };
 
 // Mirrors gpu.VoxelBrick.
 struct VoxelBrick {
-    // The instance's origin_scale: absolute position of the brick's voxel (0, 0, 0) center and the voxel size.
+    // The instance's origin_scale: the brick's voxel (0, 0, 0) center relative to the eye, and the voxel size.
     vec4 origin_scale;
     uint object;
     uint instance;
-    uint brick_x;
-    uint brick_y;
-    uint brick_z;
-    // With reuse, the same brick's index in last frame's table.
+    // The same brick's index in last frame's table when the frame copies last frame's meshlets of this pose instead of
+    // voxelizing them again, else none. Every brick of an object agrees.
     uint previous;
     uint pad0;
-    uint pad1;
 };
 
 layout(buffer_reference) buffer VoxelParamsBuffer;
@@ -93,7 +101,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ve
     vec4 items[];
 };
 
-// xyz: vertex indices, w: palette index.
+// xyz: vertex indices, w: model-local material number.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TriangleBuffer {
     uvec4 items[];
 };
@@ -101,6 +109,25 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Tr
 // Written and read back by other invocations of the same pass, so the writes must be coherent.
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CoherentWords {
     uint words[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ModelWords {
+    uint words[];
+};
+
+// Per triangle: three corner uvs.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer UvBuffer {
+    vec2 items[];
+};
+
+// Per vertex: four joint indices, then four unorm8 weights, one byte each.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer SkinBuffer {
+    uvec2 items[];
+};
+
+// Per bone: three rows of an affine map in normalized model space.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BoneBuffer {
+    vec4 items[];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer InstanceWrites {
@@ -114,12 +141,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vo
     VertexBuffer vertices;
     TriangleBuffer triangles;
     CoherentWords palette;
-    CoherentWords counters;
     // Material pages, brick_cells words each.
     CoherentWords pages;
     // Per brick, its columns before the carry: brick_columns words.
     CoherentWords occupancy;
-    // Per brick, bit y of word x is set when column (x, y) holds an odd number of crossings: brick_size words.
+    // Per brick, bit y of word x marks a column (x, y) holding an odd number of crossings: brick_size words.
     CoherentWords parity;
     CoherentWords state;
     // Per brick plus one, the first bin entry.
@@ -128,32 +154,48 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vo
     // Two pools of brick_capacity * result_words.
     CoherentWords results;
     CoherentWords demand;
+    // Per model material: its RGBA8 color, then its texture index or no_texture.
+    ModelWords materials;
+    // Per texture: its first texel, width, height, and texture_clamp flags.
+    ModelWords textures;
+    // Every model texture's RGBA8 texels, rows top first.
+    ModelWords texels;
+    UvBuffer uvs;
+    // Exposed colored faces and their colors, two words each, before emit packs them into meshlets.
+    CoherentWords scratch;
+    SkinBuffer skins;
+    BoneBuffer bones;
     uint object_count;
     uint brick_count;
     uint work_count;
-    // The meshlet pool this frame writes; the other holds last frame's.
+    // The meshlet pool this frame writes. The other holds last frame's.
     uint pool;
     uint bin_capacity;
     uint page_capacity;
     // Words per meshlet pool. Pool p starts at word p * meshlet_capacity of dynamic_faces.
     uint meshlet_capacity;
     uint brick_capacity;
+    uint scratch_capacity;
+    // The objects array follows the header, and VoxelParamsBuffer is 16-byte aligned.
+    uint pad0, pad1, pad2;
 };
 
-// GLSL globals cannot take a runtime initializer, so every use constructs the reference; the compiler folds them.
+// GLSL globals cannot take a runtime initializer, so every use constructs the reference. The compiler folds them.
 #define frame VoxelFrameBuffer(pc.globals.voxel_frame)
 
-// Occupancy: bit z of column (x, y) is voxel (x, y, z).
+// Occupancy: bit z of column (x, y) is voxel (x, y, z). In fill, every crossing flips the top bit, so it is the
+// column's crossing parity.
 shared uint s_columns[brick_columns];
-// fill: bit y of word x marks column (x, y) as holding an odd number of crossings.
-shared uint s_parity[brick_size];
 // emit: the brick's carry words, bit y of word x for column (x, y).
 shared uint s_carry[brick_size];
-// emit: the neighbor bricks' facing layers. x and y: the neighbor column by the other axis; z: bit y of word x.
+// emit: the neighbor bricks' facing layers. x and y name the neighbor column by the other axis. z names bit y of word x.
 shared uint s_neighbor_x[2][brick_size], s_neighbor_y[2][brick_size], s_neighbor_z[2][brick_size];
-// Each direction's exposed faces and exclusive meshlet end.
-shared uint s_face_totals[6], s_meshlet_ends[6];
+// emit: each direction's meshlet count, then its exclusive meshlet end.
+shared uint s_meshlet_ends[6];
 shared uint s_page, s_failed, s_data_word, s_meshlet_count;
+// emit: the brick's first scratch word, and per direction its face count, then its scratch append cursor, which
+// ends at the direction's exclusive last face.
+shared uint s_scratch_base, s_face_cursors[6];
 shared uint s_scan[gl_WorkGroupSize.x];
 
 uint columnIndex(uint x, uint y) {
@@ -168,9 +210,25 @@ uint brickIndex(VoxelParams object, uint x, uint y, uint z) {
     return object.first_brick + (z * object.bricks_y + y) * object.bricks_x + x;
 }
 
-// A model vertex in the object's grid. Animation replaces this rigid transform, for example with skinning.
+// This brick's position in its object's brick grid.
+uvec3 brickPosition(VoxelParams object, uint brick_index) {
+    uint local = brick_index - object.first_brick;
+    return uvec3(local % object.bricks_x, (local / object.bricks_x) % object.bricks_y, local / (object.bricks_x * object.bricks_y));
+}
+
+// A model vertex skinned by the object's bones, then placed in the object's grid. Every caller poses a vertex index
+// with this same code, so two triangles sharing a vertex get it bit for bit, which the parity fill needs.
 vec3 posedVertex(VoxelParams object, uint index) {
-    vec4 model = vec4(frame.vertices.items[index].xyz, 1.0);
+    vec4 rest = vec4(frame.vertices.items[index].xyz, 1.0);
+    uvec2 skin = frame.skins.items[index];
+    vec4 model = vec4(0.0, 0.0, 0.0, 1.0);
+    for (uint i = 0u; i < 4u; i++) {
+        uint weight = (skin.y >> (8u * i)) & 0xFFu;
+        if (weight == 0u) continue;
+        uint row = (object.first_bone + ((skin.x >> (8u * i)) & 0xFFu)) * 3u;
+        vec3 boned = vec3(dot(frame.bones.items[row], rest), dot(frame.bones.items[row + 1u], rest), dot(frame.bones.items[row + 2u], rest));
+        model.xyz += float(weight) / 255.0 * boned;
+    }
     return vec3(dot(object.model_to_grid[0], model), dot(object.model_to_grid[1], model), dot(object.model_to_grid[2], model));
 }
 
@@ -202,13 +260,12 @@ bool insideEdge(vec2 a, vec2 b, float e) {
 }
 
 // Parity fill along z: every column whose center lies in the triangle's xy projection flips the voxels above the
-// crossing. The brick holding the first flipped voxel owns the crossing; bricks above see it through the parity
-// carry, so a crossing outside this brick's z range is skipped here. The vertices and columns are in object grid
-// coordinates, not the brick's: every brick in a column stack then evaluates the same crossing bit for bit, so
-// exactly one of them owns it.
+// crossing, and the brick holding the first flipped voxel owns it, since vertices and columns are in object grid
+// coordinates and every brick in the stack then evaluates the same crossing bit for bit. Bricks above see it through
+// the parity carry.
 void fillTriangle(vec3 a, vec3 b, vec3 c, ivec3 brick_origin) {
     float area = edgeFunction(a.xy, b.xy, c.xy);
-    // An edge-on triangle crosses no column center; the faces around it close the volume.
+    // An edge-on triangle crosses no column center. The faces around it close the volume.
     if (area == 0.0) return;
     if (area < 0.0) {
         vec3 swap = b;
@@ -227,16 +284,16 @@ void fillTriangle(vec3 a, vec3 b, vec3 c, ivec3 brick_origin) {
             if (first < 0 || first >= int(brick_size)) continue;
             uint local_x = uint(x - brick_origin.x), local_y = uint(y - brick_origin.y);
             atomicXor(s_columns[columnIndex(local_x, local_y)], ~0u << uint(first));
-            atomicXor(s_parity[local_x], 1u << local_y);
         }
     }
 }
 
-// Paints the brick's voxels on both sides of the triangle with its material. Projecting along the dominant normal
-// axis keeps the slope along the other axes at most 1, so the inside voxel behind every exposed face sits next to a
-// crossing. Columns within half a voxel of the triangle also count, to reach its edges. Where triangles overlap, the
-// nearest plane wins through atomicMin, so a voxel on an edge keeps one material instead of flickering between them.
-void paintTriangle(vec3 a, vec3 b, vec3 c, uint material, uint page_base) {
+// Paints the brick's voxels on both sides of the triangle with the triangle's index in its model, which later picks
+// its material and uv. Projecting along the dominant normal axis keeps the slope along the other axes at most 1, so
+// the inside voxel behind every exposed face sits next to a crossing, and columns within half a voxel count to reach
+// its edges. Where triangles overlap, the nearest wins through atomicMin, and the distance adds how far the column
+// lies outside the triangle, so of two coplanar triangles sharing an edge the one holding the voxel wins.
+void paintTriangle(vec3 a, vec3 b, vec3 c, uint triangle, uint page_base) {
     vec3 normal = cross(b - a, c - a);
     vec3 extent = abs(normal);
     uint d = extent.x >= extent.y && extent.x >= extent.z ? 0u : (extent.y >= extent.z ? 1u : 2u);
@@ -256,7 +313,9 @@ void paintTriangle(vec3 a, vec3 b, vec3 c, uint material, uint page_base) {
             float da = edgeFunction(ub, uc, p) * edge_scale.x;
             float db = edgeFunction(uc, ua, p) * edge_scale.y;
             float dc = edgeFunction(ua, ub, p) * edge_scale.z;
-            if (min(min(da, db), dc) < -0.5) continue;
+            float inside = min(min(da, db), dc);
+            if (inside < -0.5) continue;
+            float outside = max(-inside, 0.0);
             float depth = a[d] - (normal[u] * (p.x - ua.x) + normal[v] * (p.y - ua.y)) / normal[d];
             depth = clamp(depth, depth_low, depth_high);
             int first = int(floor(depth));
@@ -265,8 +324,8 @@ void paintTriangle(vec3 a, vec3 b, vec3 c, uint material, uint page_base) {
                 cell[d] = uint(k);
                 cell[u] = uint(i);
                 cell[v] = uint(j);
-                uint distance = uint(min(abs(dot(unit_normal, vec3(cell) - a)) * paint_distance_steps, float(0xFFFFu)));
-                atomicMin(frame.pages.words[page_base + cellIndex(cell)], (distance << 16u) | material);
+                uint distance = uint(min((abs(dot(unit_normal, vec3(cell) - a)) + outside) * paint_distance_steps, float(paint_distance_max)));
+                atomicMin(frame.pages.words[page_base + cellIndex(cell)], (distance << 24u) | triangle);
             }
         }
     }
@@ -334,8 +393,9 @@ void scanBins() {
 }
 
 // Fill: parity-fills and paints one brick from its binned triangles, then stores its columns and parity bits. A
-// brick whose bins or page overflowed is marked failed and draws nothing this frame.
-void fillBrick(uint brick_index, VoxelBrick brick, VoxelParams object) {
+// brick whose bins overflowed fails and draws nothing this frame. A brick whose page claim overflowed still
+// fills, so the bricks above it get its parity, and draws unpainted. Pages go in arbitrary workgroup order.
+void fillBrick(uint brick_index, VoxelParams object) {
     uint lane = gl_LocalInvocationIndex;
     uint count = frame.state.words[brick_index * state_words + state_count];
     uint start = frame.bin_starts.words[brick_index];
@@ -345,11 +405,9 @@ void fillBrick(uint brick_index, VoxelBrick brick, VoxelParams object) {
         if (count != 0u && s_failed == 0u) {
             uint page = atomicAdd(frame.demand.words[demand_pages], 1u);
             if (page < frame.page_capacity) s_page = page;
-            else s_failed = 1u;
         }
     }
     for (uint i = lane; i < brick_columns; i += gl_WorkGroupSize.x) s_columns[i] = 0u;
-    if (lane < brick_size) s_parity[lane] = 0u;
     barrier();
     uint page = s_page;
     uint page_base = page * brick_cells;
@@ -358,7 +416,7 @@ void fillBrick(uint brick_index, VoxelBrick brick, VoxelParams object) {
     barrier();
 
     if (s_failed == 0u) {
-        ivec3 brick_origin = ivec3(brick.brick_x, brick.brick_y, brick.brick_z) * int(brick_size);
+        ivec3 brick_origin = ivec3(brickPosition(object, brick_index)) * int(brick_size);
         vec3 offset = vec3(brick_origin);
         for (uint t = lane; t < count; t += gl_WorkGroupSize.x) {
             uint work = frame.bins.words[start + t];
@@ -366,21 +424,25 @@ void fillBrick(uint brick_index, VoxelBrick brick, VoxelParams object) {
             vec3 a = posedVertex(object, triangle.x), b = posedVertex(object, triangle.y), c = posedVertex(object, triangle.z);
             fillTriangle(a, b, c, brick_origin);
             // Paint ownership needs no agreement between bricks, so it runs in brick coordinates.
-            if (page != none) paintTriangle(a - offset, b - offset, c - offset, min(triangle.w, object.palette_count - 1u), page_base);
+            if (page != none) paintTriangle(a - offset, b - offset, c - offset, work - object.work_first, page_base);
         }
     }
     memoryBarrierShared();
     barrier();
 
     for (uint i = lane; i < brick_columns; i += gl_WorkGroupSize.x) frame.occupancy.words[brick_index * brick_columns + i] = s_columns[i];
-    if (lane < brick_size) frame.parity.words[brick_index * brick_size + lane] = s_parity[lane];
+    if (lane < brick_size) {
+        uint parity = 0u;
+        for (uint y = 0u; y < brick_size; y++) parity |= (s_columns[columnIndex(lane, y)] >> (brick_size - 1u)) << y;
+        frame.parity.words[brick_index * brick_size + lane] = parity;
+    }
     if (lane == 0u) {
         frame.state.words[brick_index * state_words + state_page] = page;
         frame.state.words[brick_index * state_words + state_failed] = s_failed;
     }
 }
 
-// Bit y is set when column (x, y) of the brick at brick_z starts inside: the bricks below it hold an odd number of
+// Bit y marks a column (x, y) of the brick at brick_z that starts inside. The bricks below it hold an odd number of
 // crossings.
 uint carryWord(VoxelParams object, uint brick_x, uint brick_y, uint brick_z, uint x) {
     uint carry = 0u;
@@ -400,10 +462,9 @@ uint finalColumn(VoxelParams object, uint brick_x, uint brick_y, uint brick_z, u
 
 // Loads the brick's final columns and its neighbors' facing layers. A missing neighbor is empty. Each carry word is
 // read once per brick, not once per column, since the parity walk grows with the bricks below.
-void loadColumns(VoxelBrick brick, VoxelParams object) {
+void loadColumns(uint own, uvec3 brick_position, VoxelParams object) {
     uint lane = gl_LocalInvocationIndex;
-    uint bx = brick.brick_x, by = brick.brick_y, bz = brick.brick_z;
-    uint own = brickIndex(object, bx, by, bz);
+    uint bx = brick_position.x, by = brick_position.y, bz = brick_position.z;
     if (lane < brick_size) s_carry[lane] = carryWord(object, bx, by, bz, lane);
     barrier();
     for (uint i = lane; i < brick_columns; i += gl_WorkGroupSize.x) {
@@ -416,7 +477,7 @@ void loadColumns(VoxelBrick brick, VoxelParams object) {
         s_neighbor_x[1][i] = bx + 1u < object.bricks_x ? finalColumn(object, bx + 1u, by, bz, 0u, i) : 0u;
         s_neighbor_y[0][i] = by > 0u ? finalColumn(object, bx, by - 1u, bz, i, brick_size - 1u) : 0u;
         s_neighbor_y[1][i] = by + 1u < object.bricks_y ? finalColumn(object, bx, by + 1u, bz, i, 0u) : 0u;
-        // The carry into the brick below lacks that brick's own parity; the carry into the brick above adds this one's.
+        // The carry into the brick below lacks that brick's own parity. The carry into the brick above adds this one's.
         uint below_brick = bz > 0u ? brickIndex(object, bx, by, bz - 1u) : 0u;
         uint above_brick = bz + 1u < object.bricks_z ? brickIndex(object, bx, by, bz + 1u) : 0u;
         uint below_carry = bz > 0u ? s_carry[i] ^ frame.parity.words[below_brick * brick_size + i] : 0u;
@@ -444,9 +505,9 @@ uint exposedMask(uint x, uint y, uint direction) {
     }
 }
 
-// The palette index painted on a voxel, or on a painted neighbor in the brick when the paint missed it, else 0.
-uint voxelMaterial(uint page, uvec3 cell) {
-    if (page == none) return 0u;
+// The model triangle painted on a voxel, or on a painted neighbor in the brick when the paint missed it, else none.
+uint voxelTriangle(uint page, uvec3 cell) {
+    if (page == none) return none;
     uint page_base = page * brick_cells;
     uint painted = frame.pages.words[page_base + cellIndex(cell)];
     for (uint direction = 0u; painted == unpainted && direction < 6u; direction++) {
@@ -454,92 +515,125 @@ uint voxelMaterial(uint page, uvec3 cell) {
         neighbor[direction >> 1u] += directionPositive(direction) ? 1 : -1;
         if (all(greaterThanEqual(neighbor, ivec3(0))) && all(lessThan(neighbor, ivec3(brick_size)))) painted = frame.pages.words[page_base + cellIndex(uvec3(neighbor))];
     }
-    return painted == unpainted ? 0u : painted & 0xFFFFu;
+    return painted == unpainted ? none : painted & paint_triangle_mask;
 }
 
-// The brick's group counters: per group a face count, then an emit cursor, then the group's first face within its
-// direction. A group is direction * palette_count + material, so a direction's faces run sorted by material.
-struct Counters {
-    uint base;
-    uint groups;
-};
-
-uint countIndex(Counters counters, uint group) {
-    return counters.base + group;
+// The palette index of a voxel's material in a block-painted object, 0 when no triangle painted it.
+uint voxelMaterial(VoxelParams object, uint page, uvec3 cell) {
+    uint triangle = voxelTriangle(page, cell);
+    if (triangle == none) return 0u;
+    return min(frame.triangles.items[object.first_triangle + triangle].w, object.palette_count - 1u);
 }
 
-uint cursorIndex(Counters counters, uint group) {
-    return counters.base + counters.groups + group;
+// Barycentric weights of `p` projected onto triangle abc, clamped to the triangle: a voxel center lies up to a voxel
+// and a half off its triangle, and unclamped weights would extrapolate the uv past the triangle's edges.
+vec3 clampedBarycentric(vec3 a, vec3 b, vec3 c, vec3 p) {
+    vec3 ab = b - a, ac = c - a, ap = p - a;
+    float d00 = dot(ab, ab), d01 = dot(ab, ac), d11 = dot(ac, ac);
+    float d20 = dot(ap, ab), d21 = dot(ap, ac);
+    float denominator = d00 * d11 - d01 * d01;
+    if (denominator == 0.0) return vec3(1.0, 0.0, 0.0);
+    float v = (d11 * d20 - d01 * d21) / denominator;
+    float w = (d00 * d21 - d01 * d20) / denominator;
+    vec3 weights = max(vec3(1.0 - v - w, v, w), vec3(0.0));
+    return weights / (weights.x + weights.y + weights.z);
 }
 
-uint startIndex(Counters counters, uint group) {
-    return counters.base + 2u * counters.groups + group;
+// The texel of `texture` under `uv`, nearest, with the origin at the top left as in glTF and rows stored top first.
+// The uv first clamps half a texel inside its triangle's uv bounds `low`..`high`: a region's far edge is the first
+// texel of the next region. A region narrower than a texel samples its middle.
+uint sampleTexture(uint texture, vec2 uv, vec2 low, vec2 high) {
+    uint base = texture * 4u;
+    uint first_texel = frame.textures.words[base];
+    int width = int(frame.textures.words[base + 1u]), height = int(frame.textures.words[base + 2u]);
+    vec2 inset = 0.5 / vec2(width, height);
+    // Bounded by the middle, so the clamp's minimum never passes its maximum, where GLSL leaves the result undefined.
+    vec2 middle = 0.5 * (low + high);
+    uv = clamp(uv, min(low + inset, middle), max(high - inset, middle));
+    // Voxel centers on a face edge sample exactly at the edge's uv, so a coordinate already in [0, 1] stays as it is:
+    // fract would wrap 1.0 to the opposite edge.
+    bool clamped = (frame.textures.words[base + 3u] & texture_clamp) != 0u;
+    vec2 wrapped = clamped ? clamp(uv, 0.0, 1.0) : mix(fract(uv), uv, lessThanEqual(abs(uv - 0.5), vec2(0.5)));
+    ivec2 texel = clamp(ivec2(floor(wrapped * vec2(width, height))), ivec2(0), ivec2(width - 1, height - 1));
+    return frame.texels.words[first_texel + uint(texel.y * width + texel.x)];
 }
 
-const uint visit_count = 0u, visit_emit = 1u;
+// How far the corner samples sit from a face's center along its axes, in voxels: just inside its corners, so they
+// do not land exactly on a texel border.
+const float corner_sample_offset = 0.4;
+
+// The most common of five samples, the earliest on a tie.
+uint mostCommon(uint samples[5]) {
+    uint best = samples[0], best_count = 0u;
+    for (uint i = 0u; i < 5u; i++) {
+        uint count = 0u;
+        for (uint j = 0u; j < 5u; j++) count += samples[j] == samples[i] ? 1u : 0u;
+        if (count > best_count) {
+            best = samples[i];
+            best_count = count;
+        }
+    }
+    return best;
+}
+
+// The RGBA8 color of a face, toward `direction`, of a voxel in an object painted with its model's own materials, or
+// the material's color without a texture; unpainted voxels are white. A single texel under the voxel center aliases
+// wherever the voxel and texel grids misalign, as on a turned model, so the face samples its center and four corners
+// on the face itself and keeps the most common color, the center's on a tie.
+uint voxelColor(VoxelParams object, uvec3 brick_position, uint page, uvec3 cell, uint direction) {
+    uint triangle = voxelTriangle(page, cell);
+    if (triangle == none) return 0xFFFFFFFFu;
+    uint global = object.first_triangle + triangle;
+    uvec4 corners = frame.triangles.items[global];
+    uint material = (object.first_material + corners.w) * 2u;
+    uint texture = frame.materials.words[material + 1u];
+    if (texture == no_texture) return frame.materials.words[material];
+    vec3 a = posedVertex(object, corners.x), b = posedVertex(object, corners.y), c = posedVertex(object, corners.z);
+    vec2 uv_a = frame.uvs.items[global * 3u], uv_b = frame.uvs.items[global * 3u + 1u], uv_c = frame.uvs.items[global * 3u + 2u];
+    vec2 uv_low = min(min(uv_a, uv_b), uv_c), uv_high = max(max(uv_a, uv_b), uv_c);
+    uvec3 axes = directionAxes(direction);
+    // Voxel centers sit on whole grid coordinates, the same space posedVertex works in. The face lies half a voxel
+    // out along its normal.
+    vec3 face_center = vec3(brick_position * brick_size + cell);
+    face_center[axes.x] += directionPositive(direction) ? 0.5 : -0.5;
+    uint samples[5];
+    for (uint i = 0u; i < 5u; i++) {
+        vec3 point = face_center;
+        if (i != 0u) {
+            point[axes.y] += (i & 1u) != 0u ? corner_sample_offset : -corner_sample_offset;
+            point[axes.z] += i >= 3u ? corner_sample_offset : -corner_sample_offset;
+        }
+        vec3 weights = clampedBarycentric(a, b, c, point);
+        samples[i] = sampleTexture(texture, weights.x * uv_a + weights.y * uv_b + weights.z * uv_c, uv_low, uv_high);
+    }
+    return mostCommon(samples);
+}
+
+// A face's palette value, toward `direction`: the RGBA8 color of an object painted with its model's materials, else
+// its material's block texture index.
+uint faceValue(VoxelParams object, uvec3 brick_position, uint page, uvec3 cell, uint direction) {
+    if (object.palette_count == 0u) return voxelColor(object, brick_position, page, cell, direction);
+    return frame.palette.words[object.palette_word + voxelMaterial(object, page, cell)] & 0xFFFFu;
+}
 
 uint meshletStart(uint direction) {
     return direction == 0u ? 0u : s_meshlet_ends[direction - 1u];
-}
-
-// The index in its meshlet's palette of a face in `group`: the non-empty groups before it whose faces reach into
-// the meshlet. A meshlet holds 16 faces, so it spans at most 16 materials.
-uint paletteIndex(Counters counters, uint group, uint first_group, uint meshlet_first_face) {
-    uint index = 0u;
-    for (uint g = group; g > first_group; g--) {
-        uint before = g - 1u;
-        uint count = frame.counters.words[countIndex(counters, before)];
-        if (count == 0u) continue;
-        if (frame.counters.words[startIndex(counters, before)] + count <= meshlet_first_face) break;
-        index++;
-    }
-    return index;
-}
-
-// Visits this lane's exposed voxel faces. visit_count adds each to its group's count. visit_emit writes each into its
-// direction's meshlets.
-void visitExposedFaces(uint visit, VoxelParams object, uint page, Counters counters) {
-    CoherentWords words = CoherentWords(pc.globals.dynamic_faces);
-    uint data_word = s_data_word;
-    uint data_start = s_meshlet_count * meshlet_header_words;
-    for (uint column = gl_LocalInvocationIndex; column < brick_columns; column += gl_WorkGroupSize.x) {
-        uint x = column / brick_size, y = column % brick_size;
-        for (uint direction = 0u; direction < 6u; direction++) {
-            uvec3 axes = directionAxes(direction);
-            for (uint mask = exposedMask(x, y, direction); mask != 0u; mask &= mask - 1u) {
-                uvec3 cell = uvec3(x, y, uint(findLSB(mask)));
-                uint material = min(voxelMaterial(page, cell), object.palette_count - 1u);
-                uint group = direction * object.palette_count + material;
-                if (visit == visit_count) {
-                    atomicAdd(frame.counters.words[countIndex(counters, group)], 1u);
-                    continue;
-                }
-                uint face_index = frame.counters.words[startIndex(counters, group)] + atomicAdd(frame.counters.words[cursorIndex(counters, group)], 1u);
-                uint meshlet = meshletStart(direction) + face_index / meshlet_max_faces;
-                uint meshlet_first_face = face_index - face_index % meshlet_max_faces;
-                uint palette_index = paletteIndex(counters, group, direction * object.palette_count, meshlet_first_face);
-                // Face bits: u 0..4, v 5..9, layer 10..14, extents 15..24 (zero: 1x1), palette index 25..29.
-                uint face = cell[axes.y] | (cell[axes.z] << 5u) | (cell[axes.x] << 10u) | (palette_index << 25u);
-                words.words[data_word + data_start + meshlet * voxel_meshlet_words + voxel_palette_words + face_index % meshlet_max_faces] = face;
-            }
-        }
-    }
 }
 
 uint resultBase(uint pool, uint brick_index) {
     return (pool * frame.brick_capacity + brick_index) * result_words;
 }
 
-// Writes the brick's instance and this frame's result from the allocation in shared memory.
-void writeBrickOutput(uint brick_index, VoxelBrick brick, uvec3 ends) {
+// Writes the brick's instance and this frame's result for its allocation.
+void writeBrickOutput(uint brick_index, VoxelBrick brick, uint data_word, uint meshlet_count, uvec3 ends) {
     uint base = resultBase(frame.pool, brick_index);
-    frame.results.words[base] = s_data_word;
-    frame.results.words[base + 1u] = s_meshlet_count;
+    frame.results.words[base] = data_word;
+    frame.results.words[base + 1u] = meshlet_count;
     for (uint i = 0u; i < 3u; i++) frame.results.words[base + 2u + i] = ends[i];
     Instance instance;
     instance.origin_scale = brick.origin_scale;
-    instance.data_word = s_data_word;
-    instance.meshlet_count = s_meshlet_count;
+    instance.data_word = data_word;
+    instance.meshlet_count = meshlet_count;
     instance.flags = instance_dynamic;
     for (uint i = 0u; i < 3u; i++) instance.direction_ends[i] = ends[i];
     instance.pad0 = 0u;
@@ -569,102 +663,146 @@ void copyBrick(uint brick_index, VoxelBrick brick) {
     uint meshlets = s_meshlet_count;
     if (meshlets == 0u) ends = uvec3(0u);
     for (uint i = gl_LocalInvocationIndex; i < meshlets * voxel_meshlet_stride; i += gl_WorkGroupSize.x) words.words[s_data_word + i] = words.words[source_word + i];
-    if (gl_LocalInvocationIndex == 0u) writeBrickOutput(brick_index, brick, ends);
+    if (gl_LocalInvocationIndex == 0u) writeBrickOutput(brick_index, brick, s_data_word, s_meshlet_count, ends);
 }
 
-// Emit: counts the brick's faces, claims its meshlets, then writes faces, palettes, headers, and the instance.
+// Visits this lane's exposed faces. Counting adds each to its direction's total. Writing appends the face and its
+// palette value to its direction's scratch run.
+void visitFaces(bool write, VoxelParams object, uvec3 brick_position, uint page) {
+    for (uint column = gl_LocalInvocationIndex; column < brick_columns; column += gl_WorkGroupSize.x) {
+        uint x = column / brick_size, y = column % brick_size;
+        for (uint direction = 0u; direction < 6u; direction++) {
+            uvec3 axes = directionAxes(direction);
+            for (uint mask = exposedMask(x, y, direction); mask != 0u; mask &= mask - 1u) {
+                uvec3 cell = uvec3(x, y, uint(findLSB(mask)));
+                uint face = atomicAdd(s_face_cursors[direction], 1u);
+                if (!write) continue;
+                uint slot = s_scratch_base + 2u * face;
+                // Face bits: u 0..4, v 5..9, layer 10..14, extents 15..24 (zero: 1x1), palette index 25..29, which
+                // packing adds once the face lands in a meshlet.
+                frame.scratch.words[slot] = cell[axes.y] | (cell[axes.z] << 5u) | (cell[axes.x] << 10u);
+                frame.scratch.words[slot + 1u] = faceValue(object, brick_position, page, cell, direction);
+            }
+        }
+    }
+}
+
+// Packs one direction's scratch faces into meshlets of at most 16 faces, in scratch order, and returns how many. A
+// colored meshlet holds meshlet_colors RGBA8 colors, one per palette word; a block meshlet holds two u16 texture
+// indices per word. With `write` it also writes them as the claimed allocation's meshlets from `first` on; counting and
+// writing make the same choices, so the count the claim used holds.
+uint packDirection(uint direction, bool colored, bool write, uint first) {
+    CoherentWords words = CoherentWords(pc.globals.dynamic_faces);
+    uint data_start = s_meshlet_count * meshlet_header_words;
+    uvec3 axes = directionAxes(direction);
+    uint value_limit = colored ? meshlet_colors : 2u * voxel_palette_words;
+    uint face = direction == 0u ? 0u : s_face_cursors[direction - 1u], end = s_face_cursors[direction];
+    uint meshlets = 0u;
+    while (face < end) {
+        uint values[2u * voxel_palette_words];
+        uint value_count = 0u, face_count = 0u;
+        uint meshlet_word = data_start + (first + meshlets) * voxel_meshlet_words;
+        uvec3 low = uvec3(brick_size - 1u), high = uvec3(0u);
+        while (face < end && face_count < meshlet_max_faces) {
+            uint entry = s_scratch_base + 2u * face;
+            uint value = frame.scratch.words[entry + 1u];
+            uint slot = 0u;
+            while (slot < value_count && values[slot] != value) slot++;
+            if (slot == value_count) {
+                if (value_count == value_limit) break;
+                values[value_count++] = value;
+            }
+            if (write) {
+                uint face_word = frame.scratch.words[entry];
+                words.words[s_data_word + meshlet_word + voxel_palette_words + face_count] = face_word | (slot << 25u);
+                uvec3 cell;
+                cell[axes.y] = face_word & 31u;
+                cell[axes.z] = (face_word >> 5u) & 31u;
+                cell[axes.x] = (face_word >> 10u) & 31u;
+                low = min(low, cell);
+                high = max(high, cell);
+            }
+            face_count++;
+            face++;
+        }
+        if (write) {
+            // The palette ends where the faces start, as the mesh stage reads it. A color fills both u16 entries
+            // of its word.
+            uint entries = colored ? 2u * value_count : value_count;
+            uint palette_words = (entries + 1u) / 2u;
+            uint data_offset = meshlet_word + voxel_palette_words - palette_words;
+            for (uint i = 0u; i < palette_words; i++) {
+                uint word = colored ? values[i] : values[2u * i] | (2u * i + 1u < value_count ? values[2u * i + 1u] << 16u : 0u);
+                words.words[s_data_word + data_offset + i] = word;
+            }
+            uint header_word = s_data_word + (first + meshlets) * meshlet_header_words;
+            words.words[header_word] = data_offset;
+            words.words[header_word + 1u] = low.x | (low.y << 5u) | (low.z << 10u) | (high.x << 15u) | (high.y << 20u) | (high.z << 25u);
+            words.words[header_word + 2u] = direction | ((face_count - 1u) << 3u) | ((entries - 1u) << 8u) | (colored ? header_colored_bit : 0u);
+            words.words[header_word + 3u] = 0u;
+        }
+        meshlets++;
+    }
+    return meshlets;
+}
+
+// Emit: counts the exposed faces, claims scratch, writes every face and its palette value into it, then packs each
+// direction's faces into meshlets and writes the instance.
 void emitBrick(uint brick_index, VoxelBrick brick, VoxelParams object) {
     uint lane = gl_LocalInvocationIndex;
-    if (frame.state.words[brick_index * state_words + state_failed] != 0u) {
+    uint page = frame.state.words[brick_index * state_words + state_page];
+    uvec3 brick_position = brickPosition(object, brick_index);
+    if (lane < 6u) s_face_cursors[lane] = 0u;
+    loadColumns(brick_index, brick_position, object);
+    memoryBarrierShared();
+    barrier();
+
+    visitFaces(false, object, brick_position, page);
+    memoryBarrierShared();
+    barrier();
+
+    if (lane == 0u) {
+        uint total = 0u;
+        for (uint direction = 0u; direction < 6u; direction++) {
+            uint faces = s_face_cursors[direction];
+            s_face_cursors[direction] = total;
+            total += faces;
+        }
+        // A brick whose fill failed claims nothing. The demand counter records a claim even when it does not fit,
+        // so the CPU grows the pool.
+        s_failed = frame.state.words[brick_index * state_words + state_failed];
+        uint words = s_failed != 0u ? 0u : 2u * total;
+        uint offset = atomicAdd(frame.demand.words[demand_scratch_words], words);
+        s_scratch_base = offset;
+        if (offset + words > frame.scratch_capacity) s_failed = 1u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (s_failed != 0u) {
         if (lane == 0u) {
-            s_data_word = 0u;
-            s_meshlet_count = 0u;
-            writeBrickOutput(brick_index, brick, uvec3(0u));
+            writeBrickOutput(brick_index, brick, 0u, 0u, uvec3(0u));
         }
         return;
     }
-    uint page = frame.state.words[brick_index * state_words + state_page];
-    Counters counters = Counters(object.counter_word + (brick_index - object.first_brick) * 3u * 6u * object.palette_count, 6u * object.palette_count);
-    for (uint i = lane; i < 2u * counters.groups; i += gl_WorkGroupSize.x) frame.counters.words[counters.base + i] = 0u;
-    loadColumns(brick, object);
+
+    visitFaces(true, object, brick_position, page);
+    memoryBarrierBuffer();
+    barrier();
+
+    // Packing walks a direction in order, so lanes 0..5 each pack one direction: count, claim, then write.
+    bool colored = object.palette_count == 0u;
+    if (lane < 6u) s_meshlet_ends[lane] = packDirection(lane, colored, false, 0u);
     memoryBarrierShared();
-    memoryBarrierBuffer();
     barrier();
-
-    visitExposedFaces(visit_count, object, page, counters);
-    memoryBarrierBuffer();
-    barrier();
-
-    // Lay out each direction's groups back to back, then claim the meshlets.
     if (lane == 0u) {
-        uint end = 0u;
-        for (uint direction = 0u; direction < 6u; direction++) {
-            uint faces = 0u;
-            for (uint group = direction * object.palette_count; group < (direction + 1u) * object.palette_count; group++) {
-                frame.counters.words[startIndex(counters, group)] = faces;
-                faces += frame.counters.words[countIndex(counters, group)];
-            }
-            s_face_totals[direction] = faces;
-            end += (faces + meshlet_max_faces - 1u) / meshlet_max_faces;
-            s_meshlet_ends[direction] = end;
-        }
-        claimMeshlets(end);
-        // A refused claim draws nothing this frame.
+        for (uint direction = 1u; direction < 6u; direction++) s_meshlet_ends[direction] += s_meshlet_ends[direction - 1u];
+        claimMeshlets(s_meshlet_ends[5]);
         if (s_meshlet_count == 0u) for (uint direction = 0u; direction < 6u; direction++) s_meshlet_ends[direction] = 0u;
-        writeBrickOutput(brick_index, brick, uvec3(s_meshlet_ends[0] | (s_meshlet_ends[1] << 16u), s_meshlet_ends[2] | (s_meshlet_ends[3] << 16u), s_meshlet_ends[4] | (s_meshlet_ends[5] << 16u)));
+        writeBrickOutput(brick_index, brick, s_data_word, s_meshlet_count, uvec3(s_meshlet_ends[0] | (s_meshlet_ends[1] << 16u), s_meshlet_ends[2] | (s_meshlet_ends[3] << 16u), s_meshlet_ends[4] | (s_meshlet_ends[5] << 16u)));
     }
-    memoryBarrierBuffer();
+    memoryBarrierShared();
     barrier();
-    if (s_meshlet_count == 0u) return;
-
-    visitExposedFaces(visit_emit, object, page, counters);
-    memoryBarrierBuffer();
-    barrier();
-
-    CoherentWords words = CoherentWords(pc.globals.dynamic_faces);
-    uint data_start = s_meshlet_count * meshlet_header_words;
-    for (uint meshlet = lane; meshlet < s_meshlet_ends[5]; meshlet += gl_WorkGroupSize.x) {
-        uint direction = 0u;
-        while (meshlet >= s_meshlet_ends[direction]) direction++;
-        uint first_face = (meshlet - meshletStart(direction)) * meshlet_max_faces;
-        uint face_count = min(meshlet_max_faces, s_face_totals[direction] - first_face);
-        uint meshlet_word = data_start + meshlet * voxel_meshlet_words;
-
-        // The palette lists the materials of the groups reaching into this meshlet, in group order as paletteIndex
-        // counts. At most one per face, so it fits the reserved words.
-        uint packed_palette[voxel_palette_words];
-        uint palette_count = 0u;
-        for (uint material = 0u; material < object.palette_count; material++) {
-            uint group = direction * object.palette_count + material;
-            uint count = frame.counters.words[countIndex(counters, group)];
-            uint start = frame.counters.words[startIndex(counters, group)];
-            if (count == 0u || start + count <= first_face || start >= first_face + face_count) continue;
-            uint texture = frame.palette.words[object.palette_word + material] & 0xFFFFu;
-            packed_palette[palette_count / 2u] = (palette_count & 1u) == 0u ? texture : packed_palette[palette_count / 2u] | (texture << 16u);
-            palette_count++;
-        }
-        // The mesh stage reads the faces right after the palette, so the palette ends where the faces begin.
-        uint palette_words = (palette_count + 1u) / 2u;
-        uint data_offset = meshlet_word + voxel_palette_words - palette_words;
-        for (uint i = 0u; i < palette_words; i++) words.words[s_data_word + data_offset + i] = packed_palette[i];
-
-        uvec3 axes = directionAxes(direction);
-        uvec3 low = uvec3(brick_size - 1u), high = uvec3(0u);
-        for (uint i = 0u; i < face_count; i++) {
-            uint face = words.words[s_data_word + meshlet_word + voxel_palette_words + i];
-            uvec3 cell;
-            cell[axes.y] = face & 31u;
-            cell[axes.z] = (face >> 5u) & 31u;
-            cell[axes.x] = (face >> 10u) & 31u;
-            low = min(low, cell);
-            high = max(high, cell);
-        }
-        uint header_word = s_data_word + meshlet * meshlet_header_words;
-        words.words[header_word] = data_offset;
-        words.words[header_word + 1u] = low.x | (low.y << 5u) | (low.z << 10u) | (high.x << 15u) | (high.y << 20u) | (high.z << 25u);
-        words.words[header_word + 2u] = direction | ((face_count - 1u) << 3u) | ((palette_count - 1u) << 8u);
-        words.words[header_word + 3u] = 0u;
-    }
+    if (lane < 6u && s_meshlet_count != 0u) packDirection(lane, colored, true, meshletStart(lane));
 }
 
 void main() {
@@ -681,9 +819,9 @@ void main() {
     VoxelParams object = frame.objects.items[brick.object];
     // These branches depend only on the workgroup's brick, so each stays uniform across its barriers.
     if (pc.phase == pass_fill) {
-        if (object.reuse == 0u) fillBrick(brick_index, brick, object);
+        if (brick.previous == none) fillBrick(brick_index, object);
         return;
     }
-    if (object.reuse != 0u) copyBrick(brick_index, brick);
+    if (brick.previous != none) copyBrick(brick_index, brick);
     else emitBrick(brick_index, brick, object);
 }

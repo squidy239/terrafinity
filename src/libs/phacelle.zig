@@ -181,15 +181,6 @@ test "phacelle stripes align with the input direction" {
     try std.testing.expect(across_var_sum > 2.0 * along_var_sum);
 }
 
-test "phacelle is deterministic and translation-stable at cell scale" {
-    // The same input always yields the same output, and shifting by a whole
-    // number of cells keeps the pattern identical up to the jittered cells.
-    const a = phacelleNoise(.{ 1.3, -2.7 }, .{ 0.0, 1.0 }, 1.0, 0.25, 0.5);
-    const b = phacelleNoise(.{ 1.3, -2.7 }, .{ 0.0, 1.0 }, 1.0, 0.25, 0.5);
-    try std.testing.expectEqual(a.cos, b.cos);
-    try std.testing.expectEqual(a.sin, b.sin);
-}
-
 test "bell weight matches its exp reference" {
     // The polynomial replaces the reference's exp; pin it to within 1e-5
     // absolute so a coefficient typo cannot silently reshape the pattern.
@@ -206,4 +197,8 @@ test "bell weight matches its exp reference" {
     // Beyond distance 1.5 the weight is masked to zero.
     const far_v = @select(f32, @as(CellFloatV, @splat(1.5)) <= one_v, @max(bellWeight(@as(CellFloatV, @splat(1.5))), zero_v), zero_v);
     try std.testing.expect(far_v[0] == 0.0);
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

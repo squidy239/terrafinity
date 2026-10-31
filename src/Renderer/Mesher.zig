@@ -41,8 +41,8 @@ const BlockGrid = [ChunkSize][ChunkSize][ChunkSize]Block;
 const Slab = [ChunkSize][ChunkSize]Row;
 /// One exposed-cell plane per direction and layer: row `r` holds the cells at u = r, one bit per v.
 const Planes = [meshlet.direction_count]Slab;
-/// The exposed masks of each direction, indexed by `Pass`.
-const ExposedMasks = [meshlet.direction_count][2]Row;
+/// The exposed masks of each direction, one entry per `Pass`.
+const ExposedMasks = [meshlet.direction_count]std.enums.EnumArray(Pass, Row);
 
 /// Exposed-cell planes and counts, one entry per pass.
 const Exposure = struct {
@@ -79,8 +79,8 @@ pub fn mesh(allocator: std.mem.Allocator, encoding: Chunk.Encoding, noalias neig
 
     switch (encoding) {
         .uniform => |block| {
-            // An invisible or fully covered uniform chunk has nothing to mesh.
-            if (!block.isVisible() or !uniformChunkExposed(block, neighbor_faces)) return;
+            // An invisible uniform chunk has nothing to mesh. A fully covered one finds no exposed cell and packs nothing.
+            if (!block.isVisible()) return;
             try meshUniform(allocator, block, neighbor_faces, output);
         },
         .grid => |grid| try meshGrid(allocator, grid, neighbor_faces, output),
@@ -135,15 +135,6 @@ fn meshUniform(allocator: std.mem.Allocator, block: Block, neighbor_faces: *cons
     }
     const pass: Pass = if (block.isTransparent()) .transparent else .@"opaque";
     try pack(allocator, records.items, record_ends, output.meshes.getPtr(pass));
-}
-
-fn uniformChunkExposed(main_block: Block, neighbor_faces: *const [6]Chunk.Encoding.Face) bool {
-    for (neighbor_faces) |*neighbor_face| switch (neighbor_face.*) {
-        .uniform => |block| if (meshOne(main_block, block) != null) return true,
-        .grid => |*face_grid| for (face_grid) |*face_row| for (face_row) |cell|
-            if (meshOne(main_block, cell) != null) return true,
-    };
-    return false;
 }
 
 /// Returns the neighbor face row that touches the main grid row at (x, y). The z faces ignore `y`.
@@ -210,8 +201,10 @@ inline fn exposedRow(cells: *const Grid, noalias neighbor_faces: *const [6]Chunk
     };
     const visible = masks.visible[x][y];
     var exposed: ExposedMasks = undefined;
-    comptime std.debug.assert(@backingInt(Pass.@"opaque") == 0);
-    for (&exposed, open) |*pass_masks, open_mask| pass_masks.* = .{ open_mask & visible & ~transparent, open_mask & visible & transparent };
+    for (&exposed, open) |*pass_masks, open_mask| pass_masks.* = .init(.{
+        .@"opaque" = open_mask & visible & ~transparent,
+        .transparent = open_mask & visible & transparent,
+    });
     return exposed;
 }
 
@@ -222,10 +215,11 @@ fn computeExposure(cells: *const Grid, noalias neighbor_faces: *const [6]Chunk.E
         // This x slice's z masks, indexed by y with z bits, transposed into the planes below.
         var z_masks: std.enums.EnumArray(Pass, [2][ChunkSize]Row) = undefined;
         for (0..ChunkSize) |y| {
-            const exposed: ExposedMasks = if (masks.visible[x][y] == 0) @splat(.{ 0, 0 }) else exposedRow(cells, neighbor_faces, masks, x, y);
+            const exposed: ExposedMasks = if (masks.visible[x][y] == 0) @splat(.initFill(0)) else exposedRow(cells, neighbor_faces, masks, x, y);
             inline for (exposed, directions) |pass_masks, direction| {
                 const direction_index = @backingInt(direction);
-                inline for (std.enums.values(Pass), pass_masks) |pass, mask| {
+                inline for (std.enums.values(Pass)) |pass| {
+                    const mask = pass_masks.get(pass);
                     exposure.cell_counts.getPtr(pass).* += @popCount(mask);
                     const planes = exposure.planes.getPtr(pass);
                     switch (direction) {
@@ -524,32 +518,27 @@ fn meshAndCount(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encodi
     return counts;
 }
 
-test "MeshBehavior - uniform chunks merge each side into one face" {
+test "MeshBehavior - greedy merging and neighbor culling" {
+    // A uniform chunk merges each exposed side into one face, and a stone neighbor hides its side.
     try std.testing.expectEqual([2]usize{ 0, 0 }, try meshAndCount(.{ .uniform = .air }, &air_neighbors));
     try std.testing.expectEqual([2]usize{ 6, 0 }, try meshAndCount(.{ .uniform = .stone }, &air_neighbors));
-
-    // A stone neighbor below hides the whole bottom side.
     var neighbor_faces = air_neighbors;
     neighbor_faces[@backingInt(Direction.yminus)] = .{ .uniform = .stone };
     try std.testing.expectEqual([2]usize{ 5, 0 }, try meshAndCount(.{ .uniform = .stone }, &neighbor_faces));
-}
+    try std.testing.expectEqual([2]usize{ 0, 0 }, try meshAndCount(.{ .uniform = .stone }, &@splat(.{ .uniform = .stone })));
 
-test "MeshBehavior - greedy merging and culling" {
-    // A 3x3x3 cube merges each side into one face.
+    // A 3x3x3 cube merges each side into one face. Different materials never merge.
     var grid align(Chunk.Encoding.GridAlignment) = air_grid;
     for (grid[1..4]) |*plane| for (plane[1..4]) |*row| @memset(row[1..4], .stone);
     try std.testing.expectEqual([2]usize{ 6, 0 }, try meshAndCount(.{ .grid = &grid }, &air_neighbors));
-
-    // Different materials never merge.
     grid[2][3][2] = .dirt;
     const counts = try meshAndCount(.{ .grid = &grid }, &air_neighbors);
     try std.testing.expect(counts[0] > 6);
-}
 
-test "MeshBehavior - chunk boundary culling through neighbor faces" {
-    var grid align(Chunk.Encoding.GridAlignment) = air_grid;
+    // A neighbor face hides a cell on the boundary. The x faces store [y][z], the y faces [x][z], the z faces [x][y].
+    grid = air_grid;
     grid[0][1][1] = .stone;
-    var neighbor_faces = air_neighbors;
+    neighbor_faces = air_neighbors;
     neighbor_faces[@backingInt(Direction.xminus)] = .{ .uniform = .stone };
     try std.testing.expectEqual([2]usize{ 5, 0 }, try meshAndCount(.{ .grid = &grid }, &neighbor_faces));
 
@@ -561,7 +550,7 @@ test "MeshBehavior - chunk boundary culling through neighbor faces" {
     neighbor_faces[@backingInt(Direction.xminus)] = .{ .grid = neighbor_face_grid };
     try std.testing.expectEqual([2]usize{ 5, 0 }, try meshAndCount(.{ .grid = &grid }, &neighbor_faces));
 
-    // The z faces store [x][y]: a stone at (7, 3, 31) is hidden by the zplus face cell [7][3].
+    // A stone at (7, 3, 31) is hidden by the zplus face cell [7][3].
     grid = air_grid;
     grid[7][3][ChunkSize - 1] = .stone;
     neighbor_face_grid = @splat(@splat(.air));
@@ -672,7 +661,7 @@ pub fn benchmark(io: std.Io, allocator: std.mem.Allocator, iterations: usize) !v
     }
 }
 
-/// The `bench` build step sets this variable; the default test step skips the benchmarks.
+/// The `bench` build step sets this variable. The default test step skips the benchmarks.
 const bench_env_var = "TERRAFINITY_BENCH";
 
 fn skipUnlessBenchmarking() !void {
@@ -693,7 +682,7 @@ test "benchmark mesh phases" {
     // Enough for the terrain case, so the timed loop never reallocates.
     try records.ensureTotalCapacity(std.testing.allocator, max_records);
     const iterations = 256;
-    var totals: [5]u64 = @splat(0);
+    var totals: [4]u64 = @splat(0);
     for (0..iterations) |_| {
         var start: std.Io.Timestamp = .now(io, .awake);
         computeCellMasks(cells, &air_neighbors, &masks);
@@ -710,16 +699,13 @@ test "benchmark mesh phases" {
         std.mem.doNotOptimizeAway(records.items.len);
     }
     for (0..iterations) |_| {
-        var start: std.Io.Timestamp = .now(io, .awake);
-        std.mem.doNotOptimizeAway(uniformChunkExposed(.stone, &air_neighbors));
-        totals[3] += @intCast(start.untilNow(io, .awake).nanoseconds);
         var output: Output = .{};
         defer output.deinit(std.testing.allocator);
-        start = .now(io, .awake);
+        const start: std.Io.Timestamp = .now(io, .awake);
         try meshUniform(std.testing.allocator, .stone, &air_neighbors, &output);
-        totals[4] += @intCast(start.untilNow(io, .awake).nanoseconds);
+        totals[3] += @intCast(start.untilNow(io, .awake).nanoseconds);
     }
-    std.debug.print("phases ns: masks {d} exposure {d} merge {d} uniform exposed {d} uniform mesh {d}\n", .{ totals[0] / iterations, totals[1] / iterations, totals[2] / iterations, totals[3] / iterations, totals[4] / iterations });
+    std.debug.print("phases ns: masks {d} exposure {d} merge {d} uniform mesh {d}\n", .{ totals[0] / iterations, totals[1] / iterations, totals[2] / iterations, totals[3] / iterations });
 }
 
 test "benchmark mesh" {

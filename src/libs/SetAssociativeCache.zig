@@ -459,15 +459,12 @@ fn expectEviction(comptime hash: fn (u64) callconv(.@"inline") u64) !void {
 }
 
 test "SetAssociativeCache: eviction" {
+    // Keys hash to themselves, then a degenerate hash that collides every key in one set.
     try expectEviction(struct {
         inline fn hash(key: u64) u64 {
             return key;
         }
     }.hash);
-}
-
-test "SetAssociativeCache: hash collision" {
-    // Every key hashes to 0, so all tags and sets collide.
     try expectEviction(struct {
         inline fn hash(_: u64) u64 {
             return 0;

@@ -37,7 +37,7 @@ uint testMeshlet(View view, uvec2 batch, uint meshlet) {
 
     uint bounds = words.words[header_word + 1u];
     float scale = instance.origin_scale.w;
-    vec3 relative = instance.origin_scale.xyz - view.eye.xyz;
+    vec3 relative = instanceRelative(instance, view);
     uvec3 low, high;
     boundsRange(bounds, low, high);
 
@@ -57,9 +57,14 @@ uint testMeshlet(View view, uvec2 batch, uint meshlet) {
     if (occluded) atomicAdd(occluded_meshlets, 1u);
     if (pc.phase == phase_transparent) return occluded ? 0u : face_count;
 
-    uint previous = occluded ? atomicAnd(words.words[header_word + 3u], ~bit) : atomicOr(words.words[header_word + 3u], bit);
-    // The early phase drew it when its instance was visible last frame and the bit held 1.
-    bool drawn_early = (batch.y & batch_drawn_early) != 0u && (previous & bit) != 0u;
+    // A meshlet sits in one batch of a late list, so no other lane writes this bit: a plain load reads it exactly,
+    // and only a change pays for an atomic, which keeps the other views' bits.
+    bool visible_last_frame = (words.words[header_word + 3u] & bit) != 0u;
+    if (visible_last_frame == occluded) {
+        if (occluded) atomicAnd(words.words[header_word + 3u], ~bit);
+        else atomicOr(words.words[header_word + 3u], bit);
+    }
+    bool drawn_early = (batch.y & batch_drawn_early) != 0u && visible_last_frame;
     return (!occluded && !drawn_early) ? face_count : 0u;
 }
 

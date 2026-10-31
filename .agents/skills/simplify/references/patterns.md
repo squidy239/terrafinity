@@ -26,12 +26,11 @@ Read this during the survey step. Each entry is "look for X, do Y, because Z". T
 - A named struct type used only as one function's return type → an inline `struct { ... }` return type.
 - `Type.init(...)` / `std.X.now(...)` where the result type is known → decl literals (`.init(...)`, `.now(...)`).
 
-## Signatures and data shape
+## Shape inside a file
 
-- **Match the API to what callers hold.** Grep the callers before simplifying a constructor. If every caller converts its data before the call (`Interp.init(@bitCast(flat))` into a nested `Grid`) and the callee converts it back (`collectRows`), take the callers' form directly. That deletes the nested type, its builder, and the conversion, and the callers do not change.
-- **Store the form the hot path reads.** A field stored as `@Vector` but indexed as an array everywhere else (`const row: [n]Float = self.cells[i]`) should be stored as an array; each read site loses its conversion.
+API and data-shape changes (what callers pass, what form a field is stored in, parameters every caller passes the same way) are `redesign` work; list them as candidates.
+
 - **A private helper with one caller** (`rowIndex` used only by `at`, `at` used only by `sample`) folds into that caller.
-- **A parameter every caller passes the same value** (always `f32`, always one `io`), or that is really a property of the callee (an iteration count) → move it into the callee. Shorter signatures, and the value often becomes comptime, which removes casts.
 - **Arrays packed and then sliced apart** (`.{ 4, 4, 32, 32 }` read as `cfg[0..2]`, `cfg[2..4]`) → a table of structured entries (`.{ .{ 4, 4 }, .{ 32, 32 } }`), with a one-line comment naming the fields when they are not named.
 - **Loops that differ only in arity or type** → one `inline for` over a table, deriving the arity from the data (`shape[0].len`).
 
@@ -56,7 +55,7 @@ Read this during the survey step. Each entry is "look for X, do Y, because Z". T
 
 ## Do not trade these for tokens
 
-- **Type safety.** Byte reinterpretation is allowed only where Zig guarantees the layout: nested arrays of one element type, or an array of vectors viewed as a flat array of the same vectors. Prefer `std.mem.bytesAsValue`/`bytesAsSlice` over `@ptrCast`, and over `@bitCast` of nested arrays in generic code, which crashes the compiler in ReleaseFast (see AGENTS.md footguns). Never reinterpret structs, padded vectors as arrays, or types whose layout Zig leaves unspecified. Better still, change the data shape so no cast is needed (see "Signatures and data shape").
+- **Type safety.** Byte reinterpretation is allowed only where Zig guarantees the layout: nested arrays of one element type, or an array of vectors viewed as a flat array of the same vectors. Prefer `std.mem.bytesAsValue`/`bytesAsSlice` over `@ptrCast`, and over `@bitCast` of nested arrays in generic code, which crashes the compiler in ReleaseFast (see AGENTS.md footguns). Never reinterpret structs, padded vectors as arrays, or types whose layout Zig leaves unspecified. When a data shape change would remove the cast, list it as a `redesign` candidate.
 - **Public API with outside users.** Keep every `pub` declaration that something outside its file uses or that has no users at all (a prune candidate). A `pub` declaration used only inside its own file may be inlined and deleted; report it.
 
 Float operation order is *not* on this list. Reordering, reassociating, or fusing float operations is fine, and so are results that differ by a few ULPs or lose a little precision. Only code that documents an exactness requirement (a comment, an AGENTS.md note such as the erosion pipeline's build-stability rule, or a test with a tight or exact tolerance) keeps its exact operation order.

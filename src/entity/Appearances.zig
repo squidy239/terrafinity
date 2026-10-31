@@ -27,12 +27,12 @@ pub fn remove(self: *Appearances, io: std.Io, uuid: Entity.Handle) void {
     _ = self.map.swapRemove(uuid);
 }
 
-/// Replaces `out`'s contents with every appearance.
-pub fn snapshot(self: *Appearances, io: std.Io, allocator: std.mem.Allocator, out: *std.ArrayList(Appearance)) error{OutOfMemory}!void {
+/// Replaces `out`'s contents with every appearance posed at `now_ns`.
+pub fn pose(self: *Appearances, io: std.Io, allocator: std.mem.Allocator, now_ns: u64, style: Appearance.Style, out: *std.ArrayList(VoxelObject)) error{OutOfMemory}!void {
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
-    out.clearRetainingCapacity();
-    try out.appendSlice(allocator, self.map.values());
+    try out.resize(allocator, self.map.count());
+    for (self.map.values(), out.items) |appearance, *object| object.* = appearance.voxelObject(now_ns, style);
 }
 
 test {
@@ -56,7 +56,7 @@ fn setSnapshotRemove(allocator: std.mem.Allocator) !void {
     const io = std.testing.io;
     var appearances: Appearances = .{};
     defer appearances.deinit(allocator);
-    var out: std.ArrayList(Appearance) = .empty;
+    var out: std.ArrayList(VoxelObject) = .empty;
     defer out.deinit(allocator);
 
     try appearances.set(io, allocator, 1, testAppearance(1));
@@ -64,9 +64,9 @@ fn setSnapshotRemove(allocator: std.mem.Allocator) !void {
     // A second set replaces the entry instead of adding one.
     try appearances.set(io, allocator, 1, testAppearance(3));
     appearances.remove(io, 2);
-    try appearances.snapshot(io, allocator, &out);
+    try appearances.pose(io, allocator, 0, .{}, &out);
     try std.testing.expectEqual(1, out.items.len);
-    try std.testing.expectEqual(@as(f64, 3), out.items[0].voxel_cube.falling.position[1]);
+    try std.testing.expectEqual(@as(f64, 3), out.items[0].position[1]);
 }
 
 test "Appearances set, snapshot, and remove survive every allocation failure" {

@@ -2303,39 +2303,6 @@ test "range of all 3D cellular return/distance combinations" {
     }
 }
 
-test "domain warp keeps coordinates finite (scalar and batched)" {
-    @setEvalBranchQuota(100_000);
-    var noise = Noise(f32){
-        .seed = -1234567890,
-    };
-    var xs: [64]f32 = undefined;
-    var ys: [64]f32 = undefined;
-    for (0..64) |i| {
-        xs[i] = @floatFromInt(i % 8);
-        ys[i] = @floatFromInt(i / 8);
-    }
-    inline for (@typeInfo(DomainWarpType).@"enum".field_names) |warp_type| {
-        noise.domain_warp_type = comptime std.meta.stringToEnum(DomainWarpType, warp_type).?;
-        inline for (@typeInfo(FractalType).@"enum".field_names) |fractal| {
-            noise.fractal_type = comptime std.meta.stringToEnum(FractalType, fractal).?;
-            for (0..64) |i| {
-                var x: f32 = @floatFromInt(i % 8);
-                var y: f32 = @floatFromInt(i / 8);
-                var z: f32 = @floatFromInt(i % 4);
-                noise.domainWarp2D(&x, &y);
-                noise.domainWarp3D(&x, &y, &z);
-                try std.testing.expect(std.math.isFinite(x) and std.math.isFinite(y) and std.math.isFinite(z));
-            }
-            var out_xs: [64]f32 = undefined;
-            var out_ys: [64]f32 = undefined;
-            noise.fillWarp2DGrid(&out_xs, &out_ys, &xs, &ys);
-            for (0..64) |i| {
-                try std.testing.expect(std.math.isFinite(out_xs[i]) and std.math.isFinite(out_ys[i]));
-            }
-        }
-    }
-}
-
 test "2D batch paths match scalar genNoise2D" {
     @setEvalBranchQuota(500_000);
     const size = 30;
@@ -2473,7 +2440,7 @@ test "fillWarp2DGrid matches scalar domainWarp2D" {
         xs[i] = @as(f32, @floatFromInt(i)) * 0.37 + @as(f32, @floatFromInt(i % 3)) * 0.11;
         ys[i] = @as(f32, @floatFromInt(i % 5)) * 0.53 - @as(f32, @floatFromInt(i / 5)) * 0.07;
     }
-    var noise = Noise(f32){};
+    var noise = Noise(f32){ .seed = -1234567890 };
     inline for (@typeInfo(DomainWarpType).@"enum".field_names) |warp| {
         noise.domain_warp_type = comptime std.meta.stringToEnum(DomainWarpType, warp).?;
         inline for (@typeInfo(FractalType).@"enum".field_names) |fractal| {
@@ -2487,6 +2454,10 @@ test "fillWarp2DGrid matches scalar domainWarp2D" {
                 noise.domainWarp2D(&gx, &gy);
                 try std.testing.expectApproxEqAbs(gx, out_xs[i], 1e-5);
                 try std.testing.expectApproxEqAbs(gy, out_ys[i], 1e-5);
+                // The 3D path has no batched twin, so only its finiteness is pinned.
+                var gz: f32 = @floatFromInt(i % 4);
+                noise.domainWarp3D(&gx, &gy, &gz);
+                try std.testing.expect(std.math.isFinite(gx) and std.math.isFinite(gy) and std.math.isFinite(gz));
             }
         }
     }
@@ -2502,4 +2473,8 @@ test "warp gradient select tree matches the pair table" {
         try std.testing.expectEqual(warp_gradient_pairs[pair][0], grad.xg[0]);
         try std.testing.expectEqual(warp_gradient_pairs[pair][1], grad.yg[0]);
     }
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

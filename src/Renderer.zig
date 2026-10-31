@@ -12,7 +12,7 @@ pub const VoxelObject = @import("Renderer/VoxelObject.zig");
 pub const cameraUp = @Vector(3, f64){ 0, 1, 0 };
 
 /// Shared camera math: converts view direction (pitch in [0], yaw in [1]) to a unit front vector.
-pub fn cameraFrontFromViewDirection(view_dir: @Vector(3, f32)) @Vector(3, f32) {
+pub fn cameraFrontFromViewDirection(view_dir: @Vector(2, f32)) @Vector(3, f32) {
     return @Vector(3, f32){
         @sin(std.math.degreesToRadians(view_dir[1])) * @cos(std.math.degreesToRadians(view_dir[0])),
         @sin(std.math.degreesToRadians(view_dir[0])),
@@ -23,11 +23,6 @@ pub fn cameraFrontFromViewDirection(view_dir: @Vector(3, f32)) @Vector(3, f32) {
 pub const Implementation = opaque {};
 vtable: *const VTable,
 userdata: *Implementation,
-
-pub const DrawTarget = struct {
-    width: u32,
-    height: u32,
-};
 
 pub const FrameDrawContext = struct {
     frame_index: u32,
@@ -47,9 +42,7 @@ pub const VTable = struct {
     /// Returns true when any mesh currently exists for the given position.
     /// May be called from any thread.
     hasMesh: *const fn (*Implementation, std.Io, ChunkPos) bool,
-    /// Sets the voxelized objects the next draw shows. Only call on the main thread.
-    setVoxelObjects: *const fn (*Implementation, []const VoxelObject) anyerror!void,
-    draw: *const fn (*Implementation, io: std.Io, target: DrawTarget, frame_ctx: FrameDrawContext, @Vector(3, f64), @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void,
+    draw: *const fn (*Implementation, io: std.Io, frame_ctx: FrameDrawContext, DrawScene, @Vector(3, f64), @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void,
     recreateSwapchain: *const fn (*Implementation, io: std.Io) anyerror!void,
 };
 
@@ -69,17 +62,18 @@ pub fn hasMesh(self: *@This(), io: std.Io, chunk_pos: ChunkPos) bool {
     return self.vtable.hasMesh(self.userdata, io, chunk_pos);
 }
 
-/// Sets the voxelized objects the next draw shows, copying them. The renderer's buffers grow to fit, which frees
-/// buffers only submitted frames used, so call it on the main thread before `draw`, never while a frame is recorded.
-pub fn setVoxelObjects(self: *@This(), objects: []const VoxelObject) anyerror!void {
-    try self.vtable.setVoxelObjects(self.userdata, objects);
+/// Draws all loaded chunk meshes and `scene` to the screen from `viewpos`, looking along the unit
+/// vector `view_front`. The renderer draws at the size of its own targets. Only call on the main thread.
+pub fn draw(self: *@This(), io: std.Io, frame_ctx: FrameDrawContext, scene: DrawScene, viewpos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
+    return self.vtable.draw(self.userdata, io, frame_ctx, scene, viewpos, view_front);
 }
 
-/// Draws all loaded chunk meshes to the screen from `viewpos`, looking along the unit
-/// vector `view_front`. Only call on the main thread.
-pub fn draw(self: *@This(), io: std.Io, target: DrawTarget, frame_ctx: FrameDrawContext, viewpos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
-    return self.vtable.draw(self.userdata, io, target, frame_ctx, viewpos, view_front);
-}
+/// What one draw shows besides the chunk meshes. It need only stay valid for the duration of `draw`.
+pub const DrawScene = struct {
+    /// Posed at this frame's time.
+    voxel_objects: []const VoxelObject,
+    debug_overlay: DebugOverlay,
+};
 
 /// Notifies the renderer that the swapchain size or configuration changed and resources must be recreated.
 pub fn recreateSwapchain(self: *@This(), io: std.Io) !void {
@@ -91,6 +85,12 @@ pub const AntiAliasing = enum {
     msaa2x,
     msaa4x,
     msaa8x,
+};
+
+/// Session-only debug views, passed to every draw and never saved.
+pub const DebugOverlay = struct {
+    /// Paints every meshlet a hashed color in place of its texture, keeping the lighting.
+    meshlet_colors: bool = false,
 };
 
 pub const RenderOptions = struct {
@@ -105,3 +105,7 @@ pub const RenderOptions = struct {
     screenshot_resolution: VulkanContext.ScreenshotResolution = .native,
     anti_aliasing: AntiAliasing = .msaa4x,
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}

@@ -64,7 +64,7 @@ pub const Keymap = struct {
     fullscreen: Binding = .{ .primary = .f11 },
     screenshot: Binding = .{ .primary = .f2 },
     debug_menu: Binding = .{ .primary = .f3 },
-    third_person_mode: Binding = .{ .primary = .f5 },
+    toggle_meshlet_colors: Binding = .{ .primary = .f9 },
     /// Held while scrolling, the scroll changes the fly speed instead of the third-person zoom.
     change_speed: Binding = .{ .primary = .left_alt },
 
@@ -115,11 +115,11 @@ pub const Slot = struct { action: Action, which: Binding.Which };
 
 /// Actions that fire once per press instead of while held.
 const single_press: ActionSet = .initMany(&.{
-    .escape_menu,   .fullscreen,        .spawn_explosive, .spawn_voxel_test, .screenshot,
-    .debug_menu,    .hotbar_left,       .hotbar_right,    .hotbar_up,        .hotbar_down,
-    .hotbar_slot_1, .hotbar_slot_2,     .hotbar_slot_3,   .hotbar_slot_4,    .hotbar_slot_5,
-    .hotbar_slot_6, .hotbar_slot_7,     .hotbar_slot_8,   .hotbar_slot_9,    .hotbar_slot_10,
-    .inventory,     .third_person_mode,
+    .escape_menu,   .fullscreen,            .spawn_explosive, .spawn_voxel_test, .screenshot,
+    .debug_menu,    .hotbar_left,           .hotbar_right,    .hotbar_up,        .hotbar_down,
+    .hotbar_slot_1, .hotbar_slot_2,         .hotbar_slot_3,   .hotbar_slot_4,    .hotbar_slot_5,
+    .hotbar_slot_6, .hotbar_slot_7,         .hotbar_slot_8,   .hotbar_slot_9,    .hotbar_slot_10,
+    .inventory,     .toggle_meshlet_colors,
 });
 
 /// The number of `hotbar_slot_*` actions.

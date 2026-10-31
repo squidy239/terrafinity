@@ -25,7 +25,11 @@ void main()
     vec3 normal = directionInwardNormal(side);
     float sun_day = pc.sun.w;
 
-    frag_color = texture(textures[nonuniformEXT(faceMaterial(face_info))], faceUv(frag_pos, face_info, pc.view));
+    // The fetch runs for colored faces too, at texture 0, so its implicit derivatives stay in uniform control flow.
+    bool colored = faceColored(face_info);
+    vec4 texel = texture(textures[nonuniformEXT(colored ? 0u : faceMaterial(face_info))], faceUv(frag_pos, face_info, pc.view));
+    frag_color = colored ? vec4(faceColor(face_info), 1.0) : texel;
+    if (meshletColorsOn()) frag_color.rgb = meshletDebugColor(faceDebugHash(face_info));
     // directionInwardNormal gives inward normals, so Lambert is dot(normal, -sun_dir).
     float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
     // The ambient term stays unshadowed so shadowed areas keep a floor; only direct sun darkens.

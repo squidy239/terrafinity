@@ -850,11 +850,10 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
     // not claim a value the GPU never signals, or every later wait on it (transfer
     // batches, drains, the beginFrame throttle) would block forever.
     const current_graphics_val = self.frame_number.load(.monotonic) + 1;
-    // On frame 0 prev_graphics_val is 0, equal to the timeline's initial value. The wait
-    // on it below is immediately satisfied, and it only gates on prior frames from then on.
-    const prev_graphics_val = current_graphics_val - 1;
 
-    const wait_semaphore_infos: [3]vk.SemaphoreSubmitInfo = .{
+    // No wait on the previous frame: it runs earlier on this queue, so the frame's barriers order
+    // against it. A timeline wait with a TOP_OF_PIPE stage mask would block nothing anyway.
+    const wait_semaphore_infos: [2]vk.SemaphoreSubmitInfo = .{
         // ALL_COMMANDS_BIT ensures the semaphore dependency covers all pipeline stages
         // the validation layer tracks for the swapchain acquire. COLOR_ATTACHMENT_OUTPUT
         // alone is insufficient because VkPipelineStageFlags2 access scopes only include
@@ -864,7 +863,6 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
         // (the in-frame face-buffer barrier narrows the dependency to those reads), so the
         // wait must cover every stage: no chunk pipeline has a vertex input stage any more.
         .{ .semaphore = self.transfer_semaphore, .value = current_transfer_val, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
-        .{ .semaphore = self.graphics_timeline_semaphore, .value = prev_graphics_val, .stage_mask = .{ .top_of_pipe = true }, .device_index = 0 },
     };
 
     const signal_semaphore_infos: [2]vk.SemaphoreSubmitInfo = .{
@@ -986,9 +984,10 @@ fn screenshotBytesPerTexel(format: vk.Format) ?u32 {
     };
 }
 
-/// Records the requested screenshot copy of `image`, which also moves `image` to present layout.
-/// Returns false and records nothing while no screenshot request is pending.
-pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image, extent: vk.Extent2D) !bool {
+/// Records the requested screenshot copy of `image`, a current swapchain image, which also moves `image` to present
+/// layout. Returns false and records nothing while no screenshot request is pending.
+pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image) !bool {
+    const extent = self.swapchain_extent;
     const resolution = self.screenshot_request orelse return false;
     self.screenshot_request = null;
     // The running save reads the staging buffer, so a second shot would overwrite it.

@@ -41,8 +41,8 @@ pub const Inventory = struct {
         return &self.items[self.index(slot)];
     }
 
-    /// Changes the grid to `width` by `rows`. The resize deletes items outside the new size.
-    /// The others keep their row and column. On OutOfMemory the grid stays unchanged.
+    /// Changes the grid to `width` by `rows`, deleting items outside the new size while the others keep their row
+    /// and column. On OutOfMemory the grid stays unchanged.
     /// TODO: release the `data` handle of each deleted item once items carry data.
     pub fn resize(self: *Inventory, allocator: std.mem.Allocator, width: u32, rows: u32) !void {
         if (width == self.width and rows == self.height()) return;
@@ -67,9 +67,8 @@ pub const Inventory = struct {
     };
 };
 
-/// Moves the stack in `source` onto `dest`, which may lie in another inventory. A plain
-/// stack of the same type merges as far as the amount allows. Anything else swaps, so
-/// no item is lost.
+/// Moves the stack in `source` onto `dest`, merging plain stacks of the same type and swapping anything else so no
+/// item is lost.
 pub fn moveStack(source: *?Item, dest: *?Item) void {
     if (source == dest) return;
     if (source.*) |*src| if (dest.*) |*dst| if (src.stacksWith(dst.*)) {
@@ -102,13 +101,12 @@ pub const Item = struct {
     pub fn use(self: Item, editor: *World.Editor, ctx: UseContext) !void {
         switch (self.item_type) {
             .PlaceRod => {
-                const rod: Cone(f32) = .init(@floatCast(ctx.player_pos), ctx.looking, rod_length, rod_radius, rod_radius);
+                const rod: Cone(f32) = .init(@floatCast(ctx.eye), ctx.looking, rod_length, rod_radius, rod_radius);
                 if (ctx.actions.contains(.use_item_primary)) try editor.placeSamplerShape(.air, rod, World.standard_level);
                 if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, World.standard_level);
             },
             .PlaceSphere => {
-                // Primary and secondary are the mouse "use" inputs. Tertiary keeps the
-                // old F key working through the item instead of a hardcoded sphere.
+                // Primary and secondary are the mouse use buttons; tertiary gives the same use a key.
                 if (ctx.actions.intersectWith(use_actions).count() > 0) {
                     const sphere: Sphere(f32) = .init(@floatCast(ctx.player_pos), @floatFromInt(ctx.sphere_size));
                     try editor.placeSamplerShape(ctx.sphere_block, sphere, World.standard_level);
@@ -126,7 +124,10 @@ pub const use_actions: Key.ActionSet = .initMany(&.{ .use_item_primary, .use_ite
 /// thread so the use can run on another task.
 pub const UseContext = struct {
     actions: Key.ActionSet,
+    /// The center of the player's body.
     player_pos: @Vector(3, f64),
+    /// The avatar's face. Aimed tools start here, even in third person.
+    eye: @Vector(3, f64),
     looking: @Vector(3, f32),
     sphere_size: u32,
     sphere_block: Block,

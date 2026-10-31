@@ -63,7 +63,7 @@ pub const Services = struct {
 pub const TextureManager = struct {
     services: Services,
     sampler: vk.Sampler = .null_handle,
-    textures: std.enums.EnumArray(Block, Texture) = .initFill(.{}),
+    textures: std.enums.EnumArray(Block, ?Texture) = .initFill(null),
     default_texture: Texture = .{},
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
@@ -110,11 +110,7 @@ pub const TextureManager = struct {
             .border_color = .int_opaque_black,
         });
         errdefer core.destroyIfValid(self.services.dev, &self.sampler, &self.services.vk_ctx.vkalloc);
-
-        errdefer {
-            for (&self.textures.values) |*texture| core.destroyRenderTarget(self.services.vk_ctx, texture);
-            core.destroyRenderTarget(self.services.vk_ctx, &self.default_texture);
-        }
+        errdefer self.destroyTextures();
 
         var entries: std.ArrayList(TextureEntry) = .empty;
         defer {
@@ -176,11 +172,14 @@ pub const TextureManager = struct {
         var loaded_image = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, content);
         defer loaded_image.deinit(allocator);
 
-        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), @intCast(loaded_image.cols), @intCast(loaded_image.rows), loaded_image.asBytes());
+        var texture: Texture = .{};
+        const staging = try self.uploadSingleTexture(cmd, &texture, @intCast(loaded_image.cols), @intCast(loaded_image.rows), loaded_image.asBytes());
+        self.textures.set(entry.block, texture);
+        return staging;
     }
 
     fn createDescriptorResources(self: *TextureManager) !void {
-        const num_textures = std.enums.EnumIndexer(Block).count;
+        const num_textures = self.textures.values.len;
         const binding_flags = vk.DescriptorBindingFlags{ .update_after_bind = true, .partially_bound = true };
         const flags_info = vk.DescriptorSetLayoutBindingFlagsCreateInfo{ .binding_count = 1, .p_binding_flags = (&binding_flags)[0..1] };
 
@@ -214,8 +213,7 @@ pub const TextureManager = struct {
 
         var image_infos: [num_textures]vk.DescriptorImageInfo = undefined;
         for (&image_infos, self.textures.values) |*info, texture| {
-            const view = if (texture.view != .null_handle) texture.view else self.default_texture.view;
-            info.* = .{ .sampler = self.sampler, .image_view = view, .image_layout = .shader_read_only_optimal };
+            info.* = .{ .sampler = self.sampler, .image_view = (texture orelse self.default_texture).view, .image_layout = .shader_read_only_optimal };
         }
 
         self.services.dev.updateDescriptorSets(&.{vk.WriteDescriptorSet{
@@ -344,12 +342,22 @@ pub const TextureManager = struct {
         ))[0..1]);
     }
 
-    pub fn deinit(self: *TextureManager) void {
-        for (&self.textures.values) |*texture| core.destroyRenderTarget(self.services.vk_ctx, texture);
+    /// Frees every texture the manager created. A second call frees nothing, because
+    /// `destroyRenderTarget` clears the handles it frees.
+    fn destroyTextures(self: *TextureManager) void {
+        for (&self.textures.values) |*texture| if (texture.*) |*owned| core.destroyRenderTarget(self.services.vk_ctx, owned);
         core.destroyRenderTarget(self.services.vk_ctx, &self.default_texture);
+    }
+
+    pub fn deinit(self: *TextureManager) void {
+        self.destroyTextures();
         const vkalloc = &self.services.vk_ctx.vkalloc;
         core.destroyIfValid(self.services.dev, &self.descriptor_pool, vkalloc);
         core.destroyIfValid(self.services.dev, &self.descriptor_set_layout, vkalloc);
         core.destroyIfValid(self.services.dev, &self.sampler, vkalloc);
     }
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}

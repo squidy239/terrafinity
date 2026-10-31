@@ -117,8 +117,8 @@ pub fn build(b: *std.Build) void {
 
     // The default pack's voxelized models, written to disk when missing like its textures.
     var models_options: *std.Build.Step.Options = .create(b);
-    models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.obj"));
-    models_options.addOption([]const u8, "player", @embedFile("packs/default/models/player.obj"));
+    models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.glb"));
+    models_options.addOption([]const u8, "player", @embedFile("packs/default/models/player.glb"));
     exe.root_module.addOptions("models", models_options);
 
     var build_options: *std.Build.Step.Options = .create(b);
@@ -161,6 +161,9 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(generator_tests).step);
     }
+    // A module's tests are not part of the artifacts that import it.
+    const fastnoise_tests = b.addTest(.{ .root_module = deps.fastnoise, .use_llvm = use_llvm, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(fastnoise_tests).step);
 
     const bench = b.addTest(.{ .root_module = root_module, .use_llvm = use_llvm, .filters = &.{"benchmark mesh"} });
     const bench_run = b.addRunArtifact(bench);
@@ -196,7 +199,6 @@ fn createGeneratorModule(
 
 const Deps = struct {
     rocksdb: *std.Build.Module,
-    obj: *std.Build.Module,
     tracy: *std.Build.Module,
     tracy_options: *std.Build.Module,
     wio: *std.Build.Module,
@@ -205,6 +207,7 @@ const Deps = struct {
     vk: *std.Build.Module,
     zignal: *std.Build.Module,
     zm: *std.Build.Module,
+    zgltf: *std.Build.Module,
     fastnoise: *std.Build.Module,
 };
 
@@ -228,10 +231,10 @@ fn createDependencies(
     }).module("bindings");
     rocksdb_mod.single_threaded = false;
 
-    const obj_mod = b.dependency("obj", .{
+    const zgltf_mod = b.dependency("zgltf", .{
         .target = target,
         .optimize = optimize,
-    }).module("obj");
+    }).module("zgltf");
 
     const tracy_mod = b.dependency("tracy", .{
         .target = target,
@@ -308,7 +311,7 @@ fn createDependencies(
 
     return .{
         .rocksdb = rocksdb_mod,
-        .obj = obj_mod,
+        .zgltf = zgltf_mod,
         .tracy = tracy_mod,
         .tracy_options = tracy_options_mod,
         .wio = wio_mod,
@@ -323,7 +326,7 @@ fn createDependencies(
 
 fn configureModule(deps: *const Deps, mod: *std.Build.Module) void {
     mod.addImport("rocksdb", deps.rocksdb);
-    mod.addImport("obj", deps.obj);
+    mod.addImport("zgltf", deps.zgltf);
     mod.addImport("tracy", deps.tracy);
     mod.addImport("tracy_options", deps.tracy_options);
     mod.addImport("wio", deps.wio);

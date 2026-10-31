@@ -84,7 +84,8 @@ pub const SkyConfig = struct {
 
 /// std430 storage-block layout mirrored by sky.frag. All vector members are vec4s so Zig
 /// and GLSL agree on 16-byte slots. The shader uses `.xyz`. The direction members (`sun_dir`,
-/// `moon_dir`, `planet_dirs`) hold unit vectors, normalized by `assembleParams`.
+/// `moon_dir`, `planet_dirs`) hold unit vectors: `assembleParams` takes the unit sun direction
+/// from `computeSunDirection`, negates it for the moon, and normalizes the planets.
 pub const SkyParams = extern struct {
     camera_front: [4]f32 align(16),
     camera_side: [4]f32 align(16),
@@ -137,7 +138,7 @@ pub const SkyParams = extern struct {
 /// Sun direction from the epoch-based day cycle, fixed in world space. The sun orbits in
 /// the YZ plane (elevation follows `day_length_sec`) and never depends on the camera.
 /// The sign matches the original `zm.rotationRH`-derived direction: (0, cos, -sin).
-fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
+pub fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
     const now_ns: f64 = @floatFromInt(std.Io.Timestamp.now(io, .real).nanoseconds);
     const day_seconds: f64 = @as(f64, @max(min_day_length_sec, day_length_sec));
     const day_turns = @rem(now_ns / (day_seconds * std.time.ns_per_s), 1.0);
@@ -145,18 +146,16 @@ fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
     return .{ 0.0, @cos(radians), @sin(radians) };
 }
 
-/// Builds the per-frame sky params from the user config: the sun/moon directions and the
-/// camera basis. No matrix inversion — the projection's inverse reduces to two scalars
+/// Builds the per-frame sky params from the user config, the frame's unit sun direction, and
+/// the camera basis. No matrix inversion — the projection's inverse reduces to two scalars
 /// (`tan_factor`, `tan_half`) because the view is a pure rotation about the origin.
 pub fn assembleParams(
-    io: std.Io,
     cfg: SkyConfig,
+    sun_dir: @Vector(3, f32),
     camera_front: @Vector(3, f32),
     aspect: f32,
     fov_radians: f32,
-    day_length_sec: f32,
 ) SkyParams {
-    const sun_dir = computeSunDirection(io, day_length_sec);
     const moon_dir = -sun_dir;
     var params = SkyParams.fromConfig(cfg);
     params.sun_dir = direction4(sun_dir);
@@ -235,28 +234,6 @@ comptime {
     }
     if (@sizeOf(SkyParams) != std.mem.alignForward(usize, offset, 16)) @compileError("SkyParams size mismatch");
 }
-
-/// Everything the sky pass needs to record itself, gathered by the caller (VulkanRenderer).
-pub const RecordContext = struct {
-    cmd_buffer: vk.CommandBuffer,
-    frame_idx: u32,
-    extent: vk.Extent2D,
-    color_image: vk.Image,
-    color_view: vk.ImageView,
-    depth_image: vk.Image,
-    depth_view: vk.ImageView,
-    depth_aspect_mask: vk.ImageAspectFlags,
-    /// The render targets still hold their initial layout.
-    first_frame: bool,
-    /// Multisampled targets drawn into and resolved to `color_view` and `depth_view`, or null without MSAA.
-    msaa: ?Msaa = null,
-
-    pub const Msaa = struct {
-        color: core.RenderTarget,
-        depth: core.RenderTarget,
-        depth_resolve_mode: vk.ResolveModeFlags,
-    };
-};
 
 /// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based
 /// stars) as a single fullscreen pass into the scene's color target, without a depth
@@ -359,43 +336,33 @@ pub fn createPipelines(self: *SkyRenderer, samples: vk.SampleCountFlags) !void {
     });
 }
 
-/// Copies the given params into the current frame's `SkyParams` storage buffer before `record`.
-pub fn uploadParams(self: *SkyRenderer, frame_idx: u32, params: *const SkyParams) void {
-    @memcpy(self.params[frame_idx].host[0..@sizeOf(SkyParams)], std.mem.asBytes(params));
-}
-
-/// Records the sky into the scene's color target and moves the depth targets into attachment layout for the opaque pass's clear.
-pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
+/// Uploads `params` to frame slot `frame_idx`, then records the sky into `targets` and leaves the depth
+/// targets in attachment layout for the opaque pass's clear.
+pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, extent: vk.Extent2D, targets: *const core.SceneTargets, params: *const SkyParams) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordSky" });
     defer zone.end();
-    const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "sky" });
+    const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(cmd_buffer, frame_idx, .{ .src = @src(), .name = "sky" });
     defer gpu_zone.end();
-    const cmd_buffer = ctx.cmd_buffer;
+    @memcpy(self.params[frame_idx].host[0..@sizeOf(SkyParams)], std.mem.asBytes(params));
     core.memoryBarrier(cmd_buffer, self.dev, .{ .fragment_shader = true }, .{ .shader_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true });
-    self.params[ctx.frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
+    self.params[frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
     core.memoryBarrier(cmd_buffer, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true });
-    const first_frame = ctx.first_frame;
-    const color_old_layout: vk.ImageLayout = if (first_frame) .undefined else .shader_read_only_optimal;
-    const depth_old_layout: vk.ImageLayout = if (first_frame) .undefined else .depth_stencil_read_only_optimal;
-    // The composite shader reads last frame's color. The depth tests and the transparent
-    // shader read its depth. `depth_stencil_attachment_read` needs the fragment-test stages.
-    const src_stage: vk.PipelineStageFlags2 = if (first_frame) .{ .top_of_pipe = true } else .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true };
-    const color_src_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .shader_read = true };
-    const depth_src_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .depth_stencil_attachment_read = true, .shader_read = true };
-    // The sky writes an MSAA attachment but never reads it, so the source is only the
-    // previous frame's attachment write (top of pipe for frame 0's undefined layout).
-    const color_write_stage: vk.PipelineStageFlags2 = if (first_frame) .{ .top_of_pipe = true } else .{ .color_attachment_output = true };
-    const color_write_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .color_attachment_write = true };
-    const depth_write_stage: vk.PipelineStageFlags2 = if (first_frame) .{ .top_of_pipe = true } else .{ .early_fragment_tests = true, .late_fragment_tests = true };
-    const depth_write_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .depth_stencil_attachment_write = true };
-
+    // Every target is rewritten whole this frame, so each starts from UNDEFINED and needs no
+    // first-frame case. The barriers only order last frame's reads and writes of either target,
+    // which is why one stage and access pair serves all four.
+    const src_stage: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true, .color_attachment_output = true };
+    const src_access: vk.AccessFlags2 = .{ .shader_read = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true, .color_attachment_write = true };
+    const depth_tests: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true };
     var pre_barriers: [4]vk.ImageMemoryBarrier2 = undefined;
-    pre_barriers[0] = core.makeImageBarrier2(ctx.color_image, color_old_layout, .color_attachment_optimal, src_stage, color_src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
-    pre_barriers[1] = core.makeImageBarrier2(ctx.depth_image, depth_old_layout, .depth_stencil_attachment_optimal, src_stage, depth_src_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
+    pre_barriers[0] = core.makeImageBarrier2(targets.color.image, .undefined, .color_attachment_optimal, src_stage, src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
+    pre_barriers[1] = core.makeImageBarrier2(targets.depth.image, .undefined, .depth_stencil_attachment_optimal, src_stage, src_access, depth_tests, .{ .depth_stencil_attachment_write = true }, targets.depthAspectMask());
     var barrier_count: usize = 2;
-    if (ctx.msaa) |msaa| {
-        pre_barriers[2] = core.makeImageBarrier2(msaa.color.image, if (first_frame) .undefined else .color_attachment_optimal, .color_attachment_optimal, color_write_stage, color_write_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
-        pre_barriers[3] = core.makeImageBarrier2(msaa.depth.image, if (first_frame) .undefined else .depth_stencil_attachment_optimal, .depth_stencil_attachment_optimal, depth_write_stage, depth_write_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
+    if (targets.msaa) |msaa| {
+        // The MSAA targets take each single-sampled target's barrier with their own image.
+        pre_barriers[2] = pre_barriers[0];
+        pre_barriers[2].image = msaa.color.image;
+        pre_barriers[3] = pre_barriers[1];
+        pre_barriers[3].image = msaa.depth.image;
         barrier_count = 4;
     }
     core.pipelineBarrier(cmd_buffer, self.dev, vk.ImageMemoryBarrier2, pre_barriers[0..barrier_count]);
@@ -403,14 +370,14 @@ pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
     // A fullscreen triangle with blending disabled writes every pixel, so the color load
     // is dead. Skip the clear. With MSAA the final opaque pass resolves, so a resolve here
     // would read every sample of the screen only to be overwritten.
-    const color_view = if (ctx.msaa) |msaa| msaa.color.view else ctx.color_view;
+    const color_view = if (targets.msaa) |msaa| msaa.color.view else targets.color.view;
     const color_attachment = core.renderingAttachmentColor(color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
-    self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, null));
+    self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(extent, &.{color_attachment}, null));
 
     self.dev.cmdBindPipeline(cmd_buffer, .graphics, self.pipeline);
-    core.setDynamicState(self.dev, cmd_buffer, ctx.extent, .{}, null);
+    core.setDynamicState(self.dev, cmd_buffer, extent, .{}, null);
 
-    const desc_set: vk.DescriptorSet = self.descriptor_sets_per_frame[ctx.frame_idx];
+    const desc_set: vk.DescriptorSet = self.descriptor_sets_per_frame[frame_idx];
     self.dev.cmdBindDescriptorSets(cmd_buffer, .graphics, self.pipeline_layout, 0, (&desc_set)[0..1], null);
     self.dev.cmdDraw(cmd_buffer, core.fullscreen_triangle_vertices, 1, 0, 0);
 
@@ -445,9 +412,10 @@ test "assembleParams ray matches the inverse view-projection" {
         .{ 0.5, -0.3 }, .{ -0.7, 0.9 }, .{ 0.9, 0.1 }, .{ -0.4, -0.8 },
     };
 
+    const sun_dir = computeSunDirection(std.testing.io, 300.0);
     for (fronts) |front| {
         const front_n = normalize3(front);
-        const params = assembleParams(std.testing.io, SkyConfig.default(), front_n, aspect, fov, 300.0);
+        const params = assembleParams(SkyConfig.default(), sun_dir, front_n, aspect, fov);
 
         const proj: zm.Mat4f = .{ .data = .{
             .{ inv_tan / aspect, 0.0, 0.0, 0.0 },

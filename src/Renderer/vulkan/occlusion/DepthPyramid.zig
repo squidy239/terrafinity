@@ -31,11 +31,10 @@ pub const Mips = struct {
     image: vk.Image = .null_handle,
     memory: vk.DeviceMemory = .null_handle,
     full_view: vk.ImageView = .null_handle,
-    /// One view per mip; a u32 extent has at most 32 levels.
+    /// One view per mip. A u32 extent has at most 32 levels.
     mip_view_buffer: [32]vk.ImageView = @splat(.null_handle),
     /// The exact depth extent every build reduces into mip 0.
     source_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
-    /// Fixes both the cleared far value and every build's reduce, so the two cannot disagree.
     reduce: Reduce = .min,
 
     /// The mip count, or 0 for an uncreated pyramid.
@@ -63,16 +62,10 @@ pub const Source = struct {
     offset: [2]u32 = .{ 0, 0 },
 };
 
-/// The reduce direction, which also fixes the pyramid's cleared value: reversed-Z depth
-/// reduces with MIN (far is 0.0), shadow tiles with MAX (far is 1.0).
+/// The reduce direction: reversed-Z depth reduces with MIN (far is 0.0), shadow tiles with MAX (far is 1.0).
 pub const Reduce = enum(u32) {
     min = 0,
     max = 1,
-
-    /// The far-plane value an unsampled mip holds, which every test reads as visible.
-    fn farValue(self: Reduce) f32 {
-        return @floatFromInt(@backingInt(self));
-    }
 };
 
 vk_ctx: *VulkanContext,
@@ -149,7 +142,7 @@ pub fn recreate(self: *DepthPyramid, io: std.Io, depth_extent: vk.Extent2D) !voi
     std.log.info("DepthPyramid.recreate: pyramid image {any}", .{self.main.image});
 }
 
-/// Creates a pyramid for `source_extent`, every mip cleared to `reduce`'s far plane.
+/// Creates a pyramid for `source_extent` whose builds reduce with `reduce`. The caller must guarantee device idle.
 pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, reduce: Reduce) !Mips {
     var mips: Mips = .{ .source_extent = source_extent, .reduce = reduce };
     errdefer self.destroyMips(&mips);
@@ -163,7 +156,7 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
         .format = .r32_sfloat,
         .tiling = .optimal,
         .initial_layout = .undefined,
-        .usage = .{ .sampled = true, .storage = true, .transfer_dst = true },
+        .usage = .{ .sampled = true, .storage = true },
         .sharing_mode = .exclusive,
         .samples = .{ .@"1" = true },
     };
@@ -180,13 +173,11 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
         view.* = try self.dev.createImageView(&mip_info, &self.vk_ctx.vkalloc);
     }
 
-    // Clear every mip to `reduce`'s far plane in shader_read_only_optimal, the layout every
-    // build starts from and leaves behind. The caller must guarantee device idle.
+    // Move every mip to shader_read_only_optimal, the layout the culls bind and every build starts from and
+    // leaves behind. The contents stay undefined: an occlusion test only reads a pyramid built earlier in the
+    // frame.
     const cmd = try self.single_time.begin();
-    const range = fullRange(mips);
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, range, .undefined, .general, .{ .top_of_pipe = true }, .{}, .{ .all_transfer = true }, .{ .transfer_write = true }))[0..1]);
-    self.dev.cmdClearColorImage(cmd, mips.image, .general, &vk.ClearColorValue{ .float_32 = .{ reduce.farValue(), 0, 0, 0 } }, (&range)[0..1]);
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, range, .general, .shader_read_only_optimal, .{ .all_transfer = true }, .{ .transfer_write = true }, occlusion_readers, .{ .shader_read = true }))[0..1]);
+    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, fullRange(mips), .undefined, .shader_read_only_optimal, .{ .top_of_pipe = true }, .{}, occlusion_readers, .{ .shader_read = true }))[0..1]);
     try self.single_time.end(io, cmd);
     return mips;
 }
@@ -243,7 +234,7 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
 /// The stages that sample a finished pyramid.
 const occlusion_readers: vk.PipelineStageFlags2 = .{ .compute_shader = true, .task_shader_ext = true };
 
-/// The whole mip chain of one pyramid: the range a clear or build-wide barrier covers.
+/// The whole mip chain of one pyramid: the range a build-wide barrier covers.
 fn fullRange(mips: Mips) vk.ImageSubresourceRange {
     return .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = mips.mipCount(), .base_array_layer = 0, .layer_count = 1 };
 }
@@ -256,11 +247,6 @@ fn pushBuildSet(self: *DepthPyramid, cmd: vk.CommandBuffer, src_view: vk.ImageVi
         core.storageImageWriteDescriptorSet(.null_handle, 1, &dst_info),
     };
     self.dev.cmdPushDescriptorSetKHR(cmd, .compute, self.build_pipeline_layout, 0, &writes);
-}
-
-test "farValue is the clear that reads visible" {
-    try std.testing.expectEqual(@as(f32, 0.0), Reduce.min.farValue());
-    try std.testing.expectEqual(@as(f32, 1.0), Reduce.max.farValue());
 }
 
 test {

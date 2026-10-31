@@ -438,7 +438,7 @@ test "SpatialHash concurrent disjoint smoke" {
     try std.testing.expectEqual(@as(usize, 0), map.count(io));
 }
 
-test "SpatialHash replace under allocation failure" {
+test "SpatialHash allocation failure" {
     // A failed replace must leave the id absent with balanced counts: no
     // stale index entry pointing at a detached chain (which would underflow
     // home_count on the next remove and corrupt count()).
@@ -465,23 +465,15 @@ test "SpatialHash replace under allocation failure" {
             try map.query(io, allocator, tiny, &out, null);
             try std.testing.expectEqual(@as(usize, 1), out.items.len);
             try std.testing.expectEqual(huge, out.items[0].box);
-        }
-    }.run;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, test_fn, .{std.testing.io});
-}
-
-test "SpatialHash checkAllAllocationFailures" {
-    const test_fn = struct {
-        fn run(allocator: std.mem.Allocator, io: std.Io) !void {
-            var map: TestMap = .{};
-            defer map.deinit(io, allocator);
-            try map.upsert(io, allocator, 1, .{ .min = .{ 0, 0, 0 }, .max = .{ 2, 2, 2 } });
+            // The other fallible operations share the same path.
             try map.upsert(io, allocator, 2, .{ .min = .{ -100, -100, -100 }, .max = .{ 100, 100, 100 } });
-            var out: std.ArrayList(TestMap.Hit) = .empty;
-            defer out.deinit(allocator);
             try map.query(io, allocator, .{ .min = .{ 1, 1, 1 }, .max = .{ 3, 3, 3 } }, &out, null);
             _ = map.remove(io, allocator, 1);
         }
     }.run;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, test_fn, .{std.testing.io});
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

@@ -30,7 +30,6 @@ const vtable: Renderer.VTable = .{
     .addChunk = vtableAddChunk,
     .removeChunk = vtableRemoveChunk,
     .hasMesh = vtableHasMesh,
-    .setVoxelObjects = vtableSetVoxelObjects,
     .draw = vtableDraw,
     .recreateSwapchain = vtableRecreateSwapchain,
 };
@@ -73,13 +72,7 @@ pub const VulkanRenderer = @This();
 vk_ctx: *VulkanContext,
 dev: DeviceProxy,
 
-render_color: core.RenderTarget = .{},
-render_depth: core.RenderTarget = .{},
-render_depth_sampled_view: vk.ImageView = .null_handle,
-/// Multisampled targets, or null while MSAA is off.
-msaa: ?SkyRenderer.RecordContext.Msaa = null,
-msaa_sample_count: u32 = 1,
-depth_format: vk.Format = .undefined,
+targets: core.SceneTargets = .{},
 
 memory: gpu.GpuMemory = undefined,
 single_time: core.SingleTime = undefined,
@@ -97,10 +90,6 @@ interface: Renderer,
 
 last_stat_log_ns: u64 = 0,
 frame_stats: FrameDebugStats = .{},
-
-/// Whether the render targets still hold their initial layout: no frame recorded since init or
-/// swapchain recreation. A reset elsewhere would use the wrong old layout.
-first_frame: bool = true,
 
 pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_ctx: *VulkanContext, render_options: *const Renderer.RenderOptions, render_options_lock: *std.Io.RwLock) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "init" });
@@ -133,11 +122,8 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     self.shadow = try .init(vk_ctx, &self.memory, &self.single_time, &self.pyramid);
     errdefer self.shadow.deinit();
 
-    self.render_options_lock.lockSharedUncancelable(io);
-    const initial_shadow_config = self.render_options.shadow;
-    const selected_pack = self.render_options.selected_pack;
-    self.render_options_lock.unlockShared(io);
-    try self.shadow.recreate(io, initial_shadow_config);
+    const options = self.snapshotOptions(io);
+    try self.shadow.recreate(io, options.shadow);
 
     self.oit = try .init(vk_ctx);
     errdefer self.oit.deinit();
@@ -145,7 +131,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     self.sky = try .init(allocator, vk_ctx, &self.memory);
     errdefer self.sky.deinit();
 
-    try self.chunk.init(io, allocator, vk_ctx, &self.memory, &self.single_time, &self.uploader, &self.scene, &self.oit, &self.shadow, &self.pyramid, selected_pack);
+    try self.chunk.init(io, allocator, vk_ctx, &self.memory, &self.single_time, &self.uploader, &self.scene, &self.oit, &self.shadow, &self.pyramid, options.selected_pack);
     errdefer self.chunk.deinit(io);
 
     try self.recreateSwapchainResourcesLocked(io);
@@ -186,58 +172,51 @@ pub fn deinit(self: *VulkanRenderer, io: std.Io) void {
     self.pyramid.deinit();
     self.scene.deinit();
     self.uploader.deinit();
-    self.destroyRendererSwapchainResources();
+    self.targets.destroy(self.vk_ctx);
     self.oit.deinit();
     self.memory.deinit();
+}
+
+/// A copy of the shared options, taken under their lock.
+fn snapshotOptions(self: *const VulkanRenderer, io: std.Io) Renderer.RenderOptions {
+    self.render_options_lock.lockSharedUncancelable(io);
+    defer self.render_options_lock.unlockShared(io);
+    return self.render_options.*;
 }
 
 fn recreateSwapchainResourcesLocked(self: *VulkanRenderer, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recreateSwapchainResourcesLocked" });
     defer zone.end();
-    self.render_options_lock.lockSharedUncancelable(io);
-    const present_mode = self.render_options.present_mode;
-    const anti_aliasing = self.render_options.anti_aliasing;
-    self.render_options_lock.unlockShared(io);
+    const options = self.snapshotOptions(io);
 
     try self.vk_ctx.waitSubmittedFrames();
     try self.dev.resetCommandPool(self.vk_ctx.command_pool, .{});
 
     const old_swapchain = self.vk_ctx.swapchain;
-    try self.vk_ctx.createSwapchainLocked(io, present_mode);
+    try self.vk_ctx.createSwapchainLocked(io, options.present_mode);
 
-    if (self.vk_ctx.swapchain == old_swapchain and self.render_color.image != .null_handle) return;
+    if (self.vk_ctx.swapchain == old_swapchain and self.targets.color.image != .null_handle) return;
     // createSwapchainLocked cleared the request, so a failure below must restore it, or the
     // next frame draws into destroyed targets instead of retrying.
     errdefer self.vk_ctx.swapchain_needs_recreate = true;
 
-    self.destroyRendererSwapchainResources();
+    self.targets.destroy(self.vk_ctx);
 
-    try self.createRenderTargets(io, self.vk_ctx.swapchain_extent, anti_aliasing);
-
-    const msaa_samples = core.sampleCountToFlags(self.msaa_sample_count);
-    try self.chunk.createPipelines(self.depth_format, msaa_samples);
+    const msaa_samples = try self.createRenderTargets(io, self.vk_ctx.swapchain_extent, options.anti_aliasing);
+    try self.chunk.createPipelines(self.targets.depth_format, msaa_samples);
     try self.sky.createPipelines(msaa_samples);
 }
 
-fn destroyRendererSwapchainResources(self: *VulkanRenderer) void {
-    core.destroyRenderTarget(self.vk_ctx, &self.render_color);
-    core.destroyRenderTarget(self.vk_ctx, &self.render_depth);
-    core.destroyIfValid(self.dev, &self.render_depth_sampled_view, &self.vk_ctx.vkalloc);
-    if (self.msaa) |*msaa| {
-        core.destroyRenderTarget(self.vk_ctx, &msaa.color);
-        core.destroyRenderTarget(self.vk_ctx, &msaa.depth);
-    }
-    self.msaa = null;
-}
-
-fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, anti_aliasing: Renderer.AntiAliasing) !void {
+/// Creates the scene targets and returns the sample count the scene pipelines draw with.
+fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, anti_aliasing: Renderer.AntiAliasing) !vk.SampleCountFlags {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createRenderTargets" });
     defer zone.end();
-    errdefer self.destroyRendererSwapchainResources();
+    const targets = &self.targets;
+    errdefer targets.destroy(self.vk_ctx);
 
     // Nothing uses stencil, so a depth-only format comes first: less bandwidth, and float depth suits reversed-Z.
     const depth_formats: [3]vk.Format = .{ .d32_sfloat, .d32_sfloat_s8_uint, .d24_unorm_s8_uint };
-    self.depth_format = for (depth_formats) |format| {
+    targets.depth_format = for (depth_formats) |format| {
         // The transparent pass samples the depth, so the format needs both features.
         const features = self.vk_ctx.instance.getPhysicalDeviceFormatProperties(self.vk_ctx.pdev, format).optimal_tiling_features;
         if (features.depth_stencil_attachment and features.sampled_image) break format;
@@ -246,39 +225,39 @@ fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, a
     // Halve the desired count until the device supports it, so overshooting the device max
     // lands on it. Sample count 2^N is flag bit 2^N, so the supported test is a plain bitmask.
     const counts = try self.msaaSampleCounts();
-    self.msaa_sample_count = switch (anti_aliasing) {
+    var sample_count: u32 = switch (anti_aliasing) {
         .none => 1,
         .msaa2x => 2,
         .msaa4x => 4,
         .msaa8x => 8,
     };
-    while (self.msaa_sample_count > 1 and (counts & self.msaa_sample_count) == 0) self.msaa_sample_count /= 2;
+    while (sample_count > 1 and (counts & sample_count) == 0) sample_count /= 2;
+    const msaa_samples = core.sampleCountToFlags(sample_count);
 
-    self.render_color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true, .sampled = true }, .{ .color = true }, .{ .@"1" = true });
+    targets.color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true, .sampled = true }, .{ .color = true }, .{ .@"1" = true });
 
-    self.render_depth = try core.createImageWithMemory(self.vk_ctx, extent, self.depth_format, .{ .depth_stencil_attachment = true, .sampled = true }, self.depthAspectMask(), .{ .@"1" = true });
-    self.render_depth_sampled_view = try self.dev.createImageView(&core.imageViewCreateInfo(self.render_depth.image, self.depth_format, .{ .depth = true }), &self.vk_ctx.vkalloc);
+    targets.depth = try core.createImageWithMemory(self.vk_ctx, extent, targets.depth_format, .{ .depth_stencil_attachment = true, .sampled = true }, targets.depthAspectMask(), .{ .@"1" = true });
+    targets.depth_sampled_view = try self.dev.createImageView(&core.imageViewCreateInfo(targets.depth.image, targets.depth_format, .{ .depth = true }), &self.vk_ctx.vkalloc);
 
-    if (self.msaa_sample_count > 1) {
-        const msaa_samples = core.sampleCountToFlags(self.msaa_sample_count);
+    if (sample_count > 1) {
         // Set before the depth target so the errdefer destroys the color target if it fails.
-        self.msaa = .{
+        targets.msaa = .{
             .color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true }, .{ .color = true }, msaa_samples),
             .depth = .{},
             .depth_resolve_mode = self.getDepthResolveMode(),
         };
-        self.msaa.?.depth = try core.createImageWithMemory(self.vk_ctx, extent, self.depth_format, .{ .depth_stencil_attachment = true }, self.depthAspectMask(), msaa_samples);
-        std.log.info("VulkanRenderer: MSAA enabled {d}x (samples={any}) depth_resolve={any}", .{ self.msaa_sample_count, msaa_samples, self.msaa.?.depth_resolve_mode });
+        targets.msaa.?.depth = try core.createImageWithMemory(self.vk_ctx, extent, targets.depth_format, .{ .depth_stencil_attachment = true }, targets.depthAspectMask(), msaa_samples);
+        std.log.info("VulkanRenderer: MSAA enabled {d}x (samples={any}) depth_resolve={any}", .{ sample_count, msaa_samples, targets.msaa.?.depth_resolve_mode });
     } else {
         std.log.info("VulkanRenderer: MSAA disabled", .{});
     }
 
     try self.pyramid.recreate(io, extent);
 
-    try self.oit.recreate(extent, self.render_color.view);
+    try self.oit.recreate(extent, targets.color.view);
 
-    std.log.info("VulkanRenderer.createRenderTargets: SUCCESS - Created render targets: color {any}, depth {any}, msaa {any}, accum {any}, reveal {any}\n", .{ self.render_color.image, self.render_depth.image, self.msaa, self.oit.accum.image, self.oit.reveal.image });
-    self.first_frame = true;
+    std.log.info("VulkanRenderer.createRenderTargets: SUCCESS - Created render targets: color {any}, depth {any}, msaa {any}, accum {any}, reveal {any}\n", .{ targets.color.image, targets.depth.image, targets.msaa, self.oit.accum.image, self.oit.reveal.image });
+    return msaa_samples;
 }
 
 /// The sample counts the framebuffer limits and both MSAA image formats support, as a bitmask:
@@ -288,15 +267,10 @@ fn msaaSampleCounts(self: *const VulkanRenderer) !u32 {
     const pdev = self.vk_ctx.pdev;
     const limits = self.vk_ctx.props.limits;
     var counts = limits.framebuffer_color_sample_counts.toInt() & limits.framebuffer_depth_sample_counts.toInt();
-    if (self.depthAspectMask().stencil) counts &= limits.framebuffer_stencil_sample_counts.toInt();
+    if (self.targets.depthAspectMask().stencil) counts &= limits.framebuffer_stencil_sample_counts.toInt();
     const color = try instance.getPhysicalDeviceImageFormatProperties(pdev, self.vk_ctx.swapchain_format, .@"2d", .optimal, .{ .color_attachment = true }, .{});
-    const depth = try instance.getPhysicalDeviceImageFormatProperties(pdev, self.depth_format, .@"2d", .optimal, .{ .depth_stencil_attachment = true }, .{});
+    const depth = try instance.getPhysicalDeviceImageFormatProperties(pdev, self.targets.depth_format, .@"2d", .optimal, .{ .depth_stencil_attachment = true }, .{});
     return counts & color.sample_counts.toInt() & depth.sample_counts.toInt();
-}
-
-fn depthAspectMask(self: *const VulkanRenderer) vk.ImageAspectFlags {
-    // Every candidate format except d32_sfloat carries stencil.
-    return .{ .depth = true, .stencil = self.depth_format != .d32_sfloat };
 }
 
 fn getDepthResolveMode(self: *const VulkanRenderer) vk.ResolveModeFlags {
@@ -311,7 +285,7 @@ fn getDepthResolveMode(self: *const VulkanRenderer) vk.ResolveModeFlags {
     return if (modes.min) .{ .min = true } else if (modes.average) .{ .average = true } else .{ .sample_zero = true };
 }
 
-fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ctx: FrameDrawContext, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) !void {
+fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: Renderer.DrawScene, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) !void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
@@ -322,28 +296,24 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     // first would hold `retire_mutex` while the publish waits for it.
     self.chunk.publishPending(io);
     try self.chunk.restartDrain(io);
+    // This frame's camera-relative positions start at `eye.position`, which the GPU reproduces exactly.
+    const eye = self.chunk.rebase(io, view_pos);
 
-    const extent: vk.Extent2D = .{ .width = target.width, .height = target.height };
+    // The scene targets follow the swapchain: recreation resizes them together before any frame draws.
+    const extent = self.vk_ctx.swapchain_extent;
 
-    self.render_options_lock.lockSharedUncancelable(io);
-    const aspect = @as(f32, @floatFromInt(target.width)) / @as(f32, @floatFromInt(target.height));
-    const fov = std.math.degreesToRadians(self.render_options.fov);
-    const day_length_sec = self.render_options.day_length_sec;
-    const inside_transparent = self.render_options.inside_transparent;
-    const occlusion_culling = self.render_options.occlusion_culling;
-    const sky_config = self.render_options.sky;
-    const shadow_config = self.render_options.shadow;
-    self.render_options_lock.unlockShared(io);
+    const options = self.snapshotOptions(io);
+    const aspect = @as(f32, @floatFromInt(extent.width)) / @as(f32, @floatFromInt(extent.height));
+    const fov = std.math.degreesToRadians(options.fov);
     const projview = core.computeViewProjection(view_front, aspect, fov);
 
     // No-op when unchanged. Must run before any command buffer records.
-    try self.shadow.recreate(io, shadow_config);
+    try self.shadow.recreate(io, options.shadow);
 
-    // Culled before voxelizing, so off-screen objects take no voxelize work, pool space, or scene slots.
-    try self.chunk.cullVoxelObjects(projview, view_pos);
-    // `beginFrame` waited on this slot's previous submission, so its voxel demand readback is complete.
-    try self.chunk.applyVoxelFeedback(current_frame);
-    // `cullVoxelObjects`, `applyVoxelFeedback`, and `publishPending` add to the batch total checked here.
+    // `prepareVoxelObjects` culls before it voxelizes, so off-screen objects take no voxelize work, pool space,
+    // or scene slots. `beginFrame` waited on this slot's previous submission, so its voxel demand readback is complete.
+    try self.chunk.prepareVoxelObjects(scene.voxel_objects, projview, eye.position, current_frame);
+    // `prepareVoxelObjects` and `publishPending` add to the batch total checked here.
     try self.scene.ensureBatchCapacity();
 
     try self.dev.resetCommandBuffer(frame_ctx.cmd_buffer, .{});
@@ -351,13 +321,12 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     errdefer self.dev.endCommandBuffer(frame_ctx.cmd_buffer) catch |err| std.log.err("VulkanRenderer: endCommandBuffer during unwind failed: {any}", .{err});
     self.vk_ctx.gpu_profiler.resetFrame(frame_ctx.cmd_buffer, current_frame);
 
-    const depth_aspect_mask = self.depthAspectMask();
     const frame_start_ns: u64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
 
-    const sky_params = SkyRenderer.assembleParams(io, sky_config, view_front, aspect, fov, day_length_sec);
-    const sun_dir: @Vector(3, f32) = sky_params.sun_dir[0..3].*;
+    const sun_dir = SkyRenderer.computeSunDirection(io, options.day_length_sec);
+    const sky_params = SkyRenderer.assembleParams(options.sky, sun_dir, view_front, aspect, fov);
 
-    self.shadow.prepareFrame(current_frame, view_pos, sun_dir);
+    self.shadow.prepareFrame(current_frame, eye, sun_dir, options.occlusion_culling);
 
     self.readCullStats(current_frame);
 
@@ -366,37 +335,19 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
         .cmd_buffer = frame_ctx.cmd_buffer,
         .frame_idx = current_frame,
         .extent = extent,
-        .view_pos = view_pos,
+        .eye = eye,
         .projview = projview,
-        .sun_dir = sun_dir,
-        .inside_transparent = inside_transparent,
-        .occlusion_culling = occlusion_culling,
-        .swapchain_old_layout = frame_ctx.swapchain_image_layout.*,
+        // `computeSunDirection` returns a unit vector, so xyz needs no normalization and w carries the day factor.
+        .sun = .{ sun_dir[0], sun_dir[1], sun_dir[2], Renderer.Csm.sunDayFromSunDir(sun_dir) },
+        .inside_transparent = options.inside_transparent,
+        .occlusion_culling = options.occlusion_culling,
+        .debug_overlay = scene.debug_overlay,
         .output_image = frame_ctx.output_image,
         .output_view = frame_ctx.output_view,
-        .color_image = self.render_color.image,
-        .color_view = self.render_color.view,
-        .depth_image = self.render_depth.image,
-        .depth_view = self.render_depth.view,
-        .depth_sampled_view = self.render_depth_sampled_view,
-        .depth_aspect_mask = depth_aspect_mask,
-        .first_frame = self.first_frame,
+        .targets = &self.targets,
         .face = self.uploader.faceBinding(),
-        .msaa = if (self.msaa) |msaa| .{ .color_view = msaa.color.view, .depth_view = msaa.depth.view, .depth_resolve_mode = msaa.depth_resolve_mode } else null,
     };
-    self.sky.uploadParams(current_frame, &sky_params);
-    self.sky.record(&.{
-        .cmd_buffer = frame_ctx.cmd_buffer,
-        .frame_idx = current_frame,
-        .extent = extent,
-        .color_image = self.render_color.image,
-        .color_view = self.render_color.view,
-        .depth_image = self.render_depth.image,
-        .depth_view = self.render_depth.view,
-        .depth_aspect_mask = depth_aspect_mask,
-        .first_frame = self.first_frame,
-        .msaa = self.msaa,
-    });
+    self.sky.record(frame_ctx.cmd_buffer, current_frame, extent, &self.targets, &sky_params);
 
     self.chunk.recordPasses(&pass_ctx);
     frame_ctx.swapchain_image_layout.* = .present_src_khr;
@@ -404,7 +355,6 @@ fn draw(self: *VulkanRenderer, io: std.Io, target: Renderer.DrawTarget, frame_ct
     self.publishFrameStats(io, view_pos, view_front, frame_start_ns);
 
     try self.dev.endCommandBuffer(frame_ctx.cmd_buffer);
-    self.first_frame = false;
 }
 
 /// Copies the last completed frame's GPU counters into the debug stats. Call it after this
@@ -467,13 +417,9 @@ fn vtableHasMesh(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: Chu
     return rendererFrom(user_data).chunk.hasMesh(io, chunk_pos);
 }
 
-fn vtableSetVoxelObjects(user_data: *Renderer.Implementation, objects: []const Renderer.VoxelObject) anyerror!void {
-    try rendererFrom(user_data).chunk.setVoxelObjects(objects);
-}
-
-fn vtableDraw(user_data: *Renderer.Implementation, io: std.Io, target: Renderer.DrawTarget, frame_ctx: FrameDrawContext, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
+fn vtableDraw(user_data: *Renderer.Implementation, io: std.Io, frame_ctx: FrameDrawContext, scene: Renderer.DrawScene, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
     const self = rendererFrom(user_data);
-    self.draw(io, target, frame_ctx, view_pos, view_front) catch |err| switch (err) {
+    self.draw(io, frame_ctx, scene, view_pos, view_front) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.DrawFailed,
     };

@@ -72,6 +72,42 @@ pub fn destroyRenderTarget(vk_ctx: *const VulkanContext, rt: *RenderTarget) void
     destroyImageWithMemory(vk_ctx, &rt.image, &rt.memory);
 }
 
+/// The scene's color and depth targets, recreated with the swapchain. Every scene pass draws into them.
+pub const SceneTargets = struct {
+    color: RenderTarget = .{},
+    depth: RenderTarget = .{},
+    /// The depth aspect alone, which the transparent pass and Hi-Z sample.
+    depth_sampled_view: vk.ImageView = .null_handle,
+    depth_format: vk.Format = .undefined,
+    /// Multisampled targets drawn into and resolved to `color` and `depth`, or null while MSAA is off.
+    msaa: ?Msaa = null,
+
+    /// The multisampled scene targets.
+    pub const Msaa = struct {
+        color: RenderTarget,
+        depth: RenderTarget,
+        depth_resolve_mode: vk.ResolveModeFlags,
+    };
+
+    /// The image aspect flags that match `depth_format`.
+    pub fn depthAspectMask(self: *const SceneTargets) vk.ImageAspectFlags {
+        // Every candidate format except d32_sfloat carries stencil.
+        return .{ .depth = true, .stencil = self.depth_format != .d32_sfloat };
+    }
+
+    /// Destroys every target and clears the MSAA state.
+    pub fn destroy(self: *SceneTargets, vk_ctx: *const VulkanContext) void {
+        destroyRenderTarget(vk_ctx, &self.color);
+        destroyRenderTarget(vk_ctx, &self.depth);
+        destroyIfValid(vk_ctx.dev, &self.depth_sampled_view, &vk_ctx.vkalloc);
+        if (self.msaa) |*msaa| {
+            destroyRenderTarget(vk_ctx, &msaa.color);
+            destroyRenderTarget(vk_ctx, &msaa.depth);
+        }
+        self.msaa = null;
+    }
+};
+
 /// Allocates device-local memory for `create_info`, creates the image, and binds them.
 pub fn allocateImageWithMemory(vk_ctx: *const VulkanContext, create_info: *const vk.ImageCreateInfo) !struct { vk.Image, vk.DeviceMemory } {
     const dev = vk_ctx.dev;
@@ -232,8 +268,10 @@ pub const VulkanBackingAllocator = struct {
         const raw_cpu: []u8 = if (pool == .cpu_to_gpu)
             (@as([*]u8, @ptrCast(try self.dev.mapMemory(memory, 0, mem_size, .{}))))[0..mem_size]
         else
-            try self.meta_allocator.alloc(u8, mem_size);
-        errdefer if (pool == .cpu_to_gpu) self.dev.unmapMemory(memory) else self.meta_allocator.free(raw_cpu);
+            // A gpu_only block's CPU range only supplies unique addresses. `rawAlloc` skips the safety fill, so its
+            // untouched pages stay uncommitted.
+            (self.meta_allocator.rawAlloc(mem_size, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..mem_size];
+        errdefer if (pool == .cpu_to_gpu) self.dev.unmapMemory(memory) else self.meta_allocator.rawFree(raw_cpu, .@"1", @returnAddress());
 
         const raw_addr = @intFromPtr(raw_cpu.ptr);
         const aligned_addr = alignment.forward(raw_addr);
@@ -305,7 +343,7 @@ pub const VulkanBackingAllocator = struct {
         self.dev.destroyBuffer(block.buffer, &self.vkalloc);
         if (pool == .cpu_to_gpu) self.dev.unmapMemory(block.memory);
         self.dev.freeMemory(block.memory, &self.vkalloc);
-        if (pool == .gpu_only) self.meta_allocator.free(block.raw_alloc);
+        if (pool == .gpu_only) self.meta_allocator.rawFree(block.raw_alloc, .@"1", @returnAddress());
     }
 };
 

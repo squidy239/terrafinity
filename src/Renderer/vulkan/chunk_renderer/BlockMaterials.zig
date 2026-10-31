@@ -57,16 +57,14 @@ pub const BlockMaterials = struct {
     memory: *gpu.GpuMemory,
 
     /// The materials, indexed by block. Every transparent fragment reads them, so the descriptor
-    /// binds the device copy.
+    /// binds the device copy, which `load` fills once.
     materials: gpu.HostMirror = .{},
-    /// The frame number that recorded the one upload, or null before it. A match means that
-    /// frame never reached submit, so the next frame records it again.
-    upload_frame: ?u64 = null,
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
     descriptor_set: vk.DescriptorSet = .null_handle,
 
-    pub fn load(self: *BlockMaterials, io: std.Io, allocator: std.mem.Allocator, selected_pack: []const u8) !void {
+    /// Loads the selected pack's block materials, uploads them, and creates the descriptor that binds them.
+    pub fn load(self: *BlockMaterials, io: std.Io, allocator: std.mem.Allocator, single_time: *core.SingleTime, selected_pack: []const u8) !void {
         const pack = try utils.openPackDir(io, allocator, selected_pack, "blocks");
         defer allocator.free(pack.path);
         defer pack.dir.close(io);
@@ -107,19 +105,14 @@ pub const BlockMaterials = struct {
             std.log.warn("No materials.zon found in pack, using defaults for all blocks", .{});
         }
 
+        // `single_time.end` waits for the copy's fence, so every later frame's read sees it.
+        const cmd = try single_time.begin();
+        materials.recordUpload(self.memory, self.dev, cmd);
+        try single_time.end(io, cmd);
+
         self.materials = materials;
         errdefer self.materials = .{};
-        self.upload_frame = null;
         try self.createDescriptorResources();
-    }
-
-    /// Records the materials' upload until a frame carrying it is submitted. Call it inside the
-    /// frame-reset transfer section, whose barriers order it before the transparent pass.
-    pub fn recordUpload(self: *BlockMaterials, cmd: vk.CommandBuffer, frame_number: u64) void {
-        if (self.materials.host.len == 0) return;
-        if (self.upload_frame) |recorded| if (recorded != frame_number) return;
-        self.upload_frame = frame_number;
-        self.materials.recordUpload(self.memory, self.dev, cmd);
     }
 
     pub fn deinit(self: *BlockMaterials) void {
@@ -142,7 +135,7 @@ pub const BlockMaterials = struct {
 
         if (self.descriptor_pool == .null_handle) {
             const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = 1 };
-            self.descriptor_pool = try self.dev.createDescriptorPool(&.{ .flags = .{}, .max_sets = 1, .pool_size_count = 1, .p_pool_sizes = (&pool_size)[0..1].ptr }, &self.vk_ctx.vkalloc);
+            self.descriptor_pool = try self.dev.createDescriptorPool(&.{ .flags = .{}, .max_sets = 1, .pool_size_count = 1, .p_pool_sizes = (&pool_size)[0..1] }, &self.vk_ctx.vkalloc);
         }
 
         if (self.descriptor_set == .null_handle) {

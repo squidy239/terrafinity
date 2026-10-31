@@ -25,7 +25,6 @@ pub const GpuProfiler = struct {
     vkalloc: *const vk.AllocationCallbacks = undefined,
     queue: tracy.GpuQueue = undefined,
     frames: [VulkanContext.max_frames_in_flight]FrameState = @splat(.{}),
-    enabled: bool = false,
     /// Zones also emit debug-utils labels, so GPU debuggers such as Nsight show the passes without Tracy.
     labels: bool = false,
 
@@ -59,7 +58,6 @@ pub const GpuProfiler = struct {
             .type = .vulkan,
             .name = "Vulkan graphics",
         });
-        self.enabled = true;
         return self;
     }
 
@@ -73,7 +71,7 @@ pub const GpuProfiler = struct {
     /// Resolves the previous use of a frame slot and makes its query range available
     /// for the command buffer that will be recorded into that slot.
     pub fn prepareFrame(self: *GpuProfiler, frame_index: u32) void {
-        if (!self.enabled) return;
+        if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
@@ -85,14 +83,14 @@ pub const GpuProfiler = struct {
     /// Records the reset for a frame slot after its command buffer has begun. Host query
     /// reset is not enabled by the device, so every reused range is reset on the GPU.
     pub fn resetFrame(self: *GpuProfiler, cmd_buffer: vk.CommandBuffer, frame_index: u32) void {
-        if (!self.enabled) return;
+        if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
         self.dev.cmdResetQueryPool(cmd_buffer, self.query_pool, queryOffset(frame_index), queries_per_frame);
     }
 
     /// Commits the query records for a frame only after its graphics submission succeeds.
     pub fn markSubmitted(self: *GpuProfiler, frame_index: u32) void {
-        if (!self.enabled) return;
+        if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
         self.frames[frame_index].submitted = self.frames[frame_index].query_count > 0;
     }
@@ -105,7 +103,7 @@ pub const GpuProfiler = struct {
     ) Zone {
         if (self.labels) self.dev.cmdBeginDebugUtilsLabelEXT(cmd_buffer, &.{ .p_label_name = location_options.name.?, .color = @splat(0) });
         const label_only: Zone = .{ .profiler = self, .cmd_buffer = cmd_buffer };
-        if (!self.enabled) return label_only;
+        if (self.query_pool == .null_handle) return label_only;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
@@ -118,12 +116,7 @@ pub const GpuProfiler = struct {
         self.dev.cmdWriteTimestamp2(cmd_buffer, timestamp_stage, self.query_pool, query_id);
         self.queue.beginZone(.{ .loc = location, .query_id = @intCast(query_id) });
 
-        return .{
-            .profiler = self,
-            .cmd_buffer = cmd_buffer,
-            .query_id = query_id + 1,
-            .active = true,
-        };
+        return .{ .profiler = self, .cmd_buffer = cmd_buffer, .kind = .{ .timed = query_id + 1 } };
     }
 
     fn endZone(self: *GpuProfiler, cmd_buffer: vk.CommandBuffer, query_id: u32) void {
@@ -208,15 +201,21 @@ pub const GpuProfiler = struct {
     }
 
     pub const Zone = struct {
-        profiler: ?*GpuProfiler = null,
-        cmd_buffer: ?vk.CommandBuffer = null,
-        query_id: u32 = 0,
-        active: bool = false,
+        profiler: *GpuProfiler,
+        cmd_buffer: vk.CommandBuffer,
+        // `.label_only` closes just the debug-utils label. `.timed` also closes the timestamp pair.
+        kind: union(enum) { label_only, timed: u32 } = .label_only,
 
         pub fn end(self: @This()) void {
-            const profiler = self.profiler orelse return;
-            if (self.active) profiler.endZone(self.cmd_buffer.?, self.query_id);
-            if (profiler.labels) profiler.dev.cmdEndDebugUtilsLabelEXT(self.cmd_buffer.?);
+            switch (self.kind) {
+                .label_only => {},
+                .timed => |query_id| self.profiler.endZone(self.cmd_buffer, query_id),
+            }
+            if (self.profiler.labels) self.profiler.dev.cmdEndDebugUtilsLabelEXT(self.cmd_buffer);
         }
     };
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}

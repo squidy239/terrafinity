@@ -71,7 +71,7 @@ void main() {
     if (pc.phase == phase_early && occlusion && !visible_last_frame && !dynamic) return;
 
     // Faces sit on block faces, so the mesh spans [origin - 0.5, origin + 31.5] blocks.
-    vec3 relative = instance.origin_scale.xyz - view.eye.xyz;
+    vec3 relative = instanceRelative(instance, view);
     vec3 box_min = relative - vec3(0.5 * scale);
     vec3 box_max = relative + vec3((float(chunk_size) - 0.5) * scale);
     if (!boxInFrustum(view, box_min, box_max)) {

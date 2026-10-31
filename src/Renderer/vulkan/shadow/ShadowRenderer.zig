@@ -70,6 +70,9 @@ comptime {
 
 /// The cached depth of one cascade: a toroidal window over a world-anchored light-space grid, valid for one latched light basis and depth anchor.
 const CascadeState = struct {
+    /// Layer this cascade's tiles draw into. Slots hold a permutation of the image's layers: a
+    /// finished re-latch takes the spare's layer and leaves the spare the old one.
+    layer: u32,
     basis: Csm.LightBasis,
     window_min: [2]i64,
     depth_anchor: f64,
@@ -92,7 +95,7 @@ const CascadeState = struct {
     }
 };
 
-/// Config-derived sizes, computed when a config is applied. A change resets every cascade.
+/// Config-derived cascade sizes. `prepareFrame` derives them each frame and resets every cascade when they change.
 const Grid = struct {
     tile: Csm.TileGrid,
     count: u32,
@@ -159,8 +162,6 @@ tile_pyramid: DepthPyramid.Mips = .{},
 /// Bumped on depth format or bias change, so the chunk renderer rebuilds its shadow pipeline.
 pipeline_version: u32 = 0,
 config_applied: Csm.ShadowConfig = .{},
-/// `Grid.of(config_applied)`, the one source of every config-derived size.
-applied_grid: Grid,
 /// The config whose image last failed to allocate. `recreate` skips it until the config
 /// changes, so a failed allocation does not stall and retry every frame.
 config_failed: ?Csm.ShadowConfig = null,
@@ -168,24 +169,21 @@ config_failed: ?Csm.ShadowConfig = null,
 compare_sampler: vk.Sampler = .null_handle,
 /// Per-frame `ShadowParams`. Every lit fragment reads them, so shaders bind the device copy.
 params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
-/// The descriptor of each device copy. The allocations never move, so this is resolved once in
-/// `init` instead of walking the backing allocator's block map on every push.
+/// The descriptor of each device copy. The allocations never move, so `init` resolves this once instead of walking
+/// the backing allocator's block map on every push.
 param_infos: [VulkanContext.max_frames_in_flight]vk.DescriptorBufferInfo = undefined,
 query_pool: vk.QueryPool = .null_handle,
 timings: [VulkanContext.max_frames_in_flight]FrameTimings = @splat(.{}),
 tile_cost_ms: [Csm.max_cascades]f32 = @splat(initial_tile_cost_ms),
 
-/// The grid the cascades use. The first `grid.count` states are live.
+/// The grid the cascades use. The first `grid.count` states are live. Null while shadows are inactive, so the
+/// next active frame (a sunrise or a recreate) rebuilds every cascade.
 grid: ?Grid = null,
 states: [Csm.max_cascades + 1]CascadeState = undefined,
 /// The cascade re-latching into the spare state/layer at `grid.count`, if any.
 relatch: ?u32 = null,
-/// Layer of each cascade. The entry after the last is the spare re-latches draw into.
-cascade_layers: [Csm.max_cascades + 1]u32 = undefined,
 /// Latched light direction, stepped in `light_step_texels` increments (see `latchLight`).
 light_dir: Csm.Vec3f = .{ 0.0, 0.0, -1.0 },
-/// Whether shadows were active last frame. A false->true transition means the sun just rose.
-was_active: bool = false,
 frame_number: u32 = 0,
 
 frame_tiles: [gpu.max_shadow_tiles]ScheduledTile = undefined,
@@ -202,7 +200,6 @@ pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, single_time: *core.S
         .memory = memory,
         .single_time = single_time,
         .pyramid = pyramid,
-        .applied_grid = .of(.{}),
     };
     errdefer self.deinit();
 
@@ -260,7 +257,6 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
     // bump also needs the wait: the next recording destroys the shadow pipeline it retires.
     if (!image_same or !pipeline_same) try self.vk_ctx.waitSubmittedFrames();
     self.config_applied = config;
-    self.applied_grid = .of(config);
     if (image_same) {
         if (raster_changed) self.markValidTilesDirty();
         return;
@@ -348,13 +344,14 @@ fn depthRange(base_layer: u32, layer_count: u32) vk.ImageSubresourceRange {
 fn resetCascades(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
     self.grid = grid;
     self.relatch = null;
-    for (&self.cascade_layers, 0..) |*layer, slot| layer.* = @intCast(slot);
-    for (self.states[0..grid.count], 0..) |*state, cascade| state.* = self.freshState(grid, @intCast(cascade), view_pos);
+    // Each cascade resets onto its own layer. The spare keeps its layer until a re-latch swaps it in.
+    for (self.states[0..grid.count], 0..) |*state, slot| state.* = self.freshState(grid, @intCast(slot), view_pos, @intCast(slot));
+    self.states[grid.count].layer = grid.count;
 }
 
 /// Updates the cached cascades, schedules the dirty tiles the budget allows, and writes the frame's params.
 /// It reads `config_applied`, so the frame always matches the live image even when a `recreate` wait failed.
-pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, sun_dir: Csm.Vec3f) void {
+pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, sun_dir: Csm.Vec3f, occlusion_culling: bool) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_prepareFrame" });
     defer zone.end();
     defer self.frame_number +%= 1;
@@ -362,18 +359,21 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, 
     self.frame_tile_count = 0;
     self.readTimings(frame_idx);
 
+    const view_pos = eye.position;
     const config = self.config_applied;
     const light_changed = self.latchLight(sun_dir);
     const active = config.enabled and self.image != .null_handle and Csm.sunDayFromSunDir(sun_dir) > 0.0;
-    defer self.was_active = active;
     defer self.writeParams(frame_idx, view_pos, active);
-    if (!active) return;
+    if (!active) {
+        self.grid = null;
+        return;
+    }
 
-    const grid = self.applied_grid;
+    const grid: Grid = .of(config);
     const grid_changed = if (self.grid) |current| !std.meta.eql(current, grid) else true;
-    if (light_changed or !self.was_active or grid_changed) self.resetCascades(grid, view_pos);
+    if (light_changed or grid_changed) self.resetCascades(grid, view_pos);
     self.updateCascades(grid, view_pos);
-    self.scheduleTiles(grid, view_pos);
+    self.scheduleTiles(grid, eye, occlusion_culling);
 }
 
 /// Steps the frozen light basis in `light_step_texels` increments so redrawn tiles land on an
@@ -388,13 +388,14 @@ fn latchLight(self: *ShadowRenderer, sun_dir: Csm.Vec3f) bool {
 /// The angle of one near-cascade texel: texel/radius = 2/map_size, independent of radius.
 fn lightStepCos(self: *const ShadowRenderer) f32 {
     if (self.image == .null_handle) return light_change_cos_threshold;
-    const map_texels = self.applied_grid.tile.mapTexels();
+    const map_texels = self.config_applied.tileGrid().mapTexels();
     return @cos(self.config_applied.light_step_texels * (2.0 / @as(f32, @floatFromInt(map_texels))));
 }
 
-fn freshState(self: *const ShadowRenderer, grid: Grid, cascade: u32, view_pos: Csm.Vec3d) CascadeState {
+fn freshState(self: *const ShadowRenderer, grid: Grid, cascade: u32, view_pos: Csm.Vec3d, layer: u32) CascadeState {
     const basis = Csm.buildLightBasis(self.light_dir, Csm.world_up);
     var state: CascadeState = .{
+        .layer = layer,
         .basis = basis,
         .window_min = Csm.centeredWindow(Csm.cameraTile(basis, view_pos, grid.tileWorld(cascade)), grid.tile.tiles_per_side),
         .depth_anchor = Csm.depthAnchor(basis.project(view_pos)[2], grid.depth_ranges[cascade]),
@@ -432,11 +433,10 @@ fn updateCascades(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
     if (self.relatch == null) self.startRelatch(grid, view_pos);
 }
 
-/// Swaps a finished re-latch in: its layer becomes the cascade's, the old one the spare.
+/// Swaps a finished re-latch in: the spare state becomes the cascade's, and the old state the spare's.
+/// `startRelatch` rebuilds the spare around its layer before anything reads it.
 fn finishRelatch(self: *ShadowRenderer, grid: Grid) void {
-    const cascade = self.relatch.?;
-    self.states[cascade] = self.states[grid.count];
-    std.mem.swap(u32, &self.cascade_layers[cascade], &self.cascade_layers[grid.count]);
+    std.mem.swap(CascadeState, &self.states[self.relatch.?], &self.states[grid.count]);
     self.relatch = null;
 }
 
@@ -458,10 +458,11 @@ fn startRelatch(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
     const chosen = best orelse return;
     const state = &self.states[chosen.cascade];
     if (state.valid.count() < grid.tileCount() / 2) {
-        state.* = self.freshState(grid, chosen.cascade, view_pos);
+        state.* = self.freshState(grid, chosen.cascade, view_pos, state.layer);
         return;
     }
-    self.states[grid.count] = self.freshState(grid, chosen.cascade, view_pos);
+    const spare = &self.states[grid.count];
+    spare.* = self.freshState(grid, chosen.cascade, view_pos, spare.layer);
     self.relatch = chosen.cascade;
 }
 
@@ -567,7 +568,7 @@ const CandidateHeap = struct {
 /// Picks the dirty tiles to redraw this frame: oldest first, weighted toward near cascades,
 /// until the estimated cost reaches the budget. One tile always draws, so a tile costing more
 /// than the budget still makes progress.
-fn scheduleTiles(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
+fn scheduleTiles(self: *ShadowRenderer, grid: Grid, eye: gpu.Eye, occlusion_culling: bool) void {
     var candidates: CandidateHeap = .{};
     for (self.states[0..grid.count], 0..) |*state, cascade| self.collectCandidates(state, @intCast(cascade), @intCast(cascade), &candidates);
     if (self.relatch) |cascade| self.collectCandidates(&self.states[grid.count], grid.count, cascade, &candidates);
@@ -577,7 +578,7 @@ fn scheduleTiles(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
         const tile_cost_ms = self.tile_cost_ms[candidate.cascade];
         if (self.frame_tile_count > 0 and spent_ms + tile_cost_ms > self.config_applied.shadow_budget_ms) break;
         spent_ms += tile_cost_ms;
-        self.frame_tiles[self.frame_tile_count] = self.scheduledTile(grid, candidate, view_pos);
+        self.frame_tiles[self.frame_tile_count] = self.scheduledTile(grid, candidate, eye, occlusion_culling);
         self.frame_tile_count += 1;
     }
 }
@@ -591,7 +592,8 @@ fn collectCandidates(self: *const ShadowRenderer, state: *const CascadeState, st
     }
 }
 
-fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, view_pos: Csm.Vec3d) ScheduledTile {
+/// The tile takes the next frame slot, `frame_tile_count`.
+fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, eye: gpu.Eye, occlusion_culling: bool) ScheduledTile {
     const state = &self.states[candidate.state_index];
     const tiles = grid.tile.tiles_per_side;
     const tile_world = grid.tileWorld(candidate.cascade);
@@ -601,27 +603,32 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, vi
         coord.* = (@as(f64, @floatFromInt(Csm.windowTile(min, layer_coord, tiles))) + 0.5) * tile_world;
     }
     const box: Csm.OrthoBox = .{
-        .center_abs = state.basis.unproject(center),
+        .center_light = center,
         .radius = @floatCast(tile_world / 2.0),
         .near_plane = -depth_half,
         .far_plane = depth_half,
         .basis = state.basis,
     };
+    const lists = gpu.shadowLists(self.frame_tile_count);
     return .{
         .cascade = candidate.cascade,
         .state_index = candidate.state_index,
-        .layer = self.cascade_layers[candidate.state_index],
+        .layer = state.layer,
         .layer_tile = candidate.index,
         .view = .{
-            .projview = Csm.viewProjAtOrigin(box, view_pos),
-            .planes = Csm.cullPlanes(box, view_pos),
-            .eye = Csm.withW(@floatCast(view_pos), self.minCasterSize(grid, candidate.cascade)),
+            .projview = Csm.viewProjAtOrigin(box, eye.position),
+            .planes = Csm.cullPlanes(box, eye.position),
+            // Dynamic instance origins count from the eye's whole blocks, so the view carries them itself.
+            .eye = .{ eye.block[0], eye.block[1], eye.block[2], self.minCasterSize(grid, candidate.cascade) },
+            .eye_fraction = eye.fraction,
             .pyramid_size = self.tile_pyramid.size(),
             .mip_count = self.tile_pyramid.mipCount(),
-            .flags = .{ .occlusion = false, .shadow = true },
+            // The tile pyramid is a MAX reduce of single-sampled depth, so it is conservative without a resolve.
+            .flags = .{ .occlusion = occlusion_culling, .shadow = true },
             .direction_mask = Csm.sunFacingDirections(state.basis.forward),
             .visibility_bit = 1 + candidate.cascade,
-            .lists = @splat(0),
+            // Shadow tiles draw no transparent phase, so that list stays 0.
+            .lists = .{ lists[0], lists[1], 0 },
         },
     };
 }
@@ -641,7 +648,7 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, activ
         params.map_texels = grid.tile.mapTexels();
         params.tile_texels = grid.tile.tile_texels;
         params.tiles_per_side = tiles;
-        for (params.cascades[0..grid.count], self.states[0..grid.count], self.cascade_layers[0..grid.count], 0..) |*cascade_params, state, layer, cascade| {
+        for (params.cascades[0..grid.count], self.states[0..grid.count], 0..) |*cascade_params, state, cascade| {
             cascade_params.split_radius = grid.split_radii[cascade];
             const tile_world = grid.tileWorld(@intCast(cascade));
             const camera = state.basis.project(view_pos);
@@ -650,7 +657,7 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, activ
             cascade_params.forward = Csm.withW(state.basis.forward, @floatCast(camera[2] - (state.depth_anchor - grid.depth_ranges[cascade] / 2.0)));
             cascade_params.texel = @floatCast(tile_world / @as(f64, @floatFromInt(grid.tile.tile_texels)));
             cascade_params.inv_depth_range = 1.0 / grid.depth_ranges[cascade];
-            cascade_params.layer = layer;
+            cascade_params.layer = state.layer;
             cascade_params.wrap_x = Csm.layerTile(state.window_min[0], tiles);
             cascade_params.wrap_y = Csm.layerTile(state.window_min[1], tiles);
             cascade_params.valid = std.mem.bytesAsValue([8]u32, std.mem.asBytes(&state.valid.masks)).*;
@@ -669,15 +676,14 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, activ
 }
 
 /// Sets the pixelated-shadow grid. The size rounds to a whole number of cells per block so cells
-/// never straddle a face edge, and the camera's grid offset is taken in f64 so far cells do not swim.
+/// never straddle a face edge, and the camera's offset on that grid stays in f64 so far cells do not swim.
 fn writePixelation(params: *ShadowParams, requested_size: f32, view_pos: Csm.Vec3d) void {
     if (requested_size <= 0) return;
     const cells_per_block = @max(@round(1.0 / @as(f64, requested_size)), 1);
     const size = 1.0 / cells_per_block;
     params.pixel_size = @floatCast(size);
-    // Shaders measure positions from the f32-rounded camera. Block faces sit half a block off the
-    // integer block centers, so the half-block shift puts cell edges on them.
-    const camera: [3]f64 = @as(Csm.Vec3d, @floatCast(@as(Csm.Vec3f, @floatCast(view_pos)))) + @as(Csm.Vec3d, @splat(0.5));
+    // Block faces sit half a block off the integer block centers, so the half-block shift puts cell edges on them.
+    const camera: [3]f64 = view_pos + @as(Csm.Vec3d, @splat(0.5));
     for (params.pixel_offset[0..3], params.pixel_cell[0..3], camera) |*offset, *cell, coordinate| {
         const camera_cell = @floor(coordinate / size);
         offset.* = @floatCast(coordinate - camera_cell * size);
@@ -770,13 +776,13 @@ pub fn recordTileFinish(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer
     timings.count += 1;
     timings.submitted = timings.count == self.frame_tile_count;
 
-    // The tile turns valid only in `commitDrawnTiles`, once the frame is known to be submitted.
+    // The tile turns valid only in `commitDrawnTiles`, once the frame submits.
     // A caster change published before then marks it dirty again.
     self.states[tile.state_index].dirty.unset(tile.layer_tile);
     self.drawn_count = tile_slot + 1;
 }
 
-/// Commits the previous recording's finished tiles: valid if its frame was submitted, dirty again
+/// Commits the previous recording's finished tiles: valid if its frame submitted, dirty again
 /// otherwise. It runs before anything can move a window or reset a state, so no tile changes identity first.
 fn commitDrawnTiles(self: *ShadowRenderer) void {
     defer self.drawn_count = 0;
@@ -789,7 +795,7 @@ fn commitDrawnTiles(self: *ShadowRenderer) void {
 }
 
 fn tileRect(self: *const ShadowRenderer, tile: ScheduledTile) vk.Rect2D {
-    const grid = self.applied_grid.tile;
+    const grid = self.config_applied.tileGrid();
     const x = tile.layer_tile % grid.tiles_per_side;
     const y = tile.layer_tile / grid.tiles_per_side;
     return .{

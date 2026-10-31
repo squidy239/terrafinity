@@ -24,6 +24,9 @@ const World = @import("world/World.zig");
 
 const Game = @This();
 
+const Vec3d = @Vector(3, f64);
+const Vec3f = @Vector(3, f32);
+
 allocator: std.mem.Allocator,
 /// Path to this world's directory, retained so the world can be recreated in place.
 world_path: []const u8,
@@ -50,17 +53,15 @@ stream_task: BackgroundTask(streamPass) = .{},
 last_save: std.Io.Timestamp = .zero,
 save_task: BackgroundTask(saveFuture) = .{},
 
-/// Background entity-drain task, started when idle like the stream pass. The frame
-/// joins the previous pass before it starts a new one. The new pass then runs
-/// concurrently with draw. The player runs synchronously on the frame thread instead.
+/// Background entity-drain task. The frame joins the previous pass before starting
+/// another, so passes never overlap and run concurrently with draw.
 drain_task: BackgroundTask(updateEntities) = .{},
 
 /// Set while an item use runs. A held use action fires every frame, so a frame skips
 /// its use until the previous one finishes instead of piling up edits.
 item_use_is_running: std.atomic.Value(bool) = .init(false),
 
-/// Frame-thread scratch for `publishVoxelObjects`, kept so a frame does not allocate.
-appearance_scratch: std.ArrayList(EntityTypes.Appearance) = .empty,
+/// Frame-thread scratch for `poseVoxelObjects`, kept so a frame does not allocate.
 voxel_object_scratch: std.ArrayList(Renderer.VoxelObject) = .empty,
 
 group: std.Io.Group = .init,
@@ -71,13 +72,15 @@ options: *Options,
 options_lock: *std.Io.RwLock,
 
 last_frametime: std.Io.Timestamp,
-/// The thread that runs `frame`. Group tasks lower the priority of every other thread they run on.
+/// The thread that runs `frame`; group tasks otherwise lower their thread's priority.
 frame_thread: std.Thread.Id,
 
 debug_menu: struct {
     fps: f32 = 0,
     meshes: std.atomic.Value(u64) = .init(0),
 } = .{},
+/// Session-only, never saved. Frame-thread only.
+debug_overlay: Renderer.DebugOverlay = .{},
 
 pub const Options = struct {
     mouse_sensitivity: f32 = 0.5,
@@ -118,12 +121,8 @@ pub const Options = struct {
     /// Speed while the player holds the sprint key, as a multiple of `move_speed`. Clamped
     /// to at least 1 so the key can never slow the player down.
     sprint_multiplier: f32 = 1.6,
-    /// Every entity's voxels are 2^-entity_voxel_shift blocks wide.
-    entity_voxel_shift: i5 = EntityTypes.Appearance.Style.default_voxel_shift,
-    /// The block the third-person avatar paints with. Temporary until models carry their own materials.
-    player_avatar_block: World.Block = .wood,
-    /// The block every rolling cube material paints with. Temporary until models carry their own materials.
-    voxel_cube_block: World.Block = .stone,
+    /// Every entity's resolution and each model's paint.
+    entity_style: EntityTypes.Appearance.Style = .{},
     /// Edge length in blocks of newly spawned rolling cubes, for their body, rolls, and look.
     voxel_cube_scale: f32 = 1,
     render_options: Renderer.RenderOptions = .{},
@@ -136,7 +135,6 @@ pub const Options = struct {
         .render_distance_y = .{ .number = .{ .min = 6, .max = 32, .widget_type = .slider } },
     }, null);
 
-    /// The tunable body size, movement, step, and jump.
     fn playerTuning(self: Options) EntityTypes.Player.Tuning {
         return .{
             .width = self.player_width,
@@ -159,7 +157,7 @@ pub const Options = struct {
     }
 };
 
-/// Sizes of the player's grids in slots. The defaults size a new player's grids.
+/// Sizes of the player's grids in slots.
 pub const GridSizes = struct {
     hotbar_width: u32 = 9,
     hotbar_height: u32 = 1,
@@ -401,7 +399,7 @@ const spawn_rounds: u32 = 64;
 const spawn_phase1_attempts: u32 = 128;
 const spawn_phase2_attempts: u32 = 64;
 
-const SpawnResolution = union(enum) { ok: @Vector(3, f64), ocean, no_ground, blocked };
+const SpawnResolution = union(enum) { ok: Vec3d, ocean, no_ground, blocked };
 
 /// Resolves one generator-proposed column to feet. The hint Y ignores erosion and structures, so scan down for solid ground with clear air above it.
 fn resolveSpawnColumn(game: *@This(), io: std.Io, allocator: std.mem.Allocator, x: f64, z: f64, y_hint: f64) !SpawnResolution {
@@ -414,7 +412,7 @@ fn resolveSpawnColumn(game: *@This(), io: std.Io, allocator: std.mem.Allocator, 
     defer reader.clear(io);
     const bx: i64 = @intFromFloat(@round(x));
     const bz: i64 = @intFromFloat(@round(z));
-    // Erosion shifts analytic estimates by hundreds of blocks, so scan a wide window. The first solid block from the top is the surface.
+    // Erosion shifts analytic estimates by hundreds of blocks, so scan a wide window.
     var y: i64 = @intFromFloat(@floor(y_hint + spawn_scan_above));
     const bottom: i64 = @intFromFloat(@floor(y_hint - spawn_scan_below));
     var air_run: u32 = 0;
@@ -433,7 +431,7 @@ fn resolveSpawnColumn(game: *@This(), io: std.Io, allocator: std.mem.Allocator, 
         if (air_run >= required_air) {
             if (air_wet != 0) return .ocean;
             // The box overlaps neighbor columns, so nudge up on slopes instead of rejecting the spot.
-            var feet = @Vector(3, f64){ x, @as(f64, @floatFromInt(y)) + 0.5 + half_height + 0.01, z };
+            var feet = Vec3d{ x, @as(f64, @floatFromInt(y)) + 0.5 + half_height + 0.01, z };
             for (0..spawn_max_nudges + 1) |_| {
                 if (!try mover.collides(io, allocator, feet, &reader)) break;
                 feet[1] += 1.0;
@@ -447,7 +445,7 @@ fn resolveSpawnColumn(game: *@This(), io: std.Io, allocator: std.mem.Allocator, 
 }
 
 /// Runs one propose-plus-resolve batch for both spawn phases. Abstention fails hard because no fallback spawn exists without a radius bound.
-fn trySpawnRounds(game: *@This(), io: std.Io, allocator: std.mem.Allocator, center: [3]f64, radius: f64, attempts: u32, phase: u8) !?@Vector(3, f64) {
+fn trySpawnRounds(game: *@This(), io: std.Io, allocator: std.mem.Allocator, center: [3]f64, radius: f64, attempts: u32, phase: u8) !?Vec3d {
     const generator = game.generator;
     for (0..spawn_rounds) |round| {
         // The round index is the nonce, so a world spawns at the same place every start while retries still sample new columns.
@@ -472,7 +470,7 @@ pub fn resetSpawn(self: *@This(), io: std.Io) !void {
     try self.saveSpawn(io);
 }
 
-/// The player's grid sizes. The player's grids are the only copy.
+/// The player's grid sizes; the player's grids are the only copy.
 pub fn gridSizes(self: *const @This()) GridSizes {
     const inventories = &self.player().inventories;
     const hotbar = inventories.getPtrConst(.hotbar);
@@ -480,7 +478,7 @@ pub fn gridSizes(self: *const @This()) GridSizes {
     return .{ .hotbar_width = hotbar.width, .hotbar_height = hotbar.height(), .inventory_width = main.width, .inventory_height = main.height() };
 }
 
-/// Resizes the player's grids to `sizes`. Resizing deletes the items that no longer fit.
+/// Resizes the player's grids to `sizes`, deleting the items that no longer fit.
 pub fn setGridSizes(self: *@This(), sizes: GridSizes) !void {
     const normalized = sizes.normalized();
     for (std.enums.values(EntityTypes.Player.Grid)) |grid| {
@@ -497,7 +495,7 @@ fn saveSpawn(self: *@This(), io: std.Io) !void {
 }
 
 /// Picks the canonical spawn once, then searches deterministically around it on later joins. The generator proposes columns and the host scan fixes feet Y.
-fn resolveSpawnPos(game: *@This(), io: std.Io, allocator: std.mem.Allocator) !@Vector(3, f64) {
+fn resolveSpawnPos(game: *@This(), io: std.Io, allocator: std.mem.Allocator) !Vec3d {
     if (game.spawn.found) {
         // Same radius on retry: growing it would abandon the island.
         if (try game.trySpawnRounds(io, allocator, game.spawn.pos, @floatFromInt(game.spawn.range), spawn_phase2_attempts, 2)) |pos| return pos;
@@ -533,15 +531,14 @@ pub fn deinit(self: *@This(), io: std.Io) void {
     self.world.deinit(io, self.allocator);
     self.generator.deinit();
     self.streamer.deinit(self.allocator);
-    self.appearance_scratch.deinit(self.allocator);
     self.voxel_object_scratch.deinit(self.allocator);
     self.allocator.free(self.world_path);
     self.* = undefined;
 }
 
 /// Discards chunks and reopens the world with the current generator configuration,
-/// spawning the player at a freshly searched spawn because the old one may now be ocean.
-/// The caller waits for the GPU first because the renderer is fully recreated.
+/// respawning because the old spawn may now be ocean. The caller waits for the GPU
+/// first because the renderer is fully recreated.
 pub fn recreateWorld(
     self: *@This(),
     io: std.Io,
@@ -552,6 +549,7 @@ pub fn recreateWorld(
     const game_options = self.options;
     const options_lock = self.options_lock;
     const view_direction = self.player().view_direction;
+    const facing_yaw = self.player().facing_yaw;
     const world_path = allocator.dupe(u8, self.world_path) catch return error.RecreatePathAllocationFailed;
     defer allocator.free(world_path);
 
@@ -568,10 +566,11 @@ pub fn recreateWorld(
     try self.init(io, allocator, game_options, options_lock, world_path, vk_ctx, generators);
 
     self.player().view_direction = view_direction;
+    self.player().facing_yaw = facing_yaw;
 }
 
 /// `actions` is null while a menu takes gameplay input.
-pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx: Renderer.FrameDrawContext, viewport: @Vector(2, u32), actions: ?*const Key.ActionSet) !void {
+pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx: Renderer.FrameDrawContext, actions: ?*const Key.ActionSet) !void {
     const frame_zone: tracy.Zone = .begin(.{ .src = @src(), .name = "frame" });
     defer frame_zone.end();
     const now: std.Io.Timestamp = .now(io, .awake);
@@ -587,7 +586,6 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
         try self.handleButtonActions(io, held, options, @intCast(frame_ns));
     } else {
         // No movement step replaced the velocity this frame, so zero the stale drift.
-        // Survival keeps Y so gravity still pulls.
         const body = &self.player().body;
         body.velocity = if (self.player().game_mode == .Survival) .{ 0, body.velocity[1], 0 } else @splat(0);
     }
@@ -600,14 +598,14 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     if (!self.drain_task.is_running.load(.seq_cst))
         try self.drain_task.start(io, .{ self, io, allocator });
     // The frame updates the player synchronously so the camera never waits on the
-    // background drain. Cancellation is teardown, not a fault. Every other update error is fatal.
+    // background drain. Cancellation is teardown, not a fault.
     self.entity_registry.updateNow(io, allocator, &self.world, self.player_entity, EntityRegistry.nowNs(io)) catch |err| if (err != error.Canceled) return err;
     self.publishPlayerBlock(io);
     asyncs.end();
 
-    try self.publishVoxelObjects(io);
-    const view = try self.camera(io);
-    try self.vulkan_renderer.interface.draw(io, .{ .width = viewport[0], .height = viewport[1] }, frame_ctx, view.eye, view.front);
+    const scene: Renderer.DrawScene = .{ .voxel_objects = try self.poseVoxelObjects(io, options.entity_style), .debug_overlay = self.debug_overlay };
+    const view = try self.camera(io, options.entity_style);
+    try self.vulkan_renderer.interface.draw(io, frame_ctx, scene, view.eye, view.front);
 
     try self.handleErrors();
 }
@@ -615,7 +613,6 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
 /// How often a pass runs without finished tasks, which bounds how late streaming notices the player moving.
 const stream_poll_ms = 16;
 
-/// Starts a pass when none runs and tasks finished or the poll interval passed.
 /// A pass is short-lived, so it never holds a worker the chunk loads need.
 fn startStreamPass(self: *@This(), io: std.Io, allocator: std.mem.Allocator) !void {
     if (self.stream_task.is_running.load(.seq_cst)) return;
@@ -637,7 +634,6 @@ fn streamPass(self: *@This(), io: std.Io, allocator: std.mem.Allocator) Io.Cance
     self.debug_menu.meshes.store(self.streamer.meshCount(), .unordered);
 }
 
-/// What the streamer needs from the game: chunk tasks and mesh removal.
 const StreamHost = struct {
     game: *Game,
     allocator: std.mem.Allocator,
@@ -651,7 +647,6 @@ const StreamHost = struct {
     }
 };
 
-/// Starts a save when none runs and more than `frequency_ms` passed since the last one.
 fn startSave(self: *@This(), io: std.Io, frequency_ms: u64) !void {
     if (self.save_task.is_running.load(.seq_cst)) return;
     const now: std.Io.Timestamp = .now(io, .awake);
@@ -699,12 +694,11 @@ fn GroupTask(comptime function: anytype, comptime Args: type) type {
     };
 }
 
-/// Nice value of the worker threads that run group tasks.
 const worker_nice = 10;
 
-/// Lowers the calling worker thread's priority once. Chunk loads keep every core busy while
-/// streaming, and at equal priority the scheduler preempts the frame thread for milliseconds
-/// at a time. Workers still use every idle core. Linux only: elsewhere this does nothing.
+/// Lowers the calling worker thread's priority once. At equal priority a saturated
+/// chunk-load pool deschedules the frame thread for milliseconds at a time, while
+/// workers still use every idle core. Linux only.
 fn lowerWorkerPriority() void {
     if (builtin.os.tag != .linux) return;
     const thread = struct {
@@ -724,22 +718,26 @@ fn deferError(self: *Game, err: anyerror) Io.Cancelable!void {
     if (existing_error) |er| std.log.err("{s}", .{@errorName(@errorFromInt(er))});
 }
 
-pub fn handleMouseMotion(self: *@This(), io: std.Io, mouse_motion: wio.Position) void {
+pub fn handleMouseMotion(self: *@This(), io: std.Io, mouse_motion: wio.Position, orbit_only: bool) void {
+    // Fully zoomed in there is no orbit: a right-drag leaves the first-person camera alone.
+    if (orbit_only and self.player().firstPerson()) return;
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "handleMouseMotion" });
     defer z.end();
     const view_dir_diff = @Vector(2, f32){ mouse_motion.y, mouse_motion.x } * @as(@Vector(2, f32), @splat(self.snapshotOptions(io).mouse_sensitivity));
 
     const view_direction = &self.player().view_direction;
-    view_direction.* -= .{ view_dir_diff[0], view_dir_diff[1], 0 };
+    view_direction.* -= view_dir_diff;
     view_direction[0] = std.math.clamp(view_direction[0], -max_pitch_degrees, max_pitch_degrees);
     // Unbounded yaw loses f32 precision after many turns.
     view_direction[1] = @mod(view_direction[1], 360);
+    // A right-drag orbits the camera alone; a plain mouse move also turns the player.
+    if (!orbit_only) self.player().facing_yaw = view_direction[1];
 }
 
 /// Short of vertical, so the camera's right axis (front × world up) never vanishes or flips sign.
 const max_pitch_degrees: f32 = 89.9;
 
-/// With `change_speed` held, scrolling changes the fly speed; otherwise it zooms a third-person camera.
+/// With `change_speed` held, scrolling changes the fly speed. Otherwise it zooms the camera, fully in for first person.
 pub fn handleScroll(self: *@This(), io: std.Io, scroll: f32, change_speed: bool) !void {
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "handleScroll" });
     defer z.end();
@@ -749,7 +747,7 @@ pub fn handleScroll(self: *@This(), io: std.Io, scroll: f32, change_speed: bool)
         if (avatar.game_mode != .Survival) avatar.fly_speed_log2 -= steps;
         return;
     }
-    if (avatar.camera_view != .first_person) avatar.zoomCamera(steps);
+    avatar.zoomCamera(steps);
 }
 
 fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, options: Options, elapsed_ns: u64) !void {
@@ -766,7 +764,7 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
         }),
     }
     self.player().navigateHotbar(actions);
-    if (actions.contains(.third_person_mode)) self.player().camera_view = self.player().camera_view.next();
+    if (actions.contains(.toggle_meshlet_colors)) self.debug_overlay.meshlet_colors = !self.debug_overlay.meshlet_colors;
     if (actions.contains(.spawn_explosive)) self.spawnExplosive(io) catch |err|
         std.log.err("error spawning explosive: {any}", .{err});
     if (actions.contains(.spawn_voxel_test)) self.spawnVoxelCube(io) catch |err|
@@ -777,6 +775,7 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
     const use: Item.UseContext = .{
         .actions = actions.*,
         .player_pos = self.player().body.pos,
+        .eye = self.player().eye(),
         .looking = self.getCameraFront(),
         .sphere_size = options.sphere_size,
         .sphere_block = options.sphere_block,
@@ -790,7 +789,7 @@ fn spawnExplosive(self: *@This(), io: std.Io) !void {
     defer z.end();
     const looking = self.getCameraFront();
     const spawn_distance: f64 = 2;
-    const pos = self.player().body.pos + @as(@Vector(3, f64), @floatCast(looking)) * @as(@Vector(3, f64), @splat(spawn_distance));
+    const pos = self.player().body.pos + @as(Vec3d, @floatCast(looking)) * @as(Vec3d, @splat(spawn_distance));
     const entity = try self.entity_registry.spawn(io, self.allocator, &self.world, EntityTypes.Explosive.init(
         pos,
         looking,
@@ -806,63 +805,58 @@ fn spawnVoxelCube(self: *@This(), io: std.Io) !void {
     entity.release();
 }
 
-/// Poses every visible entity at the frame's time for the renderer.
-fn publishVoxelObjects(self: *@This(), io: std.Io) !void {
-    try self.entity_registry.appearances.snapshot(io, self.allocator, &self.appearance_scratch);
-    const appearances = self.appearance_scratch.items;
-    try self.voxel_object_scratch.resize(self.allocator, appearances.len);
+/// Every visible entity posed at the frame's time, valid until the next call.
+fn poseVoxelObjects(self: *@This(), io: std.Io, style: EntityTypes.Appearance.Style) ![]const Renderer.VoxelObject {
     const now_ns = EntityRegistry.nowNs(io);
-    const options = self.snapshotOptions(io);
-    const style: EntityTypes.Appearance.Style = .{
-        .voxel_shift = options.entity_voxel_shift,
-        .voxel_cube_block = options.voxel_cube_block,
-        .player_avatar_block = options.player_avatar_block,
-    };
-    for (appearances, self.voxel_object_scratch.items) |appearance, *object| object.* = appearance.voxelObject(now_ns, style);
-    // The first-person camera sits inside the avatar, so only a third-person view draws it.
-    if (self.player().camera_view != .first_person) try self.voxel_object_scratch.append(self.allocator, self.player().avatar(options.player_height, style));
-    try self.vulkan_renderer.interface.setVoxelObjects(self.voxel_object_scratch.items);
+    try self.entity_registry.appearances.pose(io, self.allocator, now_ns, style, &self.voxel_object_scratch);
+    // The camera sits a voxel in front of the face, so even the first-person camera can draw the avatar it looks out of.
+    try self.voxel_object_scratch.append(self.allocator, self.player().avatar(style, now_ns));
+    return self.voxel_object_scratch.items;
 }
 
 /// Gap a wall leaves between itself and the pulled-in camera, so the near plane does not cut into the wall.
 const camera_wall_gap: f64 = 0.3;
 /// Distance between the points the camera's wall probe tests.
 const camera_probe_step: f64 = 0.1;
+/// The first-person gap: one probe step, which a hit may lie past the wall, plus room for the 0.01 near plane.
+/// Smaller than `camera_wall_gap`, so the camera leaves the face only right at a wall.
+const eye_wall_gap: f64 = camera_probe_step + 0.05;
 
 const Camera = struct {
-    eye: @Vector(3, f64),
-    front: @Vector(3, f32),
+    eye: Vec3d,
+    front: Vec3f,
 };
 
-/// The frame's camera for the player's camera view. A third-person camera moves in front of any solid block between
-/// it and the player.
-fn camera(self: *@This(), io: std.Io) !Camera {
-    const player_pos = self.player().body.pos;
+/// The frame's camera. Zoomed out it orbits behind the eye, and a wall between pulls it in. Fully zoomed in it sits at
+/// the eye in first person.
+fn camera(self: *@This(), io: std.Io, style: EntityTypes.Appearance.Style) !Camera {
+    // The third-person camera orbits the eye, so the avatar stays framed on its head. The eye sits ahead of the body's
+    // box, so a wall the body touches pulls it back toward the head's center.
+    const avatar = self.player();
+    const head = avatar.headCenter();
+    const ahead = avatar.cameraEye(style) - head;
+    const reach = @sqrt(@reduce(.Add, ahead * ahead));
+    const ahead_unit = ahead / @as(Vec3d, @splat(reach));
+    const eye = try self.clearPoint(io, head, ahead_unit, reach, eye_wall_gap);
     const front = self.getCameraFront();
-    const offset_direction: @Vector(3, f32) = switch (self.player().camera_view) {
-        .first_person => return .{ .eye = player_pos, .front = front },
-        .third_person_back => -front,
-        .third_person_front => front,
-    };
-    const direction: @Vector(3, f64) = @floatCast(offset_direction);
-    const distance = try self.clearDistance(io, player_pos, direction, self.player().camera_distance);
-    // Both third-person views look at the player.
-    return .{ .eye = player_pos + direction * @as(@Vector(3, f64), @splat(distance)), .front = -offset_direction };
+    if (avatar.firstPerson()) return .{ .eye = eye, .front = front };
+    return .{ .eye = try self.clearPoint(io, eye, @floatCast(-front), avatar.camera_distance, camera_wall_gap), .front = front };
 }
 
-/// How far from `origin` along the unit `direction` the camera can sit, up to `max_distance`, before it meets a
-/// solid block.
-fn clearDistance(self: *@This(), io: std.Io, origin: @Vector(3, f64), direction: @Vector(3, f64), max_distance: f64) !f64 {
+/// The farthest point from `origin` along the unit `direction` where the camera can sit, up to `max_distance`,
+/// keeping `gap` from the first solid block. The probe runs `gap` past `max_distance`, so a wall just beyond it still
+/// pulls the camera in.
+fn clearPoint(self: *@This(), io: std.Io, origin: Vec3d, direction: Vec3d, max_distance: f64, gap: f64) !Vec3d {
     var reader: World.Reader = .{ .world = &self.world };
     defer reader.clear(io);
     var distance: f64 = camera_probe_step;
-    while (distance <= max_distance) : (distance += camera_probe_step) {
-        const point = origin + direction * @as(@Vector(3, f64), @splat(distance));
-        // Blocks are centered on whole coordinates.
-        const block = try reader.getBlock(io, self.allocator, @intFromFloat(@round(point)), World.standard_level);
-        if (block.isSolid()) return @max(distance - camera_wall_gap, 0);
-    }
-    return max_distance;
+    const clear = while (distance <= max_distance + gap) : (distance += camera_probe_step) {
+        const point = origin + direction * @as(Vec3d, @splat(distance));
+        // Block centers sit on whole coordinates. An unloaded chunk counts as air, so the frame never loads one.
+        const block = try reader.getCachedBlock(io, @intFromFloat(@round(point)), World.standard_level) orelse continue;
+        if (block.isSolid()) break std.math.clamp(distance - gap, 0, max_distance);
+    } else max_distance;
+    return origin + direction * @as(Vec3d, @splat(clear));
 }
 
 /// Runs the selected hotbar item for one frame's inputs. Item behavior lives in
@@ -878,9 +872,9 @@ fn itemAction(self: *@This(), io: std.Io, item: Item.Item, use: Item.UseContext)
 }
 
 /// Fly wish direction from held keys, one unit per held axis key.
-fn wishDirection(camera_front: @Vector(3, f32), actions: *const Key.ActionSet) @Vector(3, f64) {
-    const front: @Vector(3, f64) = @floatCast(camera_front);
-    var vel: @Vector(3, f64) = .{ 0, 0, 0 };
+fn wishDirection(camera_front: Vec3f, actions: *const Key.ActionSet) Vec3d {
+    const front: Vec3d = @floatCast(camera_front);
+    var vel: Vec3d = .{ 0, 0, 0 };
     if (actions.contains(.forward)) vel += front;
     if (actions.contains(.backward)) vel -= front;
     if (actions.contains(.up)) vel += .{ 0, 1, 0 };
@@ -888,7 +882,7 @@ fn wishDirection(camera_front: @Vector(3, f32), actions: *const Key.ActionSet) @
     const cross = zm.Vec3f.crossRH(.{ .data = camera_front }, .{ .data = Renderer.cameraUp });
     // The cross product is zero exactly when front is parallel to up. Strafe then has no direction.
     if (cross.lenSq() > 0) {
-        const r: @Vector(3, f64) = @floatCast(@as(@Vector(3, f32), cross.norm().data));
+        const r: Vec3d = @floatCast(@as(Vec3f, cross.norm().data));
         if (actions.contains(.right)) vel += r;
         if (actions.contains(.left)) vel -= r;
     }
@@ -896,7 +890,7 @@ fn wishDirection(camera_front: @Vector(3, f32), actions: *const Key.ActionSet) @
 }
 
 /// Unit horizontal wish from yaw only, so looking up or down never scales walking.
-fn wishDirectionHorizontal(view_direction: @Vector(3, f32), actions: *const Key.ActionSet) @Vector(2, f64) {
+fn wishDirectionHorizontal(view_direction: @Vector(2, f32), actions: *const Key.ActionSet) @Vector(2, f64) {
     const yaw = std.math.degreesToRadians(view_direction[1]);
     const forward: @Vector(2, f64) = .{ @sin(yaw), @cos(yaw) };
     const right: @Vector(2, f64) = .{ -forward[1], forward[0] };
@@ -909,7 +903,7 @@ fn wishDirectionHorizontal(view_direction: @Vector(3, f32), actions: *const Key.
     return if (length > 0) wish / @as(@Vector(2, f64), @splat(length)) else wish;
 }
 
-fn getCameraFront(self: *@This()) @Vector(3, f32) {
+fn getCameraFront(self: *@This()) Vec3f {
     return Renderer.cameraFrontFromViewDirection(self.player().view_direction);
 }
 
@@ -931,7 +925,6 @@ fn snapshotView(self: *@This(), io: std.Io) ChunkStreamer.View {
     return .{ .player_block = self.playerBlock(io), .settings = self.snapshotOptions(io).streamSettings() };
 }
 
-/// Copies the options under the shared options lock.
 fn snapshotOptions(self: *@This(), io: std.Io) Options {
     self.options_lock.lockSharedUncancelable(io);
     defer self.options_lock.unlockShared(io);
@@ -961,7 +954,6 @@ fn streamChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, request
     meshed = true;
 }
 
-/// Generates a missing chunk and its neighbors, then adds or replaces its mesh.
 fn meshChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, generate_structures: bool) !void {
     const gen_mesh_add = tracy.Zone.begin(.{ .src = @src(), .name = "GenMeshAndAdd" });
     defer gen_mesh_add.end();
@@ -1004,7 +996,7 @@ fn editorCallback(io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.Chu
     };
 }
 
-fn spawnPlayer(game: *@This(), io: std.Io, allocator: std.mem.Allocator, spawn_pos: @Vector(3, f64)) !void {
+fn spawnPlayer(game: *@This(), io: std.Io, allocator: std.mem.Allocator, spawn_pos: Vec3d) !void {
     const z: tracy.Zone = .begin(.{ .src = @src(), .name = "spawnPlayer" });
     defer z.end();
     const options = game.snapshotOptions(io);
@@ -1026,7 +1018,8 @@ fn spawnPlayer(game: *@This(), io: std.Io, allocator: std.mem.Allocator, spawn_p
             .last_update = .now(io, .awake),
         },
         .game_mode = game.spawn.mode,
-        .view_direction = .{ 0.0001, -0.4, 0.001 },
+        .view_direction = .{ 0.0001, -0.4 },
+        .facing_yaw = -0.4,
         .inventories = .init(.{ .hotbar = hotbar, .main = main }),
     }, .{});
     // The held reference keeps the player resident. The frame lane drives it.

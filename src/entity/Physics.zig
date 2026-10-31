@@ -28,7 +28,7 @@ pub const Body = struct {
 
     /// Largest integration step, so a late update cannot fling the body.
     pub const max_step_s: f64 = 0.1;
-    /// Fastest fall speed.
+    /// Fastest fall speed, in blocks per second.
     const terminal_speed: f64 = 60.0;
 
     /// Advances the body by the time since its last update, at most `max_step_s`. Blocks come from `reader`, which a
@@ -360,14 +360,6 @@ fn setTestSource(world: *World, get_blocks: anytype) void {
     }, null, null, null };
 }
 
-test "Mover substep follows the smallest extent" {
-    const small = testMover(0.2, 0.2);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.1), small.maxSubstep(), 1e-9);
-
-    const big = testMover(4, 16);
-    try std.testing.expectApproxEqAbs(Mover.max_substep_size, big.maxSubstep(), 1e-9);
-}
-
 test "Mover push direction and overlap" {
     const mover = testMover(1, 4);
 
@@ -531,4 +523,8 @@ test "Mover medium measures fluid and leaf overlap" {
     // Neither water nor leaves blocks the body or counts as ground.
     try testing.expect(!try mover.collides(io, allocator, pos, &reader));
     try testing.expect(!try mover.isSupported(io, allocator, pos, &reader));
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

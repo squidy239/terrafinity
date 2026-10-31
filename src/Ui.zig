@@ -112,8 +112,8 @@ frame_times: FrameTimes = .{},
 menu_state: struct {
     /// The full-screen page over the game view. `.inventory` carries the picked-up slot.
     page: union(enum) { game, main, settings: SettingsPage, newgame, esc, inventory: ?GridSlot } = .main,
-    /// Preferences live beside the page so navigation never resets them.
-    debug_info: bool = true,
+    /// Preferences live beside the page so navigation never resets them. The F3 menu starts off.
+    debug_info: bool = false,
 
     /// Work main runs after it submits the frame. Buttons on different pages set it.
     request: enum { none, game_deinit, world_recreate } = .none,
@@ -349,7 +349,7 @@ pub fn recordCommandBuffer(
     // Opening a game in drawFrame can recreate the swapchain and free `target`, so look the image up again.
     const output = &vk_ctx.swapchain_images[frame_ctx.image_index];
     // The screenshot copy runs before the move to present layout and does that move itself.
-    const copied = vk_ctx.recordRequestedScreenshot(cmd, output.image, extent) catch |err| copied: {
+    const copied = vk_ctx.recordRequestedScreenshot(cmd, output.image) catch |err| copied: {
         std.log.err("Screenshot copy recording failed: {any}", .{err});
         break :copied false;
     };
@@ -502,6 +502,7 @@ fn debugInfo(self: *Ui) void {
         \\grids cached: {d}
         \\entities cached: {d}
         \\chunk hit ratio: {d:.2}
+        \\meshlet colors: {s}
     ,
         .{
             @trunc(self.game.debug_menu.fps),
@@ -527,6 +528,7 @@ fn debugInfo(self: *Ui) void {
             self.game.world.grids.count(),
             self.game.entity_registry.count(),
             chunk_hit_ratio,
+            if (self.game.debug_overlay.meshlet_colors) "on" else "off",
         },
     ) catch unreachable;
     text.addText(str, .{ .background = false });
@@ -1124,15 +1126,12 @@ fn drawAdminSettings(self: *Ui) void {
     self.game.setGridSizes(sizes) catch |err| std.log.err("resizing the player's grids failed: {any}", .{err});
 }
 
-/// The smallest player width or height the settings accept, in blocks.
-const min_player_size: f32 = 0.01;
-
 fn drawPlayerSettings(options: *Game.Options) void {
     settingsSubheading("Body", settingsId("player.body"));
     settingsNumbers(options, settings_root_id, "player.", .{
-        // Only a positive size is a box; a zero or negative one would collide with nothing.
-        .{ "Width (blocks)", "player_width", min_player_size, null },
-        .{ "Height (blocks)", "player_height", min_player_size, null },
+        // Only a positive size is a box. A zero or negative one would collide with nothing.
+        .{ "Width (blocks)", "player_width", Config.min_entity_size, null },
+        .{ "Height (blocks)", "player_height", Config.min_entity_size, null },
     });
 
     settingsSubheading("Movement", settingsId("player.movement"));
@@ -1145,18 +1144,22 @@ fn drawPlayerSettings(options: *Game.Options) void {
     });
 }
 
-/// One resolution for every entity; the per-type blocks are temporary until models carry their own materials.
+/// One resolution for every entity, and a paint per model.
 fn drawEntitySettings(options: *Game.Options) void {
-    settingsNumbers(options, settings_root_id, "entities.", .{
-        .{ "Resolution (log2 voxels per block)", "entity_voxel_shift", VoxelObject.min_voxel_shift, VoxelObject.max_voxel_shift },
+    const style = &options.entity_style;
+    settingsNumbers(style, settings_root_id, "entities.", .{
+        .{ "Resolution (log2 voxels per block)", "voxel_shift", Config.voxel_shift_range.min, Config.voxel_shift_range.max },
     });
-
-    settingsSubheading("Player", settingsId("entities.player"));
-    settingsEnums(options, settings_root_id, "entities.", .{.{ "Block", "player_avatar_block" }});
-
-    settingsSubheading("Rolling Cube", settingsId("entities.voxel_cube"));
-    settingsNumbers(options, settings_root_id, "entities.", .{.{ "Scale", "voxel_cube_scale", 0.01, null }});
-    settingsEnums(options, settings_root_id, "entities.", .{.{ "Block", "voxel_cube_block" }});
+    settingsToggles(style, settings_root_id, "entities.", .{.{ "Snap Voxels To World Grid", "snap_to_grid" }});
+    // One section per model, so a new model gets its paint settings without UI changes.
+    inline for (comptime std.enums.values(VoxelObject.Model)) |model| {
+        const id = settingsId("entities." ++ @tagName(model));
+        settingsSubheading(comptime itemName(@tagName(model)), id);
+        const paint = &@field(style.paints, @tagName(model));
+        settingsToggles(paint, id, "", .{.{ "Use Model Texture", "textured" }});
+        settingsEnums(paint, id, "", .{.{ "Block", "block" }});
+        if (model == .rolling_cube) settingsNumbers(options, id, "", .{.{ "Scale", "voxel_cube_scale", Config.min_entity_size, null }});
+    }
 }
 
 fn drawStreamingSettings(options: *Game.Options) void {

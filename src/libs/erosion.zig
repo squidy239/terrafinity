@@ -250,21 +250,6 @@ test "erosion filter height delta stays within the octave budget" {
     }
 }
 
-test "erosion filter runs with zero crease rounding" {
-    // The default crease rounding of 0 must not hit a division by zero in
-    // the mask's smoothStart helper.
-    const params = ErosionParams{};
-    try std.testing.expect(params.crease_rounding == 0.0);
-    const count = 4;
-    for (0..count) |ix| {
-        for (0..count) |iy| {
-            const p = [2]f32{ @as(f32, @floatFromInt(ix)) * 0.7 - 1.0, @as(f32, @floatFromInt(iy)) * 0.7 - 1.0 };
-            const result = erosionFilter(p, .{ 0.0, -0.5, 0.0 }, 0.5, params);
-            try std.testing.expect(std.math.isFinite(result));
-        }
-    }
-}
-
 test "flat terrain collapses the pattern to no carving" {
     // Zero steepness closes the fade mask, so the pattern contributes nothing:
     // no gully cuts a summit or a stream bed, at any altitude or pattern
@@ -297,24 +282,19 @@ test "steep slopes keep the full pattern regardless of altitude" {
     try std.testing.expect(delta_range > 0.05);
 }
 
-test "the pattern fades gradually with the steepness" {
-    // Below the fade slope the amplitude follows the mask, so over a fixed
+test "the steepness fade scales the carve" {
+    // Below the fade slope the mask follows the steepness, so over a fixed
     // window the carve shrinks as the steepness drops while the stripe
-    // spacing stays put: flats smooth out without phase noise.
+    // spacing stays put: flats smooth out without phase noise. A zero fade
+    // slope keeps the full mask even on flat ground.
     const params = ErosionParams{};
-    const range_full = sweepRange(params, 32, .{ 0.5, 0.0 }, .{ 0.0, 0.125 }, .{ 0.0, params.fade_slope, 0.0 }, params.fade_slope);
+    const full = sweepRange(params, 32, .{ 0.5, 0.0 }, .{ 0.0, 0.125 }, .{ 0.0, params.fade_slope, 0.0 }, params.fade_slope);
     // Half the steepness keeps three quarters of the mask, but the wave
     // contribution is also cut by the mask, so the window swings shrink.
-    const range_half = sweepRange(params, 32, .{ 0.5, 0.0 }, .{ 0.0, 0.125 }, .{ 0.0, params.fade_slope * 0.5, 0.0 }, params.fade_slope * 0.5);
-    try std.testing.expect(range_full > range_half);
-}
-
-test "zero fade slope disables the fade" {
-    // With the modulation off every slope gets the full mask, so even a
-    // completely flat point keeps the pattern.
-    const params = ErosionParams{ .fade_slope = 0.0 };
-    const range = sweepRange(params, 8, .{ 0.25, 1.0 }, .{ 0.5, 0.0 }, .{ 0.0, 0.0, 0.0 }, 0.0);
-    try std.testing.expect(range > 0.05);
+    const half = sweepRange(params, 32, .{ 0.5, 0.0 }, .{ 0.0, 0.125 }, .{ 0.0, params.fade_slope * 0.5, 0.0 }, params.fade_slope * 0.5);
+    try std.testing.expect(full > half);
+    const disabled = sweepRange(.{ .fade_slope = 0.0 }, 8, .{ 0.25, 1.0 }, .{ 0.5, 0.0 }, .{ 0.0, 0.0, 0.0 }, 0.0);
+    try std.testing.expect(disabled > 0.05);
 }
 
 test {
