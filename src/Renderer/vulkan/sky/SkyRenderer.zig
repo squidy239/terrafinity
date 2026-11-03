@@ -82,10 +82,8 @@ pub const SkyConfig = struct {
     }
 };
 
-/// std430 storage-block layout mirrored by sky.frag. All vector members are vec4s so Zig
-/// and GLSL agree on 16-byte slots. The shader uses `.xyz`. The direction members (`sun_dir`,
-/// `moon_dir`, `planet_dirs`) hold unit vectors: `assembleParams` takes the unit sun direction
-/// from `computeSunDirection`, negates it for the moon, and normalizes the planets.
+/// std430 storage-block layout mirrored by sky.frag: all vector members are vec4s, so Zig and GLSL agree on
+/// 16-byte slots (the shader uses `.xyz`). The direction members hold unit vectors, which `assembleParams` guarantees.
 pub const SkyParams = extern struct {
     camera_front: [4]f32 align(16),
     camera_side: [4]f32 align(16),
@@ -124,10 +122,9 @@ pub const SkyParams = extern struct {
     moon_lit_bias: f32,
     moon_sun_side: [4]f32 align(16),
 
-    /// GPU-side params from the user config. `SkyParams` mirrors every `SkyConfig` field, so
-    /// this copies each field by name. `assembleParams` writes the per-frame fields
-    /// (`camera_*`, `tan_*`, `sun_dir`, `moon_dir`) and the normalized `planet_dirs`, so this
-    /// leaves those undefined instead of writing them twice.
+    /// GPU-side params from the user config: `SkyParams` mirrors every `SkyConfig` field, so this
+    /// copies each by name. `assembleParams` writes the per-frame fields and the normalized
+    /// `planet_dirs`, so this leaves those undefined instead of writing them twice.
     fn fromConfig(cfg: SkyConfig) SkyParams {
         var params: SkyParams = undefined;
         inline for (@typeInfo(SkyConfig).@"struct".field_names) |name| @field(params, name) = @field(cfg, name);
@@ -135,9 +132,8 @@ pub const SkyParams = extern struct {
     }
 };
 
-/// Sun direction from the epoch-based day cycle, fixed in world space. The sun orbits in
-/// the YZ plane (elevation follows `day_length_sec`) and never depends on the camera.
-/// The sign matches the original `zm.rotationRH`-derived direction: (0, cos, -sin).
+/// Sun direction from the epoch-based day cycle, fixed in world space: the sun orbits in the
+/// YZ plane (elevation follows `day_length_sec`) and never depends on the camera.
 pub fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
     const now_ns: f64 = @floatFromInt(std.Io.Timestamp.now(io, .real).nanoseconds);
     const day_seconds: f64 = @as(f64, @max(min_day_length_sec, day_length_sec));
@@ -164,10 +160,9 @@ pub fn assembleParams(
     // once per pixel. `computeSunDirection` already returns unit sun/moon directions.
     for (&params.planet_dirs) |*dir| dir.* = direction4(normalize3(dir[0..3].*));
 
-    // Frame constants the shader would otherwise rebuild for every pixel. The sun never
-    // depends on the camera, so the horizon factors and the moon's lit fraction stay fixed
-    // for the whole frame. The moon is exactly antipodal to the sun, so its lit fraction and
-    // the sun direction across its disc (`sun_side`) are constants too.
+    // Frame constants the shader would otherwise rebuild for every pixel. The sun never depends
+    // on the camera, and the moon is exactly antipodal, so its lit fraction and the sun direction
+    // across its disc (`sun_side`) are constants too.
     const sun_elev = sun_dir[1];
     params.sun_above_horizon = smoothstep(-0.01, 0.02, sun_elev);
     params.moon_above_horizon = smoothstep(-0.01, 0.02, -sun_elev);
@@ -221,9 +216,9 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
 }
 
 comptime {
-    // Asserts the std430 layout sky.frag reads. A field aligns to its declared alignment, else
-    // to the larger of its natural alignment and size, capped at 16. The size term catches a
-    // dropped `align(16)` on a vec4 member before it shifts every later uniform.
+    // Asserts the std430 layout sky.frag reads: a field aligns to its declared alignment, else to the larger of its
+    // natural alignment and size, capped at 16. The size term catches a dropped `align(16)` on a vec4 member before
+    // it shifts every later uniform.
     const info = @typeInfo(SkyParams).@"struct";
     var offset: usize = 0;
     for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
@@ -235,9 +230,8 @@ comptime {
     if (@sizeOf(SkyParams) != std.mem.alignForward(usize, offset, 16)) @compileError("SkyParams size mismatch");
 }
 
-/// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based
-/// stars) as a single fullscreen pass into the scene's color target, without a depth
-/// attachment. No geometry, no textures, no per-frame allocations.
+/// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based stars)
+/// as one fullscreen pass into the scene's color target, without a depth attachment or allocations.
 pub const SkyRenderer = @This();
 
 allocator: std.mem.Allocator,
@@ -315,9 +309,8 @@ fn updateParamDescriptors(self: *SkyRenderer) void {
     }
 }
 
-/// Recreates the pipeline for the given sample count. Called on init and swapchain recreate.
-/// The sky pass has no depth attachment: the opaque pass clears depth itself, so ZCULL starts
-/// from a clear in the pass that tests against it.
+/// Recreates the pipeline for the given sample count. The sky pass has no depth attachment:
+/// the opaque pass clears depth itself, so ZCULL starts from a clear in the pass that tests it.
 pub fn createPipelines(self: *SkyRenderer, samples: vk.SampleCountFlags) !void {
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
 
@@ -348,8 +341,8 @@ pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, 
     self.params[frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
     core.memoryBarrier(cmd_buffer, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true });
     // Every target is rewritten whole this frame, so each starts from UNDEFINED and needs no
-    // first-frame case. The barriers only order last frame's reads and writes of either target,
-    // which is why one stage and access pair serves all four.
+    // first-frame case; the barriers only order last frame's reads and writes, so one stage and
+    // access pair serves all four.
     const src_stage: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true, .color_attachment_output = true };
     const src_access: vk.AccessFlags2 = .{ .shader_read = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true, .color_attachment_write = true };
     const depth_tests: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true };
@@ -367,9 +360,8 @@ pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, 
     }
     core.pipelineBarrier(cmd_buffer, self.dev, vk.ImageMemoryBarrier2, pre_barriers[0..barrier_count]);
 
-    // A fullscreen triangle with blending disabled writes every pixel, so the color load
-    // is dead. Skip the clear. With MSAA the final opaque pass resolves, so a resolve here
-    // would read every sample of the screen only to be overwritten.
+    // A fullscreen triangle with blending disabled writes every pixel, so the color load is
+    // dead; with MSAA the final opaque pass resolves, overwriting any resolve here.
     const color_view = if (targets.msaa) |msaa| msaa.color.view else targets.color.view;
     const color_attachment = core.renderingAttachmentColor(color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
     self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(extent, &.{color_attachment}, null));

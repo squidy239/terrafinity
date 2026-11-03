@@ -46,18 +46,17 @@ pub const VTable = struct {
     recreateSwapchain: *const fn (*Implementation, io: std.Io) anyerror!void,
 };
 
-/// Adds a chunk mesh to the renderer, this function may be called on any thread.
-/// The chunk encoding and neighbor faces must remain valid for the duration of the call.
+/// May be called on any thread; the encoding and neighbor faces stay valid for the call.
 pub fn addChunk(self: *@This(), io: std.Io, chunk_pos: ChunkPos, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) (std.Io.Cancelable || error{AddChunkFailed})!void {
     return self.vtable.addChunk(self.userdata, io, chunk_pos, encoding, neighbor_faces);
 }
 
-/// Removes the chunk mesh for the given position, this function may be called on any thread.
+/// May be called on any thread.
 pub fn removeChunk(self: *@This(), io: std.Io, chunk_pos: ChunkPos) (std.Io.Cancelable || error{RemoveChunkFailed})!void {
     return self.vtable.removeChunk(self.userdata, io, chunk_pos);
 }
 
-/// Returns true when any mesh currently exists for the given position.
+/// May be called on any thread; true when any mesh currently exists for the position.
 pub fn hasMesh(self: *@This(), io: std.Io, chunk_pos: ChunkPos) bool {
     return self.vtable.hasMesh(self.userdata, io, chunk_pos);
 }

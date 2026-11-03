@@ -530,7 +530,6 @@ const CandidateHeap = struct {
         if (candidate.priority > self.items[0].priority) self.siftDown(candidate);
     }
 
-    /// Appends `candidate` while the heap is not full, bubbling it toward the root.
     fn siftUp(self: *CandidateHeap, candidate: TileCandidate) void {
         var index = self.len;
         self.len += 1;
@@ -592,7 +591,6 @@ fn collectCandidates(self: *const ShadowRenderer, state: *const CascadeState, st
     }
 }
 
-/// The tile takes the next frame slot, `frame_tile_count`.
 fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, eye: gpu.Eye, occlusion_culling: bool) ScheduledTile {
     const state = &self.states[candidate.state_index];
     const tiles = grid.tile.tiles_per_side;
@@ -739,8 +737,7 @@ pub fn recordTileRenderingBegin(self: *ShadowRenderer, cmd: vk.CommandBuffer, ti
     const depth_attachment = core.renderingAttachmentDepth(self.layer_views[tile.layer], .depth_stencil_attachment_optimal, .load, 1.0);
     self.dev.cmdBeginRendering(cmd, &core.renderingInfoArea(area, &.{}, &depth_attachment));
     // Standard depth (not reversed-Z): ortho depth is linear, so clear to far and compare
-    // LESS_OR_EQUAL. The light basis is opposite-handed to the camera, so the sun-facing
-    // faces are the back faces here: cull front faces.
+    // LESS_OR_EQUAL. The light basis is opposite-handed, so cull front faces to keep sun-facing ones.
     core.setDynamicStateArea(self.dev, cmd, area, .{ .front = true }, .{ .compare_op = .less_or_equal, .write = true });
     if (!clear) return;
     const clear_attachment: vk.ClearAttachment = .{ .aspect_mask = .{ .depth = true }, .color_attachment = 0, .clear_value = .{ .depth_stencil = .{ .depth = 1.0, .stencil = 0 } } };
@@ -805,9 +802,8 @@ fn tileRect(self: *const ShadowRenderer, tile: ScheduledTile) vk.Rect2D {
 }
 
 /// Descriptor info for binding 1 (the shadow array + comparison sampler). The sampler is
-/// always valid, so the push never trips VUID-VkWriteDescriptorSet-descriptorType-00325. The
-/// view is null when shadows are off (robustness2 null descriptor), and `cascade_count == 0`
-/// means the shader never samples it.
+/// always valid, so the push never trips VUID-VkWriteDescriptorSet-descriptorType-00325; the
+/// view is null when shadows are off (robustness2 null descriptor).
 pub fn shadowImageInfo(self: *const ShadowRenderer) vk.DescriptorImageInfo {
     return .{
         .image_layout = .shader_read_only_optimal,

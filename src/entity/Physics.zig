@@ -150,18 +150,24 @@ pub const Mover = struct {
     fn moveAxis(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: *@Vector(3, f64), velocity: *@Vector(3, f64), comptime axis: usize, amount: f64, reader: *World.Reader) !void {
         if (amount == 0) return;
         pos.*[axis] += amount;
-        if (!try self.pushOut(io, allocator, pos, axis, reader)) return;
+        if (!try self.pushOut(io, allocator, pos, axis, amount, reader)) return;
         // Start a step only while not rising, so a jump is never captured by one.
         if (axis != 1 and velocity.*[1] <= 0 and try self.tryStepUp(io, allocator, pos.*, axis, amount, reader)) return;
         velocity.*[axis] = 0;
     }
 
-    /// Pushes the body out of every overlapping solid block along one axis only.
-    fn pushOut(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: *@Vector(3, f64), comptime axis: usize, reader: *World.Reader) !bool {
+    /// Pushes the body, which was clear before it moved `moved` along `axis`, out of the solid blocks it moved into.
+    /// Only the slab its leading face swept can hold them, so a large box reads that slab instead of its volume.
+    fn pushOut(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: *@Vector(3, f64), comptime axis: usize, moved: f64, reader: *World.Reader) !bool {
+        const face = if (moved > 0) self.highCorner(pos.*)[axis] else self.lowCorner(pos.*)[axis];
+        const slab: [2]i64 = .{
+            @as(i64, @intFromFloat(@floor(@min(face, face - moved)))) - 1,
+            @as(i64, @intFromFloat(@floor(@max(face, face - moved)))) + 1,
+        };
         var pushed = false;
         var iteration: u32 = 0;
         while (iteration < max_resolve_iterations) : (iteration += 1) {
-            const push = try self.deepestPushOnAxis(io, allocator, pos.*, axis, reader);
+            const push = try self.deepestPushOnAxis(io, allocator, pos.*, axis, slab, reader);
             if (push == 0) break;
             pushed = true;
             pos.*[axis] += push;
@@ -195,20 +201,27 @@ pub const Mover = struct {
 
         var landing = raised;
         landing[1] -= self.step_height + skin;
-        if (!try self.pushOut(io, allocator, &landing, 1, reader)) return false;
+        if (!try self.pushOut(io, allocator, &landing, 1, -(self.step_height + skin), reader)) return false;
         if (landing[1] <= pos[1]) return false;
         self.climb_target_y = landing[1];
         return true;
     }
 
     /// A wall beside the feet is not ground: only a collidable block within the probe depth counts.
+    /// Only the bottom slab can hold one, so a large box reads that slab instead of its volume.
     pub fn isSupported(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), reader: *World.Reader) !bool {
         const probe = pos - @Vector(3, f64){ 0, ground_probe, 0 };
-        return self.collides(io, allocator, probe, reader);
+        const low = self.lowCorner(pos)[1];
+        const slab: [2]i64 = .{ @as(i64, @intFromFloat(@floor(low - ground_probe))) - 1, @as(i64, @intFromFloat(@floor(low))) + 1 };
+        return self.solidIn(io, allocator, probe, self.slabCells(probe, 1, slab), reader);
     }
 
     pub fn collides(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), reader: *World.Reader) !bool {
-        var cells = self.overlappingCells(pos);
+        return self.solidIn(io, allocator, pos, self.overlappingCells(pos), reader);
+    }
+
+    fn solidIn(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), cells_in: CellIter, reader: *World.Reader) !bool {
+        var cells = cells_in;
         while (cells.next()) |block_pos| {
             if (self.blockOverlap(block_pos, pos) == null) continue;
             const block = try reader.getBlock(io, allocator, block_pos, World.standard_level);
@@ -268,9 +281,10 @@ pub const Mover = struct {
         return .{ .fluid_fraction = @min(fluid_volume / body_volume, 1), .fluid = sums };
     }
 
-    fn deepestPushOnAxis(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), comptime axis: usize, reader: *World.Reader) !f64 {
+    /// The deepest push along `axis` out of a solid block overlapping the body within cells `slab` on that axis.
+    fn deepestPushOnAxis(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), comptime axis: usize, slab: [2]i64, reader: *World.Reader) !f64 {
         var best: f64 = 0;
-        var cells = self.overlappingCells(pos);
+        var cells = self.slabCells(pos, axis, slab);
         while (cells.next()) |block_pos| {
             const push = self.pushForBlockOnAxis(block_pos, pos, axis);
             if (@abs(push) <= @abs(best)) continue;
@@ -313,6 +327,15 @@ pub const Mover = struct {
         // The first `next` advances before yielding, so start one step behind.
         return .{ .lo = first, .hi = last, .at = first - @Vector(3, i64){ 0, 0, 1 } };
     }
+
+    /// `overlappingCells` limited to cells `slab` on `axis`.
+    fn slabCells(self: *const @This(), pos: @Vector(3, f64), comptime axis: usize, slab: [2]i64) CellIter {
+        var cells = self.overlappingCells(pos);
+        cells.lo[axis] = @max(cells.lo[axis], slab[0]);
+        cells.hi[axis] = @min(cells.hi[axis], slab[1]);
+        cells.at = cells.lo - @Vector(3, i64){ 0, 0, 1 };
+        return cells;
+    }
 };
 
 fn testMover(width: f64, height: f64) Mover {
@@ -333,7 +356,7 @@ fn BandSource(comptime below: World.Block, comptime band: World.Block, comptime 
         fn getBlocks(_: World.ChunkSource, _: std.Io, _: std.mem.Allocator, _: *World, blocks: *Chunk.Encoding, chunk_pos: World.ChunkPos, grid_buffer: *align(Chunk.Encoding.GridAlignment) [World.ChunkSize][World.ChunkSize][World.ChunkSize]World.Block) error{ Unrecoverable, OutOfMemory, Canceled }!?World.ChunkSource.GetBlocksMetadata {
             if (chunk_pos.position[1] != 0) {
                 blocks.* = .{ .uniform = if (chunk_pos.position[1] < 0) below else .air };
-                return .{ .from_disk = false, .structures = false };
+                return .{ .structures = false };
             }
             const base_x: i64 = @as(i64, chunk_pos.position[0]) * World.ChunkSize;
             for (grid_buffer, 0..) |*plane, x| {
@@ -343,7 +366,7 @@ fn BandSource(comptime below: World.Block, comptime band: World.Block, comptime 
                 }
             }
             blocks.* = .{ .grid = grid_buffer };
-            return .{ .from_disk = false, .structures = false };
+            return .{ .structures = false };
         }
     };
 }
@@ -358,6 +381,15 @@ fn setTestSource(world: *World, get_blocks: anytype) void {
         .getTerrainHeight = null,
         .deinit = null,
     }, null, null, null };
+}
+
+// A thin mover that substeps by `max_substep_size` tunnels through one-block walls.
+test "Mover substep follows the smallest extent" {
+    const small = testMover(0.2, 0.2);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), small.maxSubstep(), 1e-9);
+
+    const big = testMover(4, 16);
+    try std.testing.expectApproxEqAbs(Mover.max_substep_size, big.maxSubstep(), 1e-9);
 }
 
 test "Mover push direction and overlap" {

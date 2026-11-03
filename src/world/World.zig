@@ -88,8 +88,8 @@ pub const ChunkPos = struct {
     }
 };
 
-/// Per-world settings. Spawning stays in EntityRegistry.SpawnConfig: spawning is
-/// entity-domain, so this file must not depend on the entity layer.
+/// Per-world settings. The spawn lives in `WorldSpawn`, outside `world/`, because it
+/// depends on the entity layer and this file must not.
 pub const WorldConfig = struct {};
 
 /// Hard ceiling for LOD propagation. Propagation also stops when a level
@@ -98,7 +98,6 @@ const max_propagate_level = 24;
 
 pub const ChunkSource = struct {
     pub const GetBlocksMetadata = struct {
-        from_disk: bool,
         structures: bool,
     };
 
@@ -410,7 +409,7 @@ pub const Editor = struct {
         struct {
             grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment),
             /// The chunk's faces the flush changed, which its task writes.
-            sides_changed: [6]bool = undefined,
+            sides_changed: std.EnumSet(Chunk.Encoding.FaceRotation) = undefined,
         },
         HashContext,
         80,
@@ -511,17 +510,17 @@ pub const Editor = struct {
             // Each task writes only its own entry's `sides_changed`.
             var it = self.edit_buffer.iterator();
             while (it.next()) |diff_chunk| {
-                const encoding: Chunk.Encoding = .fromBlocks(&diff_chunk.value_ptr.grid);
-                group.async(io, editChunk, .{ self, io, allocator, diff_chunk.key_ptr.*, encoding, &diff_chunk.value_ptr.sides_changed, &err_store });
+                group.async(io, editChunk, .{ self, io, allocator, diff_chunk.key_ptr.*, &diff_chunk.value_ptr.grid, &diff_chunk.value_ptr.sides_changed, &err_store });
             }
             try awaitTasks(&group, io, &err_store);
 
             it = self.edit_buffer.iterator();
             while (it.next()) |diff_chunk| {
-                for (diff_chunk.value_ptr.sides_changed, std.enums.values(Chunk.Encoding.FaceRotation)) |changed, rotation| {
+                var sides = diff_chunk.value_ptr.sides_changed.iterator();
+                while (sides.next()) |rotation| {
                     const neighbor = diff_chunk.key_ptr.offset(rotation);
                     // An edited neighbor gets its own remesh callback, so skip the duplicate.
-                    if (changed and !self.edit_buffer.contains(neighbor)) try remesh_neighbors.put(neighbor, {});
+                    if (!self.edit_buffer.contains(neighbor)) try remesh_neighbors.put(neighbor, {});
                 }
             }
         }
@@ -605,23 +604,24 @@ pub const Editor = struct {
         return changed_parent;
     }
 
-    fn mergeChunk(world: *World, io: std.Io, chunk_pos: ChunkPos, chunk: *Chunk, merge: Chunk.Encoding) ![6]bool {
+    /// Returns the chunk's faces that hold a changed cell, if the edit callback tracks them.
+    fn mergeChunk(world: *World, io: std.Io, chunk_pos: ChunkPos, chunk: *Chunk, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block) !std.EnumSet(Chunk.Encoding.FaceRotation) {
         var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
-        var sides_changed: [6]bool = @splat(false);
 
         const zone_lock = tracy.Zone.begin(.{ .src = @src(), .name = "mergeChunk_lock_exclusive" });
         defer zone_lock.end();
-        try chunk.lockExclusive(io);
-        defer chunk.unlockExclusive(io);
+        try chunk.encoding_lock.lock(io);
+        defer chunk.encoding_lock.unlock(io);
 
-        const track_face_changes = if (world.edit_callback) |cb| cb.on_neighbor_face_change else false;
-        const old_sides = if (track_face_changes) chunk.encoding.extractAllFaces() else null;
         const was_grid = chunk.encoding == .grid;
-        // A uniform chunk that merges into a grid borrows `grid_buffer`. Restore
-        // this if no grid slot is free, or the chunk keeps a dead pointer.
+        // A uniform chunk that merges into a grid borrows `grid_buffer`. Restore this if
+        // nothing changed or no grid slot is free, or the chunk keeps a dead pointer.
         const old_encoding = chunk.encoding;
 
-        chunk.encoding.merge(merge, &grid_buffer);
+        const changes = chunk.encoding.mergeGridChanges(merge_grid, &grid_buffer) orelse {
+            chunk.encoding = old_encoding;
+            return .empty;
+        };
 
         if (was_grid and chunk.encoding != .grid) world.freeGrid(io, chunk_pos);
         if (!was_grid and chunk.encoding == .grid) {
@@ -638,14 +638,9 @@ pub const Editor = struct {
             };
             fillGrid(chunk, grid_slot.?);
         }
-
-        if (old_sides) |os| {
-            inline for (std.enums.values(Chunk.Encoding.FaceRotation), os) |side, old| {
-                const new = chunk.encoding.extractFace(side);
-                sides_changed[@backingInt(side)] = !std.meta.eql(new, old);
-            }
-        }
-        return sides_changed;
+        chunk.modified.store(true, .seq_cst);
+        const track_face_changes = if (world.edit_callback) |cb| cb.on_neighbor_face_change else false;
+        return if (track_face_changes) changes else .empty;
     }
 
     fn runEditCallback(
@@ -663,8 +658,8 @@ pub const Editor = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         chunk_pos: ChunkPos,
-        encoding: Chunk.Encoding,
-        sides_changed: *[6]bool,
+        merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block,
+        sides_changed: *std.EnumSet(Chunk.Encoding.FaceRotation),
         err_store: *ErrorStore,
     ) std.Io.Cancelable!void {
         const zone = tracy.Zone.begin(.{ .src = @src() });
@@ -673,7 +668,7 @@ pub const Editor = struct {
         const chunk = self.world.loadChunk(io, allocator, chunk_pos, false) catch |err| return storeTaskError(err_store, err);
         defer chunk.release();
 
-        sides_changed.* = mergeChunk(self.world, io, chunk_pos, chunk, encoding) catch |err| return storeTaskError(err_store, err);
+        sides_changed.* = mergeChunk(self.world, io, chunk_pos, chunk, merge_grid) catch |err| return storeTaskError(err_store, err);
     }
 
     /// Propagates the edited chunks to their parents. Siblings that share one

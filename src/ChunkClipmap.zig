@@ -31,20 +31,23 @@ pub const Level = struct {
 pub const State = packed struct(u16) {
     /// One bit per child (`childBit`), set while that child is active or fully covered.
     covered_children: u8 = 0,
-    /// The renderer holds this chunk's mesh, or the chunk has no faces.
-    active: bool = false,
-    /// The chunk is in the streamer's lingering list.
-    lingering: bool = false,
-    /// An edit meshed this chunk while it was not active, so the renderer may hold a mesh the flags above do not account for.
-    edited: bool = false,
-    _padding: u5 = 0,
+    mesh: Mesh = .none,
+    _padding: u6 = 0,
+
+    pub const Mesh = enum(u2) {
+        none,
+        /// An edit meshed this chunk while it was not active, so the renderer may hold a mesh without structures.
+        edited,
+        /// The renderer holds this chunk's mesh, or the chunk has no faces.
+        active,
+    };
 
     pub fn allCoveredChildren(state: State) bool {
         return state.covered_children == std.math.maxInt(u8);
     }
 
     pub fn isCovering(state: State) bool {
-        return state.active or state.allCoveredChildren();
+        return state.mesh == .active or state.allCoveredChildren();
     }
 };
 

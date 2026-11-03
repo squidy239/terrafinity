@@ -40,27 +40,35 @@ pub const Encoding = union(enum(u1)) {
     }
 
     pub fn mergeGrid(blocks: *Encoding, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block, grid_buffer: *align(GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) void {
-        toGrid(blocks, grid_buffer);
-        const volume = ChunkSize * ChunkSize * ChunkSize;
-        selectBlocks(Block.Tag, volume, @ptrCast(blocks.grid), @ptrCast(merge_grid));
-        if (getUniform(blocks.grid)) |block| blocks.* = .{ .uniform = block };
+        _ = mergeGridChanges(blocks, merge_grid, grid_buffer);
     }
 
-    // Workaround for https://codeberg.org/ziglang/zig/issues/35254
-    fn selectBlocks(comptime T: type, comptime len: usize, flat_array: *[len]T, flat_merge_array: *const [len]T) void {
-        const null_tag = comptime @backingInt(Block.null);
-        var i: usize = 0;
-        if (comptime std.simd.suggestVectorLength(T)) |vlen| {
-            const VT = @Vector(vlen, T);
-            while (i + vlen <= len) : (i += vlen) {
-                const a: VT = flat_array[i..][0..vlen].*;
-                const b: VT = flat_merge_array[i..][0..vlen].*;
-                flat_array[i..][0..vlen].* = @select(T, b == @as(VT, @splat(null_tag)), a, b);
+    /// Merges like `mergeGrid` and returns the faces holding a changed cell, or null if no cell changed.
+    pub fn mergeGridChanges(blocks: *Encoding, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block, grid_buffer: *align(GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) ?std.EnumSet(FaceRotation) {
+        toGrid(blocks, grid_buffer);
+        const changes = selectBlocks(@ptrCast(blocks.grid), @ptrCast(merge_grid));
+        if (getUniform(blocks.grid)) |block| blocks.* = .{ .uniform = block };
+        return changes;
+    }
+
+    // Selects one row at a time: one @select over the whole grid hangs LLVM (https://codeberg.org/ziglang/zig/issues/35254).
+    fn selectBlocks(grid: *[ChunkSize][ChunkSize][ChunkSize]Block.Tag, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block.Tag) ?std.EnumSet(FaceRotation) {
+        const Row = @Vector(ChunkSize, Block.Tag);
+        const null_row: Row = @splat(@backingInt(Block.null));
+        var faces: std.EnumSet(FaceRotation) = .empty;
+        var any_changed = false;
+        for (grid, merge_grid, 0..) |*plane, *merge_plane, x| {
+            for (plane, merge_plane, 0..) |*row, merge_row, y| {
+                const old: Row = row.*;
+                const new: Row = merge_row;
+                row.* = @select(Block.Tag, new == null_row, old, new);
+                const changed = (new != null_row) & (new != old);
+                if (!@reduce(.Or, changed)) continue;
+                any_changed = true;
+                faces.setUnion(.init(.{ .xminus = x == 0, .xplus = x == ChunkSize - 1, .yminus = y == 0, .yplus = y == ChunkSize - 1, .zminus = changed[0], .zplus = changed[ChunkSize - 1] }));
             }
         }
-        for (flat_merge_array[i..], flat_array[i..]) |src, *dest| {
-            if (src != null_tag) dest.* = src;
-        }
+        return if (any_changed) faces else null;
     }
 
     pub fn toGrid(blocks: *Encoding, grid_buffer: *align(GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) void {
@@ -123,14 +131,6 @@ pub const Encoding = union(enum(u1)) {
             },
             .uniform => |block| return .{ .uniform = block },
         }
-    }
-
-    pub fn extractAllFaces(self: Encoding) [6]Face {
-        var result: [6]Face = undefined;
-        inline for (std.enums.values(FaceRotation)) |side| {
-            result[@backingInt(side)] = self.extractFace(side);
-        }
-        return result;
     }
 
     pub const Face = union(enum) {
@@ -296,15 +296,6 @@ pub fn release(self: *@This()) void {
     _ = self.ref_count.fetchSub(1, .seq_cst);
 }
 
-pub fn lockExclusive(self: *@This(), io: std.Io) !void {
-    try self.encoding_lock.lock(io);
-}
-
-pub fn unlockExclusive(self: *@This(), io: std.Io) void {
-    self.modified.store(true, .seq_cst);
-    self.encoding_lock.unlock(io);
-}
-
 pub fn lockShared(self: *@This(), io: std.Io) !void {
     try self.encoding_lock.lockShared(io);
 }
@@ -341,6 +332,16 @@ test "getUniform" {
     var diff_interior: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.stone)));
     diff_interior[ChunkSize / 2][ChunkSize / 2][ChunkSize / 2] = .air;
     try testing.expectEqual(@as(?Block, null), getUniform(&diff_interior));
+}
+
+test "mergeGridChanges reports only the faces of changed cells" {
+    var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Encoding.GridAlignment) = undefined;
+    var blocks: Encoding = .{ .uniform = .stone };
+    var edit: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.null)));
+    edit[0][5][ChunkSize - 1] = .stone;
+    try std.testing.expectEqual(null, blocks.mergeGridChanges(&edit, &grid_buffer));
+    edit[0][5][ChunkSize - 1] = .air;
+    try std.testing.expectEqual(std.EnumSet(Encoding.FaceRotation).init(.{ .xminus = true, .zplus = true }), blocks.mergeGridChanges(&edit, &grid_buffer).?);
 }
 
 test {

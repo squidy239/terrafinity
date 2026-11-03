@@ -35,7 +35,7 @@ pub fn MultilinearInterpolator(
 
         points: Points,
 
-        /// A caller with a flat array of control points passes `@bitCast(flat)`.
+        /// A caller with a flat array of control points passes `std.mem.bytesAsValue(Points, std.mem.asBytes(&flat)).*`.
         pub fn init(points: Points) Self {
             return .{ .points = points };
         }

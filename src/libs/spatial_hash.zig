@@ -1,20 +1,15 @@
 const std = @import("std");
 const ConcurrentHashMap = @import("ConcurrentHashMap.zig").ConcurrentHashMap;
 
-/// Exact hierarchical spatial hash over AABBs (a hash-mapped linear octree).
+/// Exact hierarchical spatial hash over AABBs (a hash-mapped linear octree): each box sits at its home level
+/// `ceil(log2(extent))` in the cell holding its minimum corner, with one replica per coarser ancestor cell. A query
+/// scans its own level and each occupied coarser level, so empty space costs hash lookups, never cell enumeration
+/// (updates cost O(levels) hash ops; a query visits at most 64 cells per level, so clustering inside one cell
+/// degrades that cell linearly).
 ///
-/// Each box is stored at its home level `ceil(log2(extent))` in the cell
-/// containing its minimum corner, plus one replica in every coarser ancestor
-/// cell. A query scans its own level and each occupied coarser level, so
-/// empty space costs hash lookups, never cell enumeration. Updates cost
-/// O(levels) hash ops; queries visit at most 64 cells per involved level.
-/// Clustering inside one cell degrades that cell linearly.
-///
-/// Updates hold one bucket lock at a time: linearizable per cell, not atomic
-/// across cells, so queries may observe a move mid-update. Concurrent
-/// mutations of the SAME id are unsound; partition mutations by id across
-/// threads. A failed `upsert` leaves the id absent (retry heals the map);
-/// `move` shares that contract.
+/// Updates hold one bucket lock at a time: linearizable per cell, not atomic across cells, so a query may observe a
+/// move mid-update. Concurrent mutations of the same id are unsound, so partition mutations by id. A failed `upsert`
+/// leaves the id absent (retry heals the map), and `move` shares that contract.
 pub fn SpatialHash(comptime bucket_amount: u32) type {
     return struct {
         const Map = @This();

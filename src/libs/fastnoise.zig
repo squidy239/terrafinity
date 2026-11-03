@@ -1091,9 +1091,8 @@ pub fn Noise(comptime Float: type) type {
                 seed_xy[ix][iy] = seed_v ^ xps[ix] ^ yps[iy];
             };
 
-            // Stream the interpolation one z-plane at a time instead of
-            // materializing the full 4x4x4 grid (64 vector registers would
-            // spill at N=8); the evaluation order x -> y -> z is unchanged.
+            // Stream the interpolation one z-plane at a time instead of materializing the full
+            // 4x4x4 grid (64 vector registers would spill at N=8); the evaluation order x -> y -> z is unchanged.
             var z_rows: [4]FloatV = undefined;
             inline for (0..4) |iz| {
                 var y_rows: [4]FloatV = undefined;
@@ -1270,8 +1269,8 @@ pub fn Noise(comptime Float: type) type {
             const k_unskew2: FloatV = splat(FloatV, -g2);
             const k_falloff_radius_sq: FloatV = splat(FloatV, 2.0 / 3.0);
             const k_1_plus_2u: FloatV = splat(FloatV, 1 - 2 * g2);
-            // Constant-offset select arms: k_g2_minus_1 = -(1 - g2) = -(k_unskew2 + 1),
-            // k_2g2_minus_1 = -(1 - 2 * g2) = -k_1_plus_2u, k_2g2 = -k_2u (exact negations).
+            // Constant-offset select arms, exact negations: k_g2_minus_1 = -(k_unskew2 + 1),
+            // k_2g2_minus_1 = -k_1_plus_2u, k_2g2 = -k_2u.
             const k_g2_minus_1: FloatV = splat(FloatV, g2 - 1.0);
             const k_2g2_minus_1: FloatV = splat(FloatV, 2 * g2 - 1);
             const k_2g2: FloatV = splat(FloatV, 2 * g2);
@@ -1502,11 +1501,9 @@ pub fn Noise(comptime Float: type) type {
             @setFloatMode(.optimized);
             const IntV = @Vector(N, i32);
             const FloatV = @Vector(N, Float);
-            // The random offset is derived from two 11-bit hash fields and
-            // normalized to the jitter radius, avoiding a table gather.  The
-            // primed coordinates and the lattice-origin subtraction are
-            // hoisted by the caller (integer multiply distributes exactly, so
-            // the hash is bit-identical).
+            // The random offset comes from two 11-bit hash fields normalized to the jitter radius,
+            // avoiding a table gather; the caller hoists the primed coordinates, and integer multiply
+            // distributes exactly, so the hash is bit-identical.
             const hash = hash2DVecPrimed(N, seed, xi_primed, yi_primed);
             const hash_u: @Vector(N, u32) = @bitCast(hash);
             const xd: FloatV = floatFromInt(FloatV, @as(IntV, @bitCast(hash_u & splat(@Vector(N, u32), 0x7ff)))) - splat(FloatV, 1023.5);
@@ -1523,11 +1520,8 @@ pub fn Noise(comptime Float: type) type {
             @setFloatMode(.optimized);
             const IntV = @Vector(N, i32);
             const FloatV = @Vector(N, Float);
-            // The random offset is derived from three 10-bit hash fields and
-            // normalized to the jitter radius, avoiding a table gather.  The
-            // primed coordinates and the lattice-origin subtraction are
-            // hoisted by the caller (integer multiply distributes exactly, so
-            // the hash is bit-identical).
+            // The random offset comes from three 10-bit hash fields normalized to the jitter radius,
+            // avoiding a table gather; the caller hoists the primed coordinates, so the hash is bit-identical.
             const hash = hash3DVec(N, seed, xi_primed, yi_primed, zi_primed);
             const hash_u: @Vector(N, u32) = @bitCast(hash);
             const xd: FloatV = floatFromInt(FloatV, @as(IntV, @bitCast(hash_u & splat(@Vector(N, u32), 0x3ff)))) - splat(FloatV, 511.5);
@@ -1544,10 +1538,8 @@ pub fn Noise(comptime Float: type) type {
 
         inline fn updateCellular(comptime N: usize, dist0: *@Vector(N, Float), dist1: *@Vector(N, Float), closest_hash: *@Vector(N, i32), hash: @Vector(N, i32), new_dist: @Vector(N, Float), track_hash: bool, track_dist1: bool) void {
             @setFloatMode(.optimized);
-            // The return type is invariant for the whole fill, so these branches
-            // are perfectly predicted; they skip vector work that is dead for
-            // the active return type (closest_hash is only read by .cell_value,
-            // dist1 only by the .distance2* family).
+            // The return type is invariant for a fill, so these branches predict perfectly and skip
+            // vector work dead for it (`closest_hash` only for .cell_value, `dist1` only for .distance2*).
             if (track_dist1) dist1.* = @max(@min(dist1.*, new_dist), dist0.*);
             if (track_hash) {
                 const mask = new_dist < dist0.*;
@@ -1609,10 +1601,8 @@ pub fn Noise(comptime Float: type) type {
             var dist1: FloatV = @splat(std.math.floatMax(Float));
             var closest_hash: IntV = @splat(0);
 
-            // Per-chunk cell arithmetic shared by all neighbors: the primed
-            // lattice coordinates and the lattice-origin offset are hoisted
-            // out of the cell loop (integer multiply distributes exactly, the
-            // float reassociation is within 1 ULP).
+            // Hoists the primed lattice coordinates and the origin offset out of the cell loop:
+            // integer multiply distributes exactly, and the float reassociation stays within 1 ULP.
             var r_primed: [dim]IntV = undefined;
             var r_minus_p: [dim]FloatV = undefined;
             inline for (&r_primed, &r_minus_p, p, primes[0..dim]) |*primed, *offset, coord, prime| {
@@ -1691,13 +1681,10 @@ pub fn Noise(comptime Float: type) type {
             };
         }
 
-        // The even/odd octave chain shared by the unweighted fbm/ridged/
-        // ping-pong paths. Interleaving even and odd octaves halves the serial
-        // sum/amp latency and overlaps the two noise evaluations; `fractal` is
-        // comptime so the per-octave transform, tail sum form, and final
-        // combine fold to the same codegen as the hand-written copies.
-        // Ridged factors (1 - 2*n_i)*amp_i across octaves:
-        // sum(amp_i) - 2*sum(n_i*amp_i) = 1.0 - 2*(sum0 + sum1).
+        // The even/odd octave chain shared by the unweighted fbm/ridged/ping-pong paths:
+        // interleaving even and odd octaves halves the serial sum/amp latency, and comptime
+        // `fractal` folds the per-octave transform to the hand-written codegen.
+        // Ridged factors (1 - 2*n_i)*amp_i sum to 1.0 - 2*(sum0 + sum1).
         fn fractalEvenOdd(comptime N: usize, comptime dim: usize, comptime noise: NoiseType, comptime fractal: FractalType, state: *const State, seed: i32, bounding: Float, p_start: [dim]@Vector(N, Float)) @Vector(N, Float) {
             @setFloatMode(.optimized);
             // An empty chain sums to zero, not to the ridged/ping-pong offset.
@@ -1747,10 +1734,8 @@ pub fn Noise(comptime Float: type) type {
             };
         }
 
-        // The weighted_strength != 0 path shared by the fbm/ridged/ping-pong
-        // fractal types. `fractal` is comptime so the per-octave transform, the
-        // sum combine, and the amplitude weighting fold to the same codegen as
-        // the hand-written copies.
+        // Weighted fbm/ridged/ping-pong path: `fractal` is comptime, so each per-octave
+        // transform and the amplitude weighting fold to the hand-written codegen.
         fn fractalWeighted(comptime N: usize, comptime dim: usize, comptime noise: NoiseType, comptime fractal: FractalType, state: *const State, seed: i32, bounding: Float, p_start: [dim]@Vector(N, Float)) @Vector(N, Float) {
             @setFloatMode(.optimized);
             const FloatV = @Vector(N, Float);
@@ -1783,9 +1768,8 @@ pub fn Noise(comptime Float: type) type {
             return sum;
         }
 
-        // Unweighted/weighted octave chains shared by the fbm/ridged/
-        // ping-pong fractal types. `fractal` is comptime so each
-        // instantiation folds to the same codegen as the former per-type wrappers.
+        // Unweighted/weighted octave chains shared by the fbm/ridged/ping-pong types;
+        // comptime `fractal` folds each instantiation to the former per-type codegen.
         fn genFractal(comptime N: usize, comptime dim: usize, comptime noise: NoiseType, comptime fractal: FractalType, state: *const State, seed: i32, bounding: Float, p: [dim]@Vector(N, Float)) @Vector(N, Float) {
             @setFloatMode(.optimized);
             if (state.weighted_strength == 0) return fractalEvenOdd(N, dim, noise, fractal, state, seed, bounding, p);
@@ -1910,10 +1894,8 @@ pub fn Noise(comptime Float: type) type {
             const x1p = x0p +% splat(IntV, prime_x);
             const y1p = y0p +% splat(IntV, prime_y);
 
-            // All four corners share the (seed ^ xp) and ((seed+1293373) ^ xp)
-            // prefixes; XOR is associative/commutative, so hoisting them and
-            // feeding randomUnit2DFromHashes directly is bit-exact and saves
-            // four (seed ^ xp) XORs plus two splats per warp.
+            // All four corners share the (seed ^ xp) and ((seed+1293373) ^ xp) prefixes; hoisting
+            // them is bit-exact (XOR is associative) and saves four XORs plus two splats per warp.
             const seed_v: IntV = @splat(seed);
             const seed2_v: IntV = @splat(seed +% 1293373);
             const mult_v: IntV = splat(IntV, hash_multiplier);
@@ -1956,9 +1938,8 @@ pub fn Noise(comptime Float: type) type {
             const y1 = y0 +% prime_y;
             const z1 = z0 +% prime_z;
 
-            // All 8 corner hashes share the (seed ^ x ^ y) prefix; XOR is
-            // associative/commutative, so hoisting the prefixes is bit-exact
-            // and turns each hash into one XOR + one multiply.
+            // All 8 corner hashes share the (seed ^ x ^ y) prefix; hoisting it is bit-exact
+            // (XOR is associative) and turns each hash into one XOR plus one multiply.
             const seed_x0 = seed ^ x0;
             const seed_x1 = seed ^ x1;
             const seed_x0_y0 = seed_x0 ^ y0;
@@ -2083,10 +2064,8 @@ pub fn Noise(comptime Float: type) type {
             var y_n_sign = @as(i32, @trunc(-y0 - 1.0)) | 1;
             var z_n_sign = @as(i32, @trunc(-z0 - 1.0)) | 1;
 
-            // The ±1 sign is tracked as a float too; negating ±1.0 is exact,
-            // so one int->float conversion per axis serves both the corner-2
-            // offsets and the loop-bottom x0/y0/z0 updates (the bottom would
-            // otherwise re-convert the same, not-yet-negated sign).
+            // The ±1 sign is also tracked as a float; negating ±1.0 is exact, so one conversion per
+            // axis serves both the corner-2 offsets and the loop-bottom x0/y0/z0 updates.
             var x_n_sign_f: Float = @floatFromInt(x_n_sign);
             var y_n_sign_f: Float = @floatFromInt(y_n_sign);
             var z_n_sign_f: Float = @floatFromInt(z_n_sign);

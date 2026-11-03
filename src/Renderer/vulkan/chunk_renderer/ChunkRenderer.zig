@@ -4,6 +4,7 @@ const tracy = @import("tracy");
 const vk = @import("vulkan");
 const DeviceProxy = vk.DeviceProxy;
 
+const BackgroundTask = @import("../../../libs/background_task.zig").BackgroundTask;
 const ConcurrentHashMap = @import("../../../libs/ConcurrentHashMap.zig").ConcurrentHashMap;
 const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
 const Chunk = @import("../../../world/Chunk.zig");
@@ -50,7 +51,7 @@ const SubmissionBatch = struct {
     count: usize = 0,
     mutex: std.Io.Mutex = .init,
 
-    /// One mesh replacement. A clear has no upload. An upload always owns a pool and command buffer.
+    /// One mesh replacement: a clear has no upload, and an upload always owns a pool and command buffer.
     const Entry = struct {
         chunk_pos: ChunkPos,
         upload: ?Upload,
@@ -181,8 +182,7 @@ take_skips: u8 = 0,
 /// Frame-thread-only: the whole-block world point static instance origins count from (`gpu.Eye`). `rebase` keeps it
 /// within `rebase_distance` of the camera.
 anchor: Vec3d = @splat(0),
-drain_is_running: std.atomic.Value(bool) = .init(false),
-drain_future: ?std.Io.Future(@typeInfo(@TypeOf(drainOnce)).@"fn".return_type.?) = null,
+drain_task: BackgroundTask(drainOnce) = .{},
 /// Loads the texture pack and block materials, then builds the shared layout and compute pipelines.
 pub fn init(
     self: *ChunkRenderer,
@@ -242,13 +242,7 @@ pub fn init(
 /// Cancels and awaits the background drain. Does nothing when none runs. Teardown calls it before
 /// waiting for device idle, since the drain submits on the transfer queue.
 pub fn stopDrain(self: *ChunkRenderer, io: std.Io) void {
-    if (self.drain_future) |*future| {
-        // Cancel waits for the drain and reports its final result. `error.Canceled` means it stopped.
-        _ = future.cancel(io) catch |err| {
-            if (err != error.Canceled) std.log.err("ChunkRenderer: background drain failed during teardown: {any}", .{err});
-        };
-    }
-    self.drain_future = null;
+    self.drain_task.cancel(io);
 }
 
 /// Frees every pending, retired, and shown resource, then the pipelines and loaded assets.
@@ -849,24 +843,16 @@ pub fn flushPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
 fn drainOnce(self: *ChunkRenderer, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "drainOnce" });
     defer zone.end();
-    defer self.drain_is_running.store(false, .seq_cst);
 
     try self.processPendingUploads(io);
     try self.processRetired(io);
 }
 
-/// Reaps the finished drain pass and dispatches the next. The frame never waits on a
+/// Reaps the finished drain pass, returning its error, and dispatches the next. The frame never waits on a
 /// running pass.
 pub fn restartDrain(self: *ChunkRenderer, io: std.Io) !void {
-    if (self.drain_is_running.load(.seq_cst)) return;
-    if (self.drain_future) |*future| future.await(io) catch |err| {
-        // Drop the poisoned future so one transient drain error cannot wedge every later frame.
-        self.drain_future = null;
-        return err;
-    };
-
-    self.drain_is_running.store(true, .seq_cst);
-    self.drain_future = io.concurrent(drainOnce, .{ self, io }) catch io.async(drainOnce, .{ self, io });
+    if (self.drain_task.is_running.load(.seq_cst)) return;
+    try self.drain_task.start(io, .{ self, io });
 }
 
 /// Retires GPU resources once the graphics timeline passes their recorded frame.
@@ -933,10 +919,9 @@ fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
     self.pipelines.voxelize = try self.createComputePipeline(voxelize_spv);
 }
 
-/// Keeps the posed `objects` inside the camera-relative view `projview` for this frame and gives each of their bricks
-/// a scene slot, then grows the voxel pools that frame slot `frame_idx`'s last submission overflowed and reserves
-/// their batches, which needs the kept bricks. Call it on the frame thread before recording, like `publishPending`,
-/// after the wait on that slot's fence.
+/// Keeps the posed `objects` inside the camera-relative view `projview` and gives their bricks scene slots, then grows
+/// the voxel pools that frame slot `frame_idx`'s last submission overflowed and reserves their batches. Call it on the
+/// frame thread before recording, like `publishPending`, after the wait on that slot's fence.
 pub fn prepareVoxelObjects(self: *ChunkRenderer, objects: []const VoxelObject, projview: @Vector(16, f32), view_pos: Vec3d, frame_idx: u32) !void {
     try self.voxel_objects.cull(self.scene, objects, Frustum.extractFrustumPlanes(projview), view_pos);
     try self.voxel_objects.applyFeedback(self.scene, frame_idx);
@@ -1187,9 +1172,8 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
         .layout = self.pipelines.layout,
     });
 
-    // Build the depth-only shadow pipeline now that the shadow image exists; otherwise the first
-    // frame to schedule a shadow tile pays the full pipeline compile, a visible hitch. A no-op once
-    // the version matches.
+    // Build the depth-only shadow pipeline now that the shadow image exists; otherwise the first frame to
+    // schedule a shadow tile pays the full pipeline compile, a visible hitch. A no-op once the version matches.
     _ = self.ensureShadowPipeline();
 }
 

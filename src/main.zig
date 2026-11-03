@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
 
     try writeEmbeddedGenerators(io);
     var generators = try generator_loader.Registry.init(gpa, io, "generators");
-    defer generators.deinit(io);
+    defer generators.deinit();
 
     try wio.init(.{ .allocator = gpa, .io = io, .eventFn = wio.EventQueue.eventFn });
     defer wio.deinit();

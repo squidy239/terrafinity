@@ -93,14 +93,30 @@ pub fn clear(self: *@This()) !void {
     write.deleteRange(self.chunkdata_column.handle, start_key, &limit_key);
 
     var err_str: ?rocksdb.Data = null;
-    defer if (err_str) |s| s.deinit();
+    defer logError(err_str);
     try self.database.write(write, &err_str);
-    try self.database.flush(self.chunk_grid_column.handle, &err_str);
-    try self.database.flush(self.chunkdata_column.handle, &err_str);
+    if (self.flush()) |err| return err;
+}
+
+/// Flushes both chunk column families, attempting the second even when the first fails, and returns
+/// the first error. A failed flush owns its error string, so each attempt gets its own slot.
+fn flush(self: *@This()) ?anyerror {
+    var first: ?anyerror = null;
+    var grid_err: ?rocksdb.Data = null;
+    defer logError(grid_err);
+    self.database.flush(self.chunk_grid_column.handle, &grid_err) catch |err| {
+        first = err;
+    };
+    var data_err: ?rocksdb.Data = null;
+    defer logError(data_err);
+    self.database.flush(self.chunkdata_column.handle, &data_err) catch |err| {
+        first = first orelse err;
+    };
+    return first;
 }
 
 /// Saves a chunk to the database according to the configured save mode.
-pub fn saveChunk(self: *@This(), io: std.Io, chunk: *Chunk, chunk_pos: World.ChunkPos) !void {
+fn saveChunk(self: *@This(), io: std.Io, chunk: *Chunk, chunk_pos: World.ChunkPos) !void {
     const z = tracy.Zone.begin(.{ .src = @src() });
     defer z.end();
 
@@ -128,7 +144,7 @@ pub fn saveChunk(self: *@This(), io: std.Io, chunk: *Chunk, chunk_pos: World.Chu
     const data: ChunkData = .{
         .encoding = chunk.encoding,
         .structures_generated = chunk.structures_generated.load(.seq_cst),
-        .one_block = if (chunk.encoding == .uniform) chunk.encoding.uniform else undefined,
+        .one_block = if (chunk.encoding == .uniform) chunk.encoding.uniform else .null,
     };
     var write: rocksdb.WriteBatch = .init();
     defer write.deinit();
@@ -151,21 +167,23 @@ fn getBlocks(source: World.ChunkSource, _: std.Io, _: std.mem.Allocator, _: *Wor
     var err_str: ?rocksdb.Data = null;
     defer logError(err_str);
 
-    var data = try self.readChunkData(&key, &err_str) orelse return null;
-    if (!rowHasContent(data)) return null;
-    if (data.encoding == .uniform) return mergeUniformResult(blocks, data);
     // A concurrent save may change the encoding between the two reads, so retry once.
     // A grid that stays missing signals corruption.
-    const grid_bytes = try self.getRow(self.chunk_grid_column, &key, &err_str) orelse retry: {
-        data = try self.readChunkData(&key, &err_str) orelse return null;
+    for (0..2) |_| {
+        const data = try self.readChunkData(&key, &err_str) orelse return null;
         if (!rowHasContent(data)) return null;
-        if (data.encoding == .uniform) return mergeUniformResult(blocks, data);
-        break :retry try self.getRow(self.chunk_grid_column, &key, &err_str) orelse return error.Unrecoverable;
-    };
-    defer grid_bytes.deinit();
-    if (grid_bytes.data.len != @sizeOf([ChunkSize][ChunkSize][ChunkSize]World.Block)) return error.Unrecoverable;
-    blocks.mergeGrid(@ptrCast(@alignCast(grid_bytes.data)), grid_buffer);
-    return .{ .from_disk = true, .structures = data.structures_generated };
+        const metadata: World.ChunkSource.GetBlocksMetadata = .{ .structures = data.structures_generated };
+        if (data.encoding == .uniform) {
+            blocks.mergeUniform(data.one_block);
+            return metadata;
+        }
+        const grid_bytes = try self.getRow(self.chunk_grid_column, &key, &err_str) orelse continue;
+        defer grid_bytes.deinit();
+        if (grid_bytes.data.len != @sizeOf([ChunkSize][ChunkSize][ChunkSize]World.Block)) return error.Unrecoverable;
+        blocks.mergeGrid(@ptrCast(@alignCast(grid_bytes.data)), grid_buffer);
+        return metadata;
+    }
+    return error.Unrecoverable;
 }
 
 fn getRow(self: *@This(), column: rocksdb.ColumnFamily, key: *const ChunkKey, err_str: *?rocksdb.Data) error{Unrecoverable}!?rocksdb.Data {
@@ -190,12 +208,6 @@ fn logError(err_str: ?rocksdb.Data) void {
     message.deinit();
 }
 
-/// Merges a uniform row into `blocks`. Both `getBlocks` exits share it.
-fn mergeUniformResult(blocks: *Chunk.Encoding, data: ChunkData) World.ChunkSource.GetBlocksMetadata {
-    blocks.mergeUniform(data.one_block);
-    return .{ .from_disk = true, .structures = data.structures_generated };
-}
-
 /// A uniform row holds content only when it holds a real block. A null block
 /// means "no data": the caller must fall through to the generator, or the
 /// chunk stays empty forever.
@@ -205,12 +217,7 @@ fn rowHasContent(data: ChunkData) bool {
 
 fn deinitSource(source: World.ChunkSource, _: std.Io, _: std.mem.Allocator, _: *World) void {
     const self: *@This() = @ptrCast(@alignCast(source.data));
-    var es1: ?rocksdb.Data = null;
-    defer if (es1) |s| s.deinit();
-    self.database.flush(self.chunk_grid_column.handle, &es1) catch |err| std.log.warn("Flush failed: {any}", .{err});
-    var es2: ?rocksdb.Data = null;
-    defer if (es2) |s| s.deinit();
-    self.database.flush(self.chunkdata_column.handle, &es2) catch |err| std.log.warn("Flush failed: {any}", .{err});
+    if (self.flush()) |err| std.log.warn("Flush failed: {any}", .{err});
     self.database.deinit();
 }
 

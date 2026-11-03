@@ -3,18 +3,13 @@ const std = @import("std");
 const generator_api = @import("generators/generator_api.zig");
 const World = @import("World.zig");
 
-pub const ConfigTree = generator_api.ConfigTree;
+const ConfigTree = generator_api.ConfigTree;
 
 /// A loaded generator shared library and its resolved exports.
 pub const Generator = struct {
     lib: std.DynLib,
     info: generator_api.GeneratorInfo,
     api: *const generator_api.GeneratorApi,
-
-    pub fn deinit(self: *Generator) void {
-        self.lib.close();
-        self.* = undefined;
-    }
 
     /// Path of the file that holds this generator's config tree:
     /// `<lowercased name>_generator.zon` in the config directory.
@@ -99,7 +94,7 @@ pub const Registry = struct {
     /// each library that fails to load.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !Registry {
         var registry: Registry = .{ .allocator = allocator };
-        errdefer registry.deinit(io);
+        errdefer registry.deinit();
 
         var dir_handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return registry,
@@ -136,8 +131,8 @@ pub const Registry = struct {
         std.log.info("loaded generator {s} v{d}", .{ info.name, info.version });
     }
 
-    pub fn deinit(self: *Registry, _: std.Io) void {
-        for (self.generators.items) |*generator| generator.deinit();
+    pub fn deinit(self: *Registry) void {
+        for (self.generators.items) |*generator| generator.lib.close();
         self.generators.deinit(self.allocator);
         self.* = undefined;
     }

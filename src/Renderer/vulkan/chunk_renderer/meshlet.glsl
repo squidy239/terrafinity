@@ -169,9 +169,8 @@ uvec2 instanceWordsAddress(Instance instance) {
     return (instance.flags & instance_dynamic) != 0u ? uvec2(pc.globals.dynamic_faces) : uvec2(pc.globals.faces);
 }
 
-// The instance's block (0, 0, 0) center relative to the camera's whole block (gpu.Eye): exact in f32. A static
-// origin and eye.xyz both count from one whole-block anchor near the camera. Voxelize.comp writes dynamic origins
-// relative to the camera's whole block already.
+// The instance's block (0, 0, 0) center relative to the camera's whole block (`gpu.Eye`), exact in f32. Static origins
+// count from the anchor with `eye.xyz`, and voxelize.comp writes dynamic origins relative to the camera's whole block.
 vec3 instanceWholeOffset(Instance instance, View view) {
     return (instance.flags & instance_dynamic) != 0u ? instance.origin_scale.xyz : instance.origin_scale.xyz - view.eye.xyz;
 }

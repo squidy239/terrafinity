@@ -36,7 +36,6 @@ const uint none = 0xFFFFFFFFu;
 // Must equal gpu.voxel_no_texture and gpu.voxel_texture_clamp.
 const uint no_texture = 0xFFFFFFFFu;
 const uint texture_clamp = 1u;
-// Colors a colored meshlet holds, one palette word each.
 const uint meshlet_colors = voxel_palette_words;
 
 // Must equal gpu.VoxelPass.
@@ -394,7 +393,8 @@ void scanBins() {
 
 // Fill: parity-fills and paints one brick from its binned triangles, then stores its columns and parity bits. A
 // brick whose bins overflowed fails and draws nothing this frame. A brick whose page claim overflowed still
-// fills, so the bricks above it get its parity, and draws unpainted. Pages go in arbitrary workgroup order.
+// fills, so the bricks above it get its parity, and draws unpainted. A one-block palette claims no page, since
+// every voxel yields material 0 whether painted or not. Pages go in arbitrary workgroup order.
 void fillBrick(uint brick_index, VoxelParams object) {
     uint lane = gl_LocalInvocationIndex;
     uint count = frame.state.words[brick_index * state_words + state_count];
@@ -402,7 +402,8 @@ void fillBrick(uint brick_index, VoxelParams object) {
     if (lane == 0u) {
         s_failed = start + count > frame.bin_capacity ? 1u : 0u;
         s_page = none;
-        if (count != 0u && s_failed == 0u) {
+        // A one-block palette claims no page: no page leaves material 0, which is all such a palette has.
+        if (count != 0u && s_failed == 0u && object.palette_count != 1u) {
             uint page = atomicAdd(frame.demand.words[demand_pages], 1u);
             if (page < frame.page_capacity) s_page = page;
         }

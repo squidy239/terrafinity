@@ -7,7 +7,6 @@ const wio = @import("wio");
 const zignal = @import("zignal");
 
 const Config = @import("main.zig").Config;
-const EntityRegistry = @import("entity/EntityRegistry.zig");
 const EntityTypes = @import("entity/EntityTypes.zig");
 const Item = @import("entity/Item.zig");
 const Game = @import("Game.zig");
@@ -18,6 +17,7 @@ const RenderOptions = @import("Renderer.zig").RenderOptions;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
+const WorldSpawn = @import("WorldSpawn.zig");
 const generator_loader = @import("world/generator_loader.zig");
 const generator_api = @import("world/generators/generator_api.zig");
 
@@ -27,7 +27,7 @@ const pixel_font = dvui.Font.array("Press Start 2P");
 const Ui = @This();
 
 const NewGameState = struct {
-    spawn_config: EntityRegistry.SpawnConfig = .{},
+    spawn_config: WorldSpawn = .{},
     /// Chosen when the page first opens.
     generator: ?struct {
         /// Index into the generator registry.
@@ -92,7 +92,7 @@ keymap_path: []const u8,
 worlds_path: []const u8,
 textures: Textures,
 ui_window: *dvui.Window,
-/// The application loop runs while this is true. Quit and the window close event clear it.
+/// Quit and the window close event clear it.
 running: bool = true,
 config_section_states: std.AutoHashMap(usize, bool),
 new_game: NewGameState = .{},
@@ -1296,7 +1296,6 @@ fn packOpens(io: std.Io, allocator: std.mem.Allocator, name: []const u8) bool {
 const selected_slot_color = solid(90, 140, 220, 255);
 const slot_border_color = solid(150, 150, 150, 160);
 const item_icon_size: f32 = 36;
-/// Space between the main grid and the hotbar on the inventory page.
 const hotbar_gap: f32 = 12;
 
 /// Hotbar along the bottom. Number keys move the selection. Slots do not take
@@ -1327,7 +1326,6 @@ fn inventoryMenu(self: *Ui, held: *?GridSlot) void {
     if (held.*) |slot| self.cursorIcon(self.gridSlot(slot).*.?);
 }
 
-/// One slot in one of the player's grids.
 const GridSlot = struct {
     grid: EntityTypes.Player.Grid,
     slot: Item.Inventory.Slot,
@@ -1564,7 +1562,7 @@ fn saveGeneratorConfig(self: *Ui, allocator: std.mem.Allocator, io: std.Io, game
 const newgame_spawn_id: usize = 0x7370776e6366673f;
 
 /// Draws only the editable spawn settings. The resolved `pos` and `found` stay hidden.
-fn drawSpawnConfig(spawn: *EntityRegistry.SpawnConfig) void {
+fn drawSpawnConfig(spawn: *WorldSpawn) void {
     dvui.labelNoFmt(@src(), "Spawn", .{}, .{ .font = .{ .size = 24 } });
     const axis_labels: [3][]const u8 = .{ "Center X", "Center Y", "Center Z" };
     inline for (axis_labels, 0..) |label, axis| {
@@ -1632,7 +1630,6 @@ fn sidebar(self: *Ui) void {
 
     if (dvui.button(@src(), "Home", .{}, button_options)) {
         self.menu_state.page = .main;
-        // External changes may add or remove worlds, so refresh the list on entry.
         self.world_list_dirty = true;
         return;
     }

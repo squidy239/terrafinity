@@ -23,7 +23,7 @@ pub const PresentMode = enum {
     immediate,
 };
 
-/// Lists screenshot resolutions. Native keeps the current swapchain size.
+/// Native keeps the current swapchain size.
 pub const ScreenshotResolution = enum {
     native,
     @"720p",
@@ -204,9 +204,8 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
         if (surface_formats.len == 0 or present_modes.len == 0) continue;
 
         var score: u32 = if (props.device_type == .discrete_gpu) 10 else if (props.device_type == .integrated_gpu) 5 else 1;
-        // NVIDIA's Vulkan driver produces false-positive thread sanitizer errors,
-        // making TSAN builds unusable with NVIDIA hardware. Demote NVIDIA to lowest priority,
-        // so the integrated GPU (or another vendor's discrete GPU) wins instead.
+        // NVIDIA's Vulkan driver produces false-positive thread sanitizer errors, so TSAN builds
+        // demote NVIDIA to lowest priority and another GPU wins instead.
         if (options.sanitize_thread) {
             const device_name = std.mem.sliceTo(&props.device_name, 0);
             if (std.mem.find(u8, device_name, "NVIDIA") != null) score = 1;
@@ -227,7 +226,7 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
     return selected_pdev orelse error.NoSuitablePhysicalDevice;
 }
 
-/// The device's preferred mesh workgroup size, clamped so a meshlet's 128 vertices divide evenly.
+/// The device's preferred mesh workgroup size, clamped so a meshlet's 64 vertices divide evenly.
 fn preferredMeshWorkgroupSize(self: *VulkanContext, pdev: vk.PhysicalDevice) u32 {
     var mesh_props: vk.PhysicalDeviceMeshShaderPropertiesEXT = undefined;
     mesh_props.s_type = .physical_device_mesh_shader_properties_ext;
@@ -582,9 +581,9 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: Pre
             .height = std.math.clamp(self.swapchain_extent.height, caps.min_image_extent.height, caps.max_image_extent.height),
         };
 
-    // A 0x0 surface extent means the window is minimized. Keep the existing swapchain
-    // instead of treating it as a failed recreate (which would spin the retry loop).
-    // On first creation there is none to keep, so fall through and fail loudly.
+    // A 0x0 surface extent means the window is minimized: keep the existing swapchain instead of
+    // treating it as a failed recreate, which would spin the retry loop. On first creation there
+    // is none to keep, so fall through and fail loudly.
     if (self.swapchain != .null_handle and (actual_extent.width == 0 or actual_extent.height == 0)) {
         std.log.info("Swapchain: surface reports a 0x0 extent (window minimized), keeping existing swapchain", .{});
         return;
@@ -683,7 +682,6 @@ fn choosePresentMode(self: *VulkanContext, present_mode: PresentMode) !vk.Presen
     return .fifo_khr;
 }
 
-/// Creates a view and a render-complete semaphore for each image of `swapchain`.
 fn createSwapchainImages(self: *VulkanContext, swapchain: vk.SwapchainKHR, format: vk.Format) ![]SwapchainImage {
     const images = try self.dev.getSwapchainImagesAllocKHR(swapchain, self.allocator);
     defer self.allocator.free(images);
@@ -976,7 +974,7 @@ fn destroyScreenshotStaging(self: *VulkanContext) void {
 
 /// Bytes per texel of the swapchain formats the screenshot path can save, or null.
 /// `writeScreenshot` swizzles BGRA and hands RGBA straight to zignal, so only 8-bit
-/// RGBA/BGRA formats work. A wider texel would also overrun the staging buffer.
+/// RGBA/BGRA formats work; a wider texel would also overrun the staging buffer.
 fn screenshotBytesPerTexel(format: vk.Format) ?u32 {
     return switch (format) {
         .b8g8r8a8_srgb, .b8g8r8a8_unorm, .r8g8b8a8_srgb, .r8g8b8a8_unorm => 4,
@@ -1010,9 +1008,8 @@ pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, im
     return true;
 }
 
-/// Hands the pending screenshot to a background save task. Call it after submission of the
-/// copy's frame. The frame thread never waits for the GPU copy or the encode, which take
-/// seconds at 8K in Debug.
+/// Hands the pending screenshot to a background save task, after submission of the copy's frame:
+/// the frame thread never waits for a GPU copy or encode that takes seconds at 8K in Debug.
 pub fn startPendingScreenshotSave(self: *VulkanContext, io: std.Io, allocator: std.mem.Allocator) void {
     const pending = self.pending_screenshot orelse return;
     self.pending_screenshot = null;

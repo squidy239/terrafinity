@@ -174,8 +174,7 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
     }
 
     // Move every mip to shader_read_only_optimal, the layout the culls bind and every build starts from and
-    // leaves behind. The contents stay undefined: an occlusion test only reads a pyramid built earlier in the
-    // frame.
+    // leaves behind. Contents stay undefined: an occlusion test only reads a pyramid built earlier in the frame.
     const cmd = try self.single_time.begin();
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, fullRange(mips), .undefined, .shader_read_only_optimal, .{ .top_of_pipe = true }, .{}, occlusion_readers, .{ .shader_read = true }))[0..1]);
     try self.single_time.end(io, cmd);

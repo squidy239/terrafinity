@@ -1120,7 +1120,7 @@ pub const voxel_brick_cells: u32 = voxel_brick_columns * voxel_brick_size;
 pub const voxel_palette_words: u32 = meshlet.max_faces / 2;
 pub const voxel_meshlet_stride: u32 = meshlet.header_words + voxel_palette_words + meshlet.max_faces;
 /// A voxel instance's stub meshlet count, which only needs to be nonzero: voxelize.comp writes the real count before
-/// any cull. Sized for a checkerboard brick, where half the voxels show all six faces, doubled for colored meshlets.
+/// any cull. This is the uncolored checkerboard bound (half the voxels show all six faces).
 pub const voxel_brick_max_meshlets: u32 = 3 * voxel_brick_cells / meshlet.max_faces;
 /// Per-brick state words (voxelize.comp `state_words`) and result words (`result_words`).
 pub const voxel_state_words: u32 = 4;
@@ -1156,7 +1156,7 @@ pub const VoxelParams = extern struct {
 
 /// One brick of an object: one dynamic instance. Mirrors `VoxelBrick` in voxelize.comp.
 pub const VoxelBrick = extern struct {
-    /// The instance's origin_scale: the brick's voxel (0, 0, 0) center relative to `Eye.position`, and the voxel size.
+    /// The instance's origin_scale: the brick's voxel (0, 0, 0) center relative to `Eye.wholePosition`, and the voxel size.
     origin_scale: [4]f32 align(16),
     object: u32,
     instance: u32,
@@ -1491,16 +1491,16 @@ pub const MeshletScene = struct {
         self.setSlotBatches(mesh.gpu_index, mesh.batchCount());
     }
 
-    /// Activates a slot for a voxelized object. voxelize.comp rewrites the whole device instance every frame before
-    /// the culls, so the CPU copy only needs a nonzero meshlet count. Its batch reserve covers one partial batch per
-    /// direction. `reserveVoxelBatches` covers the meshlets themselves.
+    /// Activates a slot for a voxelized object. voxelize.comp writes the whole device instance for its brick before
+    /// the first cull, so activation only updates the CPU bookkeeping and uploads nothing: a nonzero meshlet count
+    /// (`tryShrinkMaxAllocatedIndex` reads it) plus one partial batch per direction. `reserveVoxelBatches` covers the
+    /// meshlets themselves.
     pub fn activateVoxelInstance(self: *MeshletScene, gpu_index: u32) void {
         self.instances[gpu_index] = .inactive;
         self.instances[gpu_index].meshlet_count = voxel_brick_max_meshlets;
         self.instances[gpu_index].flags.dynamic = true;
         // A release may have shrunk the bound past this slot while it was inactive.
         self.max_allocated_index = @max(self.max_allocated_index, gpu_index + 1);
-        self.markSlotDirty(gpu_index);
         self.setSlotBatches(gpu_index, meshlet.direction_count);
     }
 

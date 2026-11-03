@@ -15,12 +15,14 @@ const Physics = @import("entity/Physics.zig");
 const Key = @import("Key.zig");
 const ChunkStreamer = @import("ChunkStreamer.zig");
 const utils = @import("libs/utils.zig");
+const BackgroundTask = @import("libs/background_task.zig").BackgroundTask;
 pub const Renderer = @import("Renderer.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const Chunk = @import("world/Chunk.zig");
 const generator_loader = @import("world/generator_loader.zig");
 const generator_api = @import("world/generators/generator_api.zig");
 const World = @import("world/World.zig");
+const WorldSpawn = @import("WorldSpawn.zig");
 
 const Game = @This();
 
@@ -36,7 +38,7 @@ player_entity: *Entity,
 vulkan_renderer: Renderer.Vulkan,
 generator: generator_loader.GeneratorInstance,
 world_storage: World.WorldStorage,
-spawn: EntityRegistry.SpawnConfig,
+spawn: WorldSpawn,
 /// Only `streamPass` touches it, except `completions`, which tasks push to.
 streamer: ChunkStreamer = .{},
 
@@ -193,7 +195,7 @@ pub const WorldOptions = struct {
     /// Name of the generator shared library this world uses.
     generator_name: []const u8,
     world_config: World.WorldConfig,
-    spawn: EntityRegistry.SpawnConfig,
+    spawn: WorldSpawn,
 
     pub fn fromWorldFolder(folder: []const u8, io: std.Io, allocator: std.mem.Allocator) !WorldOptions {
         var world_folder = try std.Io.Dir.cwd().createDirPathOpen(io, folder, .{});
@@ -208,7 +210,7 @@ pub const WorldOptions = struct {
         return .{
             .generator_name = selection.generator,
             .world_config = try utils.loadZon(World.WorldConfig, io, world_config_file, allocator, allocator),
-            .spawn = try loadOptionalZon(EntityRegistry.SpawnConfig, io, world_folder, "config/Spawn.zon", allocator),
+            .spawn = try loadOptionalZon(WorldSpawn, io, world_folder, WorldSpawn.file, allocator),
         };
     }
 
@@ -234,52 +236,11 @@ pub const WorldOptions = struct {
 
         try utils.saveZon(io, world_folder, "config/World.zon", self.world_config);
         try utils.saveZon(io, world_folder, "config/generator.zon", GeneratorSelection{ .generator = self.generator_name });
-        try utils.saveZon(io, world_folder, "config/Spawn.zon", self.spawn);
+        try utils.saveZon(io, world_folder, WorldSpawn.file, self.spawn);
     }
 };
 
 const GeneratorSelection = struct { generator: []const u8 = "Terrain" };
-
-fn TaskFuture(comptime function: anytype) type {
-    return ?std.Io.Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?);
-}
-
-/// A background task the frame starts only after the previous run finishes.
-/// `is_running` clears as soon as `function` returns, so the frame can poll it without awaiting.
-fn BackgroundTask(comptime function: anytype) type {
-    const Args = std.meta.ArgsTuple(@TypeOf(function));
-    return struct {
-        is_running: std.atomic.Value(bool) = .init(false),
-        future: TaskFuture(function) = null,
-
-        /// Reaps the finished previous run and starts the next one with `is_running` set.
-        fn start(task: *@This(), io: std.Io, args: Args) !void {
-            if (task.future) |*f| {
-                // Clear it even on error, or the next start awaits the same future again.
-                defer task.future = null;
-                try f.await(io);
-            }
-            task.is_running.store(true, .seq_cst);
-            task.future = io.concurrent(run, .{ task, args }) catch io.async(run, .{ task, args });
-        }
-
-        fn run(task: *@This(), args: Args) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
-            defer task.is_running.store(false, .seq_cst);
-            return @call(.auto, function, args);
-        }
-
-        /// Cancels the task and waits for it. A run that ended because of the cancel is not a fault.
-        fn cancel(task: *@This(), io: std.Io) void {
-            if (task.future) |*f| {
-                _ = f.cancel(io) catch |err| {
-                    if (@intFromError(err) != @intFromError(error.Canceled))
-                        std.log.err("background task failed: {any}", .{err});
-                };
-                task.future = null;
-            }
-        }
-    };
-}
 
 pub fn init(
     game: *@This(),
@@ -379,7 +340,14 @@ pub fn init(
     errdefer game.entity_registry.deinit(io, game.allocator, &game.world);
 
     game.spawn = world_options.spawn;
-    const spawn_pos = try game.resolveSpawnPos(io, allocator);
+    const spawn_pos = try game.spawn.resolve(.{
+        .io = io,
+        .allocator = allocator,
+        .world = &game.world,
+        .generator = game.generator,
+        .player_width = game.options.player_width,
+        .player_height = game.options.player_height,
+    }, game.world_path);
     try game.spawnPlayer(io, allocator, spawn_pos);
 }
 
@@ -390,84 +358,9 @@ fn cacheCapacity(comptime V: type, min: u64, bytes: u64, name: []const u8) u64 {
     return capacity;
 }
 
-const spawn_scan_above: f64 = 512;
-const spawn_scan_below: f64 = 1024;
-const spawn_max_nudges: u32 = 8;
-const spawn_rounds: u32 = 64;
-// Attempt budgets double as search reach (rings advance per sample):
-// phase 1 roams far for the canonical pick, phase 2 stays near home.
-const spawn_phase1_attempts: u32 = 128;
-const spawn_phase2_attempts: u32 = 64;
-
-const SpawnResolution = union(enum) { ok: Vec3d, ocean, no_ground, blocked };
-
-/// Resolves one generator-proposed column to feet. The hint Y ignores erosion and structures, so scan down for solid ground with clear air above it.
-fn resolveSpawnColumn(game: *@This(), io: std.Io, allocator: std.mem.Allocator, x: f64, z: f64, y_hint: f64) !SpawnResolution {
-    const height: f64 = @floatCast(game.options.player_height);
-    const half_height = height / 2;
-    // The clamp keeps the float-to-int cast defined for a config that names a negative height.
-    const required_air: u32 = @max(1, @as(u32, @intFromFloat(@ceil(@max(game.options.player_height, 1.0)))));
-    const mover = Physics.Mover{ .bounding_box = Physics.Mover.boxFor(@floatCast(game.options.player_width), height) };
-    var reader = World.Reader{ .world = &game.world };
-    defer reader.clear(io);
-    const bx: i64 = @intFromFloat(@round(x));
-    const bz: i64 = @intFromFloat(@round(z));
-    // Erosion shifts analytic estimates by hundreds of blocks, so scan a wide window.
-    var y: i64 = @intFromFloat(@floor(y_hint + spawn_scan_above));
-    const bottom: i64 = @intFromFloat(@floor(y_hint - spawn_scan_below));
-    var air_run: u32 = 0;
-    var air_wet: u32 = 0;
-    var saw_liquid = false;
-    while (y >= bottom) : (y -= 1) {
-        const block = try reader.getBlock(io, allocator, .{ bx, y, bz }, World.standard_level);
-        // Only buoyant fluids read as open water. A leaf canopy must not reject a spawn.
-        const liquid = if (block.fluidProperties()) |props| props.buoyancy > 0 else false;
-        if (liquid) saw_liquid = true;
-        if (!block.isSolid()) {
-            air_run += 1;
-            air_wet = (air_wet << 1 | @intFromBool(liquid)) & 0xf;
-            continue;
-        }
-        if (air_run >= required_air) {
-            if (air_wet != 0) return .ocean;
-            // The box overlaps neighbor columns, so nudge up on slopes instead of rejecting the spot.
-            var feet = Vec3d{ x, @as(f64, @floatFromInt(y)) + 0.5 + half_height + 0.01, z };
-            for (0..spawn_max_nudges + 1) |_| {
-                if (!try mover.collides(io, allocator, feet, &reader)) break;
-                feet[1] += 1.0;
-            } else return .blocked;
-            return .{ .ok = feet };
-        }
-        air_run = 0;
-        air_wet = 0;
-    }
-    return if (saw_liquid) .ocean else .no_ground;
-}
-
-/// Runs one propose-plus-resolve batch for both spawn phases. Abstention fails hard because no fallback spawn exists without a radius bound.
-fn trySpawnRounds(game: *@This(), io: std.Io, allocator: std.mem.Allocator, center: [3]f64, radius: f64, attempts: u32, phase: u8) !?Vec3d {
-    const generator = game.generator;
-    for (0..spawn_rounds) |round| {
-        // The round index is the nonce, so a world spawns at the same place every start while retries still sample new columns.
-        const spot = generator.generator.api.propose_spawn(generator.instance, &center, radius, attempts, round);
-        if (!spot.found) {
-            std.log.err("spawn phase {d} round {d}: generator abstained", .{ phase, round });
-            return error.GeneratorSpawnFailed;
-        }
-        const resolved = try game.resolveSpawnColumn(io, allocator, spot.pos[0], spot.pos[2], spot.pos[1]);
-        switch (resolved) {
-            .ok => |pos| return pos,
-            .ocean, .no_ground, .blocked => std.log.warn("spawn phase {d} round {d}: {s} at candidate {d:.1}, {d:.1}, {d:.1}", .{ phase, round, @tagName(resolved), spot.pos[0], spot.pos[1], spot.pos[2] }),
-        }
-    }
-    return null;
-}
-
 /// Forgets the found spawn so the next world load searches again, and persists that.
 pub fn resetSpawn(self: *@This(), io: std.Io) !void {
-    self.spawn.pos = .{ 0, 0, 0 };
-    self.spawn.found = false;
-    try self.saveSpawn(io);
+    try self.spawn.reset(io, self.world_path);
 }
 
 /// The player's grid sizes; the player's grids are the only copy.
@@ -485,33 +378,6 @@ pub fn setGridSizes(self: *@This(), sizes: GridSizes) !void {
         const width, const rows = normalized.of(grid);
         try self.player().resizeGrid(self.allocator, grid, width, rows);
     }
-}
-
-/// `spawn` is the only copy after init, so this is its only save path.
-fn saveSpawn(self: *@This(), io: std.Io) !void {
-    var world_folder = try std.Io.Dir.cwd().openDir(io, self.world_path, .{});
-    defer world_folder.close(io);
-    try utils.saveZon(io, world_folder, "config/Spawn.zon", self.spawn);
-}
-
-/// Picks the canonical spawn once, then searches deterministically around it on later joins. The generator proposes columns and the host scan fixes feet Y.
-fn resolveSpawnPos(game: *@This(), io: std.Io, allocator: std.mem.Allocator) !Vec3d {
-    if (game.spawn.found) {
-        // Same radius on retry: growing it would abandon the island.
-        if (try game.trySpawnRounds(io, allocator, game.spawn.pos, @floatFromInt(game.spawn.range), spawn_phase2_attempts, 2)) |pos| return pos;
-        // No fallback spawn exists, so degrade to the canonical point itself.
-        std.log.warn("spawn phase 2 exhausted, degrading to canonical spawn", .{});
-        return game.spawn.pos;
-    }
-    if (try game.trySpawnRounds(io, allocator, game.spawn.center, @floatFromInt(game.spawn.range), spawn_phase1_attempts, 1)) |pos| {
-        std.log.info("spawn phase 1 accepted {d:.1}, {d:.1}, {d:.1}", .{ pos[0], pos[1], pos[2] });
-        game.spawn.pos = pos;
-        game.spawn.found = true;
-        try game.saveSpawn(io);
-        return pos;
-    }
-    std.log.err("spawn phase 1 failed: all tested spawn locations blocked around {d:.1}, {d:.1}, {d:.1}", .{ game.spawn.center[0], game.spawn.center[1], game.spawn.center[2] });
-    return error.GeneratorSpawnFailed;
 }
 
 fn stopBackgroundWork(self: *@This(), io: std.Io) void {
@@ -696,9 +562,8 @@ fn GroupTask(comptime function: anytype, comptime Args: type) type {
 
 const worker_nice = 10;
 
-/// Lowers the calling worker thread's priority once. At equal priority a saturated
-/// chunk-load pool deschedules the frame thread for milliseconds at a time, while
-/// workers still use every idle core. Linux only.
+/// Lowers the calling worker thread's priority once: at equal priority a saturated chunk-load pool deschedules the
+/// frame thread for milliseconds at a time, while workers still use every idle core. Linux only.
 fn lowerWorkerPriority() void {
     if (builtin.os.tag != .linux) return;
     const thread = struct {
@@ -730,7 +595,7 @@ pub fn handleMouseMotion(self: *@This(), io: std.Io, mouse_motion: wio.Position,
     view_direction[0] = std.math.clamp(view_direction[0], -max_pitch_degrees, max_pitch_degrees);
     // Unbounded yaw loses f32 precision after many turns.
     view_direction[1] = @mod(view_direction[1], 360);
-    // A right-drag orbits the camera alone; a plain mouse move also turns the player.
+    // A right-drag orbits the camera alone; a plain mouse move also turns the player, unless `walk` faces it at the move.
     if (!orbit_only) self.player().facing_yaw = view_direction[1];
 }
 
@@ -827,8 +692,8 @@ const Camera = struct {
     front: Vec3f,
 };
 
-/// The frame's camera. Zoomed out it orbits behind the eye, and a wall between pulls it in. Fully zoomed in it sits at
-/// the eye in first person.
+/// The frame's camera: zoomed out it orbits behind the eye, and a wall between pulls it in. Fully zoomed in it sits
+/// at the eye in first person.
 fn camera(self: *@This(), io: std.Io, style: EntityTypes.Appearance.Style) !Camera {
     // The third-person camera orbits the eye, so the avatar stays framed on its head. The eye sits ahead of the body's
     // box, so a wall the body touches pulls it back toward the head's center.

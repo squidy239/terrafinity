@@ -104,9 +104,10 @@ pub const Player = struct {
         return self.body.pos + Vec3d{ 0, self.height() * (eye_height_fraction - 0.5), 0 };
     }
 
-    /// Where the camera sees from in open air: one `style` voxel past `eye`, capped at a skin pixel (1/32 of the
-    /// height), so a first-person camera never sits inside the face's voxels and sees their back faces. It may lie in
-    /// a wall the body touches; the caller pulls it back toward `headCenter`.
+    /// Where the camera sees from in open air: one `style` voxel past `eye`, so a first-person camera never sits
+    /// inside the face's voxels and sees their back faces. The voxel is capped at a skin pixel (1/32 of the height)
+    /// so coarse voxels never push the camera blocks ahead. It may lie in a wall the body touches; the caller pulls
+    /// it back toward `headCenter`.
     pub fn cameraEye(self: *const @This(), style: Appearance.Style) Vec3d {
         const voxel = @min(std.math.ldexp(@as(f64, 1), -@as(i32, style.voxel_shift)), self.height() / skin_pixels_per_height);
         return self.eye() + self.forward() * @as(Vec3d, @splat(voxel));

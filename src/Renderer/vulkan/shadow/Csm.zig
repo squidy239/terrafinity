@@ -15,7 +15,7 @@ pub const max_map_size = 8192;
 pub const min_tile_size = 64;
 /// Keeps the redraw budget positive, since the renderer draws one due tile anyway.
 pub const min_budget_ms = 0.1;
-/// Memory the depth array may take. Over it, the settings trim the cascade count instead of
+/// Memory the depth array may take; over it, the settings trim the cascade count instead of
 /// letting the allocation fail. The default 4096 map with 12 cascades needs 832 MiB.
 pub const max_image_bytes = 1 << 30;
 /// Bytes per texel of the widest depth format `pickDepthFormat` may fall back to.
@@ -359,7 +359,6 @@ pub fn cullPlanes(box: OrthoBox, view_pos: Vec3d) [6][4]f32 {
     const s = box.basis.right;
     const u = box.basis.up;
     const f = box.basis.forward;
-    // The box center in light space, relative to the camera.
     const center: Vec3f = @floatCast(@as(Vec3d, box.center_light) - @as(Vec3d, box.basis.project(view_pos)));
     const s_c, const u_c, const f_c = center;
     return .{

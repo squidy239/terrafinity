@@ -5,11 +5,8 @@ layout(location = 0) in vec2 out_ndc;
 
 // std430 layout, mirrored exactly by SkyParams in SkyRenderer.zig. All vector members are
 // vec4, because Zig would round a vec3-sized field to 16 bytes and GLSL std430 vec3 is 12.
-// The camera block replaces an inverse view-projection matrix. The view is a pure rotation
-// about the origin, so the view ray is just a combination of the camera basis vectors.
-// The host sends sun_dir, moon_dir and planet_dirs unit-length, so this shader never
-// normalizes them. The host also precomputes the trailing frame constants for the same
-// reason.
+// The camera block replaces an inverse view-projection, since the view is a pure rotation
+// about the origin; the host sends unit-length directions and the frame constants.
 layout(set = 0, binding = 0) readonly buffer SkyParamsBlock {
     vec4 camera_front;
     vec4 camera_side;

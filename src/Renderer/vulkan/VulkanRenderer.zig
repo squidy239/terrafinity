@@ -35,7 +35,6 @@ const vtable: Renderer.VTable = .{
 };
 
 const FrameDebugStats = struct {
-    /// Meshlets drawn by the early and late opaque passes.
     opaque_meshlets: u32 = 0,
     opaque_late_meshlets: u32 = 0,
     transparent_meshlets: u32 = 0,
@@ -291,15 +290,13 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
 
     const current_frame = frame_ctx.frame_index;
 
-    // The drain runs on a background task. The frame publishes the recorded scene effects
-    // before it records the first cull, then starts the next pass. A pass started
-    // first would hold `retire_mutex` while the publish waits for it.
+    // The drain runs on a background task: publish before starting the next pass, or a pass
+    // first holds `retire_mutex` while the publish waits for it.
     self.chunk.publishPending(io);
     try self.chunk.restartDrain(io);
     // This frame's camera-relative positions start at `eye.position`, which the GPU reproduces exactly.
     const eye = self.chunk.rebase(io, view_pos);
 
-    // The scene targets follow the swapchain: recreation resizes them together before any frame draws.
     const extent = self.vk_ctx.swapchain_extent;
 
     const options = self.snapshotOptions(io);
@@ -310,8 +307,8 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     // No-op when unchanged. Must run before any command buffer records.
     try self.shadow.recreate(io, options.shadow);
 
-    // `prepareVoxelObjects` culls before it voxelizes, so off-screen objects take no voxelize work, pool space,
-    // or scene slots. `beginFrame` waited on this slot's previous submission, so its voxel demand readback is complete.
+    // Off-screen objects take no voxelize work, pool space, or scene slots: `prepareVoxelObjects`
+    // culls first. `beginFrame` waited on this slot, so its voxel demand readback is complete.
     try self.chunk.prepareVoxelObjects(scene.voxel_objects, projview, eye.position, current_frame);
     // `prepareVoxelObjects` and `publishPending` add to the batch total checked here.
     try self.scene.ensureBatchCapacity();

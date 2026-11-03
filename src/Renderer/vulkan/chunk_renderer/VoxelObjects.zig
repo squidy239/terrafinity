@@ -40,7 +40,7 @@ const max_bricks: u32 = 1 << 14;
 const initial_bricks: u32 = 8;
 const initial_palette_per_brick: u32 = 8;
 const initial_bones_per_brick: u32 = 8;
-/// The GPU pools' starting sizes: bin entries, material pages, words per meshlet pool, and scratch words.
+/// The GPU pools' starting sizes.
 const initial_pools: Pools = .{ .bins = 4096, .pages = 4, .meshlet_words = 1 << 16, .scratch_words = 1 << 14 };
 
 /// Where a model's triangles and materials sit in the shared model buffers, and its skeleton.
@@ -154,7 +154,6 @@ const SlotBuffers = struct {
     }
 };
 
-/// The buffers the CPU sizes from the frame's objects and bricks.
 const FrameBuffers = struct {
     capacity: Capacity = .{},
     slots: [frames_in_flight]SlotBuffers = @splat(.{}),
@@ -724,10 +723,10 @@ fn forgetHistory(self: *VoxelObjects) void {
 /// everything again. Call it on the frame thread before recording and before `MeshletScene.ensureBatchCapacity`, once
 /// that slot's submission finishes.
 pub fn applyFeedback(self: *VoxelObjects, scene: *gpu.MeshletScene, frame_idx: u32) !void {
-    // A frame without bricks records no demand copy, so clear this slot's readback instead of letting an older
-    // frame's counters linger there.
-    if (self.used.bricks == 0) @memset(self.demand_readback[frame_idx].words, 0);
+    // The slot holds its previous submission's demand. A frame without bricks records no copy, so after reading,
+    // clear the slot rather than let those counters drive the slot's next read.
     try self.growPools(frame_idx);
+    if (self.used.bricks == 0) @memset(self.demand_readback[frame_idx].words, 0);
     const pool_meshlets = self.pool_buffers.pools.meshlet_words / gpu.voxel_meshlet_stride;
     scene.reserveVoxelBatches(if (self.used.bricks == 0) 0 else pool_meshlets / gpu.batch_meshlets);
 }

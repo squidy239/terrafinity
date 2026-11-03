@@ -124,7 +124,7 @@ pub const DefaultGenerator = struct {
     fn genChunkBlocks(source: World.ChunkSource, io: std.Io, allocator: std.mem.Allocator, world: *World, blocks: *Chunk.Encoding, chunk_pos: ChunkPos, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) error{ Unrecoverable, OutOfMemory, Canceled }!?World.ChunkSource.GetBlocksMetadata {
         const self: *DefaultGenerator = @ptrCast(@alignCast(source.data));
         try self.genChunk(io, allocator, chunk_pos, blocks, world, grid_buffer);
-        return .{ .from_disk = false, .structures = false };
+        return .{ .structures = false };
     }
 
     fn genStructures(source: World.ChunkSource, io: std.Io, allocator: std.mem.Allocator, world: *World, chunk: *Chunk, chunk_pos: ChunkPos) error{ OutOfMemory, Canceled, Unrecoverable }!void {
@@ -314,6 +314,7 @@ pub const DefaultGenerator = struct {
         },
         cave_threshold: f32 = -10000.0,
         cave_expansion_max: f32 = 8192,
+        /// Superseded: nothing reads it. Kept so configs saved with it still parse.
         cave_expansion_start: f32 = 0,
         /// Horizontal (X/Z) sampling density of the cave noise grid.
         cave_interp_h: InterpResolution = .eighth,
@@ -446,8 +447,7 @@ pub const DefaultGenerator = struct {
         }
     }
 
-    /// Grows alternating blades where level 0 stamped fine_grass. Every detail level reads level 0 directly so all LODs
-    /// align, and each parent column is read once and fanned out.
+    /// Grows alternating blades where level 0 stamped fine_grass. Every detail level reads level 0 directly so all LODs align, and each parent column is read once and fanned out.
     fn genDetailTest(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
         if (chunk_pos.level >= World.standard_level or chunk_pos.level <= -60) return;
         // Integer math keeps the block mapping bit-exact where f64 would round.
@@ -1439,7 +1439,7 @@ const field_specs = .{
     .small_power = .{ .label = "Detail Power", .min = 0.25, .max = 8 },
     .cave_threshold = .{ .label = "Cave Threshold", .min = -100, .max = 100, .advanced = true },
     .cave_expansion_max = .{ .label = "Cave Expansion Maximum", .min = 0, .max = 20000, .advanced = true },
-    .cave_expansion_start = .{ .label = "Cave Expansion Start", .min = 0, .max = 20000, .advanced = true },
+    .cave_expansion_start = .{ .skip = true },
     .cave_interp_h = .{ .label = "Cave Horizontal Resolution", .description = "Horizontal (X/Z) sampling density of the cave noise grid.", .advanced = true },
     .cave_interp_v = .{ .label = "Cave Vertical Resolution", .description = "Vertical (Y) sampling density of the cave noise grid; combine with horizontal for grids like 4x8x4.", .advanced = true },
     .gen_structures = .{ .label = "Generate Structures" },
@@ -1713,6 +1713,19 @@ test "erosion seam continuity between adjacent chunks" {
     const west = DefaultGenerator.genTerrainHeight(&params, 0, .{ 0, 0 });
     const east = DefaultGenerator.genTerrainHeight(&params, 0, .{ 1, 0 });
     try expectSeamContinuous(west, east);
+}
+
+test "surface noise amount follows the pre-erosion gradient" {
+    var params = DefaultGenerator.Params.default;
+    params.surface_noise_gradient_scale = 0.01;
+    params.surface_noise_amplitude = 0.5;
+    params.surface_noise_gradient_influence = 1.0;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), DefaultGenerator.surfaceNoiseAmount(0.0, &params), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), DefaultGenerator.surfaceNoiseAmount(0.005, &params), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), DefaultGenerator.surfaceNoiseAmount(0.01, &params), 1e-5);
+    params.surface_noise_gradient_influence = 0.0;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), DefaultGenerator.surfaceNoiseAmount(0.0, &params), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), DefaultGenerator.surfaceNoiseAmount(1.0, &params), 1e-6);
 }
 
 test "surface noise stays seamless across adjacent chunks" {

@@ -105,9 +105,8 @@ void main() {
     }
     // Without occlusion the early pass already drew every opaque meshlet.
     if (!occlusion) return;
-    // list_finalize marks a list that dropped batches, so a partial early pass cannot claim the mark.
-    // The early pass emitted exactly the instances visible last frame that pass the tests above. Earlier tiles of a
-    // cascade rewrite its live history bit between a tile's early and late passes, so a shadow view reads the frame-start copy.
+    // list_finalize marks a list that dropped batches, so a partial early pass cannot claim the mark. A shadow view
+    // reads the frame-start history copy because earlier tiles rewrite the live bit between a tile's early and late passes.
     bool emitted_early = shadow ? (pc.globals.shadow_history.words[instance_index] & history_bit) != 0u : visible_last_frame;
     bool drew_early = emitted_early && pc.globals.lists.items[view.lists[phase_early]].dropped == 0u;
     emitBatches(view.lists[phase_late], instance_index, instance, directions, drew_early ? batch_drawn_early : 0u);

@@ -7,18 +7,9 @@ const tracy = @import("tracy");
 const Appearances = @import("Appearances.zig");
 pub const Entity = @import("Entity.zig");
 const Handle = Entity.Handle;
-const EntityTypes = @import("EntityTypes.zig");
 const World = @import("../world/World.zig");
 
 /// User settings for where entities appear.
-pub const SpawnConfig = struct {
-    center: @Vector(3, f64) = .{ 0, 0, 0 },
-    range: u32 = 0,
-    mode: EntityTypes.Player.GameMode = .Spectator,
-    pos: @Vector(3, f64) = .{ 0, 0, 0 },
-    found: bool = false,
-};
-
 inline fn uuidHash(uuid: Handle) u64 {
     return std.hash.Wyhash.hash(0, std.mem.asBytes(&uuid));
 }
@@ -549,17 +540,15 @@ pub fn deinit(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
-    // Every resident entity holds a timer slot, so the slab is the census.
-    // No drain runs here, so no slot is ever in flight.
-    for (self.timers.items, 0..) |node, i| {
+    // Every resident entity holds a timer slot, so the slab is the census. No drain runs here, so no slot is in
+    // flight. Each entity only needs its own unload: the slots and appearances go with their containers below.
+    for (self.timers.items) |node| {
         if (node.link == .free) continue;
         std.debug.assert(node.claim == .idle);
-        const entity = self.getAndAddRef(io, node.uuid).?;
-        if (entity.ref_count.load(.seq_cst) != 2)
+        const entity = self.map.remove(io, node.uuid).?;
+        if (entity.ref_count.load(.seq_cst) != 1)
             std.debug.panic("entity {d} still referenced during shutdown", .{node.uuid});
-        const removed = self.map.remove(io, node.uuid).?;
-        self.freeSlotLocked(@intCast(i));
-        self.unloadEntity(io, allocator, world, removed);
+        entity.vtable.unload(entity.ptr, io, world, entity.uuid, allocator);
     }
     std.debug.assert(self.map.count() == 0);
 

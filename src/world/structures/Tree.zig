@@ -52,8 +52,8 @@ pub const Tree = struct {
         recursion_depth: usize,
     };
 
-    /// Stamps the tree at its position. Returns the branch count.
-    pub fn place(self: *const @This(), seed: u64, editor: *WorldEditor, level: i32) !u64 {
+    /// Stamps the tree at its position.
+    pub fn place(self: *const @This(), seed: u64, editor: *WorldEditor, level: i32) !void {
         @setFloatMode(.optimized);
         var step_buffer: [64]StepGenData = undefined;
         std.debug.assert(step_buffer.len > self.config.steps.len);
@@ -65,7 +65,6 @@ pub const Tree = struct {
         var cursor: usize = @intCast(seed % rand_table.len);
 
         var stack = std.ArrayList(StepGenData).initBuffer(&step_buffer);
-        var branches: u64 = 0;
         const trunk_vec: @Vector(3, f64) = @Vector(3, f64){ 0, 1, 0 } + rand3Vec(&cursor, 0.05);
 
         try stack.appendBounded(.{
@@ -103,7 +102,6 @@ pub const Tree = struct {
                 } else {
                     const b = tracy.Zone.begin(.{ .src = @src(), .name = "branch" });
                     defer b.end();
-                    branches += 1;
                     const branch_vec = branchDirection(i, data.direction, step.branch_range, first_branches) + rand3Vec(&cursor, step.branch_randomness);
                     const radius = data.last_radius * step.radius_percent + getRand(&cursor) * step.radius_percent_randomness;
                     const branch = Cone(f64).init(data.pos, branch_vec, @floatCast(length), @floatCast(@max(self.config.min_radius, data.last_radius * step.base_radius_percent)), @floatCast(@max(self.config.min_radius, radius)));
@@ -119,7 +117,6 @@ pub const Tree = struct {
                 }
             }
         }
-        return branches;
     }
 
     /// Returns a vector with each component drawn uniformly from [-spread, spread].

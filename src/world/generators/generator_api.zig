@@ -7,7 +7,7 @@ const World = @import("../World.zig");
 
 /// Shared host-generator interface. Both sides share one compiler, so layouts match across the boundary.
 /// Version is semver: minor grows for compatible additions, major for breaking changes.
-pub const ApiVersion: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
+pub const ApiVersion: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
 
 /// Whether a plugin built against `plugin_version` can run on this host.
 /// Major must always match. While major is 0, minor and patch must also
@@ -682,7 +682,7 @@ pub fn instanceGenBlocks(comptime Instance: type) BlocksFn {
             if (comptime info.param_types.len > 5) {
                 if (comptime fallible) try self.generator.genChunk(io, alloc, pos, blocks, world, grid) else self.generator.genChunk(io, alloc, pos, blocks, world, grid);
             } else if (comptime fallible) try self.generator.genChunk(io, blocks, pos, grid) else self.generator.genChunk(io, blocks, pos, grid);
-            return .{ .from_disk = false, .structures = false };
+            return .{ .structures = false };
         }
     }.f;
 }
@@ -820,9 +820,10 @@ test "arrayRemove keeps both items owned when its allocation fails" {
 
 test "apiCompatible enforces semver" {
     try std.testing.expect(apiCompatible(ApiVersion));
-    try std.testing.expect(!apiCompatible(.{ .major = 1, .minor = 0, .patch = 0 }));
-    try std.testing.expect(!apiCompatible(.{ .major = 0, .minor = 1, .patch = 0 }));
-    try std.testing.expect(!apiCompatible(.{ .major = 0, .minor = 0, .patch = 1 }));
+    const v = ApiVersion;
+    try std.testing.expect(!apiCompatible(.{ .major = v.major + 1, .minor = v.minor, .patch = v.patch }));
+    try std.testing.expect(!apiCompatible(.{ .major = v.major, .minor = v.minor + 1, .patch = v.patch }));
+    try std.testing.expect(!apiCompatible(.{ .major = v.major, .minor = v.minor, .patch = v.patch + 1 }));
 }
 
 test "spawnSample is deterministic and ring 0 stays in radius" {
