@@ -79,7 +79,7 @@ const CascadeState = struct {
     latched_frame: u32,
     /// Layer tiles holding usable depth, indexed y * tiles_per_side + x.
     valid: TileSet = .empty,
-    /// Layer tiles to redraw, whose `dirty_since` is the scheduler's age.
+    /// Layer tiles to redraw, with the frame number `markDirty` recorded for each.
     dirty: TileSet = .empty,
     dirty_since: [max_tiles]u32 = undefined,
 
@@ -344,7 +344,7 @@ fn depthRange(base_layer: u32, layer_count: u32) vk.ImageSubresourceRange {
 fn resetCascades(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
     self.grid = grid;
     self.relatch = null;
-    // Each cascade resets onto its own layer. The spare keeps its layer until a re-latch swaps it in.
+    // Each cascade resets onto its own layer and the spare takes the last. A re-latch swaps the spare's layer with its cascade's.
     for (self.states[0..grid.count], 0..) |*state, slot| state.* = self.freshState(grid, @intCast(slot), view_pos, @intCast(slot));
     self.states[grid.count].layer = grid.count;
 }
@@ -512,7 +512,8 @@ const TileCandidate = struct {
     priority: f32,
     cascade: u32,
     state_index: u32,
-    index: u32,
+    /// Layer tile index, y * tiles_per_side + x.
+    layer_tile: u32,
 
     fn greater(_: void, a: TileCandidate, b: TileCandidate) bool {
         return a.priority > b.priority;
@@ -583,11 +584,12 @@ fn scheduleTiles(self: *ShadowRenderer, grid: Grid, eye: gpu.Eye, occlusion_cull
 }
 
 fn collectCandidates(self: *const ShadowRenderer, state: *const CascadeState, state_index: u32, cascade: u32, candidates: *CandidateHeap) void {
+    const cascade_weight: f32 = @floatFromInt(cascade + 1);
     var it = state.dirty.iterator(.{});
     while (it.next()) |index| {
         const age: f32 = @floatFromInt(self.frame_number -% state.dirty_since[index]);
         const weight: f32 = if (state.valid.isSet(index)) 1.0 else invalid_tile_priority;
-        candidates.push(.{ .priority = (age + 1.0) * weight / @as(f32, @floatFromInt(cascade + 1)), .cascade = cascade, .state_index = state_index, .index = @intCast(index) });
+        candidates.push(.{ .priority = (age + 1.0) * weight / cascade_weight, .cascade = cascade, .state_index = state_index, .layer_tile = @intCast(index) });
     }
 }
 
@@ -597,7 +599,7 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, ey
     const tile_world = grid.tileWorld(candidate.cascade);
     const depth_half = grid.depth_ranges[candidate.cascade] / 2.0;
     var center: [3]f64 = .{ undefined, undefined, state.depth_anchor };
-    for (center[0..2], state.window_min, [2]u32{ candidate.index % tiles, candidate.index / tiles }) |*coord, min, layer_coord| {
+    for (center[0..2], state.window_min, [2]u32{ candidate.layer_tile % tiles, candidate.layer_tile / tiles }) |*coord, min, layer_coord| {
         coord.* = (@as(f64, @floatFromInt(Csm.windowTile(min, layer_coord, tiles))) + 0.5) * tile_world;
     }
     const box: Csm.OrthoBox = .{
@@ -612,7 +614,7 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, ey
         .cascade = candidate.cascade,
         .state_index = candidate.state_index,
         .layer = state.layer,
-        .layer_tile = candidate.index,
+        .layer_tile = candidate.layer_tile,
         .view = .{
             .projview = Csm.viewProjAtOrigin(box, eye.position),
             .planes = Csm.cullPlanes(box, eye.position),
@@ -801,9 +803,8 @@ fn tileRect(self: *const ShadowRenderer, tile: ScheduledTile) vk.Rect2D {
     };
 }
 
-/// Descriptor info for binding 1 (the shadow array + comparison sampler). The sampler is
-/// always valid, so the push never trips VUID-VkWriteDescriptorSet-descriptorType-00325; the
-/// view is null when shadows are off (robustness2 null descriptor).
+/// Descriptor info for binding 1 (the shadow array plus comparison sampler). The sampler is always valid, and the
+/// view is null when shadows are off, which robustness2's null descriptor allows.
 pub fn shadowImageInfo(self: *const ShadowRenderer) vk.DescriptorImageInfo {
     return .{
         .image_layout = .shader_read_only_optimal,

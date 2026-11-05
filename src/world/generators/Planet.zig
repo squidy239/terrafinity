@@ -43,8 +43,7 @@ pub const Generator = struct {
 
     params: Params,
     seed: u64,
-    /// Planet radius upper bound, clamped to box_size / 2 so the sphere always
-    /// fits inside its grid cell.
+    /// Planet radius bound, clamped to box_size / 2 so the sphere fits its cell.
     max_radius: i32,
     placer: Grid,
     /// Level passed to placer.getStructure. Its scale equals box_size, so a query at
@@ -124,8 +123,7 @@ pub const Generator = struct {
     }
 
     /// Grid cell that holds the whole chunk, or null when the chunk spans
-    /// several cells or leaves the safe range. Cells are boxes, so the two
-    /// extreme corners decide.
+    /// several cells or leaves the safe range. The two extreme corners decide.
     fn chunkCell(self: *const Generator, sampler: ChunkSampler) ?@Vector(3, i32) {
         const first = self.cellOf(sampler.start) orelse return null;
         const last = self.cellOf(sampler.start + sampler.span()) orelse return null;
@@ -240,14 +238,17 @@ pub const Generator = struct {
             0;
         const radius: f32 = @as(f32, @floatFromInt(radius_units)) * @as(f32, ChunkSize);
         const bump_amp: f32 = radius * bump_fraction;
+        const stone_radius = radius - bump_amp - stone_depth;
+        const ceiling_radius = radius + bump_amp;
+        const sea_radius = radius * (1 + ocean_frac);
         return .{
             .center = @as(@Vector(3, f32), @floatFromInt(center_units)) * @as(@Vector(3, f32), @splat(@as(f32, ChunkSize))) -
                 @as(@Vector(3, f32), @splat(@as(f32, ChunkSize * grid_shift))),
             .radius = radius,
             .bump_amp = bump_amp,
-            .stone_floor_sq = (radius - bump_amp - stone_depth) * (radius - bump_amp - stone_depth),
-            .solid_ceiling_sq = (radius + bump_amp) * (radius + bump_amp),
-            .sea_sq = (radius * (1 + ocean_frac)) * (radius * (1 + ocean_frac)),
+            .stone_floor_sq = stone_radius * stone_radius,
+            .solid_ceiling_sq = ceiling_radius * ceiling_radius,
+            .sea_sq = sea_radius * sea_radius,
         };
     }
 
@@ -307,8 +308,8 @@ const ChunkSampler = struct {
     }
 };
 
-/// Nearest planet surface to `point`, searching expanding cell rings so a
-/// `0` radius still means "closest" while guaranteeing escape from voids.
+/// Nearest planet to `point`, searching rings of cells out to two cells away.
+/// Falls back to the spawn planet when the search finds none.
 fn nearestPlanet(self: *const Generator, point: @Vector(3, f32)) ?Planet {
     const base = self.cellOf(point) orelse self.spawn_cell;
     var best: ?Planet = null;
@@ -340,7 +341,7 @@ fn nearestPlanet(self: *const Generator, point: @Vector(3, f32)) ?Planet {
         if (best != null) return best;
     }
     if (self.params.spawn_planet) return self.planetAt(self.spawn_cell);
-    return best;
+    return null;
 }
 
 /// Exact column top from real block walks, so noise and water agree with the world.
@@ -378,7 +379,7 @@ fn sphereSample(seed: u64, nonce: u64, i: u32, planet: Planet, facing: @Vector(3
     return .{ surf[0], surf[2] };
 }
 
-/// Scores one sampled planet column into `best`, keeping wet/steep losers so ocean seeds still return a point.
+/// Scores one sampled planet column into `best`, keeping wet columns so ocean seeds still return a point.
 fn considerPlanetColumn(gen: *const Generator, planet: Planet, center: *const [3]f64, sample: [2]f64, best: *generator_api.SpawnBest) void {
     const column = planetColumnTop(gen, planet, @floatCast(sample[0]), @floatCast(sample[1])) orelse return;
     generator_api.considerSpawnColumn(center, sample, if (column.wet) -1.0 else 2.0, 0, column.top, 0, true, best);

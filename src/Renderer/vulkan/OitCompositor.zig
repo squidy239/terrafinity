@@ -128,7 +128,7 @@ pub const OitCompositor = struct {
     }
 
     /// Day/night light for the volume scatter term. Absorption stays position-independent, so
-    /// entry and exit pairs cancel; the sun term enters here.
+    /// entry and exit pairs cancel. The sun term enters here.
     pub fn volumeScatterLight(sun_dir: @Vector(3, f32)) f32 {
         const sun_day = Csm.sunDayFromSunDir(sun_dir);
         const sun_up = @max(sun_dir[1], 0);

@@ -25,11 +25,10 @@ pub const FractalTerrainGenerator = struct {
     };
 
     pub fn genChunk(self: *FractalTerrainGenerator, _: std.Io, blocks: *Chunk.Encoding, chunk_pos: ChunkPos, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) void {
-        const gen = tracy.Zone.begin(.{ .src = @src() });
-        defer gen.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
 
         const level = chunk_pos.level;
-        // Distance in blocks to the voxel above; a sub-block voxel checks the next block up.
         const block_scale: i64 = if (level >= 0) @as(i64, 1) << @intCast(level) else 1;
         const chunk_voxel_pos = @as(@Vector(3, i64), chunk_pos.position) * @as(@Vector(3, i64), @splat(ChunkSize));
         const chunk_min_y = blockCoord(chunk_voxel_pos, level)[1];
@@ -74,20 +73,21 @@ pub const FractalTerrainGenerator = struct {
         return if (isSolid(pos + @Vector(3, i64){ 0, block_scale, 0 }, cell_size)) .dirt else .grass;
     }
 
+    /// Blocks per fractal cell at level 0. A scale below one clamps to one.
     fn cellSize(self: *const FractalTerrainGenerator) i64 {
         return @max(1, @as(i64, @intFromFloat(self.params.terrain_scale)));
     }
 
-    /// Topmost solid voxel of the column at `x, z`, or null when the whole
-    /// `[terrainmin, terrainmax]` band is open. Reuses the generator's own
+    /// Reports whether any voxel of the column at `x, z` inside the
+    /// `[terrainmin, terrainmax]` band is solid. Reuses the generator's own
     /// solidity test so spawn agrees with generated blocks.
-    fn columnTopSolid(self: *const FractalTerrainGenerator, x: i64, z: i64) ?i64 {
+    fn columnHasSolid(self: *const FractalTerrainGenerator, x: i64, z: i64) bool {
         const cell_size = self.cellSize();
         var y: i64 = self.params.terrainmax;
         while (y >= self.params.terrainmin) : (y -= 1) {
-            if (isSolid(.{ x, y, z }, cell_size)) return y;
+            if (isSolid(.{ x, y, z }, cell_size)) return true;
         }
-        return null;
+        return false;
     }
 
     /// Tests one point against the Sierpinski tetrahedron with bitwise logic.
@@ -188,7 +188,7 @@ pub fn generator_propose_spawn(instance: *anyopaque, center: *const [3]f64, radi
         const sample = generator_api.spawnSample(self.generator.seed, .{ center[0], center[2] }, radius, nonce, @intCast(i));
         const x: i64 = @intFromFloat(@round(sample[0]));
         const z: i64 = @intFromFloat(@round(sample[1]));
-        if (self.generator.columnTopSolid(x, z) != null) {
+        if (self.generator.columnHasSolid(x, z)) {
             return .{ .pos = .{ sample[0], y_hint, sample[1] }, .found = true };
         }
     }

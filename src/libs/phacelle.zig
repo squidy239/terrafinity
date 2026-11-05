@@ -5,18 +5,16 @@
 // Phacelle noise by Rune Skovbo Johansen (https://www.runevision.com),
 // ported to Zig from the GLSL used in the "Fast and Gorgeous Erosion
 // Filter" example (Shadertoy wXcfWn, © 2025 Rune Skovbo Johansen).
-// The cell jitter hash is replaced with the integer hash from
-// fastnoise.zig (MIT) so the pattern stays exact far from the origin.
-// The 4x4 cell loop is vectorized, and the exp bell weight is replaced
-// with a deterministic polynomial (bellWeight).
+// The port replaces the cell jitter hash with the integer hash from
+// fastnoise.zig (MIT), so the pattern stays exact far from the origin.
+// The port also vectorizes the 4x4 cell loop and replaces the exp bell
+// weight with a deterministic polynomial (bellWeight).
 
 const std = @import("std");
 const fastnoise = @import("fastnoise");
 
-/// The cosine and sine waves of the Phacelle pattern, plus the side
-/// direction scaled by the cell frequency. The sine is the analytical
-/// derivative of the cosine wave; `.side` is that derivative's direction
-/// and magnitude with respect to the scaled input coordinates.
+/// The pattern's cosine and sine at one sample, plus the side direction in cell-scaled
+/// units. The sine is the analytical derivative of the cosine wave.
 pub const Phacelle = struct {
     cos: f32,
     sin: f32,
@@ -24,11 +22,11 @@ pub const Phacelle = struct {
     side_y: f32,
 };
 
-/// Salt for the cell jitter hash; fixed so the erosion pattern is stable
-/// across the whole world.
+/// Fixed salt for the cell jitter hash. A constant value keeps the erosion
+/// pattern stable across the whole world.
 const jitter_salt: i32 = 0x51AB3A9D;
 
-/// The neighbourhood spans 4x4 cells; the wave from all 16 blends into one
+/// The neighbourhood spans 4x4 cells. The wave from all 16 blends into one
 /// vector op per wave term instead of 16 scalar transcendental evaluations.
 const cell_span = 4;
 const cell_lanes = cell_span * cell_span;
@@ -46,15 +44,15 @@ const weight_cutoff = 1.0;
 fn cellJitter(cell_x: CellIntV, cell_y: CellIntV) [2]CellFloatV {
     const h = fastnoise.hash2DVec(cell_lanes, jitter_salt, cell_x, cell_y);
     const bits: @Vector(cell_lanes, u32) = @bitCast(h);
-    const mask: @Vector(cell_lanes, u32) = @splat(0xFFFF);
-    const shift: @Vector(cell_lanes, u5) = @splat(16);
-    const c65535: CellFloatV = @splat(65535.0);
-    const c2: CellFloatV = @splat(2.0);
-    const c1: CellFloatV = @splat(1.0);
-    const c_half: CellFloatV = @splat(0.5);
-    const u = @as(CellFloatV, @floatFromInt(bits & mask)) / c65535;
-    const v = @as(CellFloatV, @floatFromInt(bits >> shift)) / c65535;
-    return .{ (u * c2 - c1) * c_half, (v * c2 - c1) * c_half };
+    const low_16: @Vector(cell_lanes, u32) = @splat(0xFFFF);
+    const high_16_shift: @Vector(cell_lanes, u5) = @splat(16);
+    const max_16: CellFloatV = @splat(65535.0);
+    const two: CellFloatV = @splat(2.0);
+    const one: CellFloatV = @splat(1.0);
+    const half: CellFloatV = @splat(0.5);
+    const u = @as(CellFloatV, @floatFromInt(bits & low_16)) / max_16;
+    const v = @as(CellFloatV, @floatFromInt(bits >> high_16_shift)) / max_16;
+    return .{ (u * two - one) * half, (v * two - one) * half };
 }
 
 /// Chebyshev coefficients (highest degree first) of the cell weight
@@ -74,8 +72,8 @@ const bell_coeffs: [11]f32 = .{
 };
 
 /// Bell-curve weight over the squared cell distance, evaluated by Clenshaw's
-/// recurrence in Chebyshev form: a dozen FMAs replace the vector exp of the
-/// reference (~3e-7 max error). The caller masks s > 1 where the reference's
+/// recurrence in Chebyshev form. Eleven FMAs replace the vector exp of the
+/// reference (~1e-6 max error). The caller masks s > 1, where the reference's
 /// floor term has already cut the weight to zero.
 fn bellWeight(s: CellFloatV) CellFloatV {
     const two_s: CellFloatV = @as(CellFloatV, @splat(2.0)) * s;
@@ -91,12 +89,12 @@ fn bellWeight(s: CellFloatV) CellFloatV {
 
 /// Stripe pattern aligned with `norm_dir`, blended across a 4x4 neighbourhood
 /// of jittered cells. Each cell contributes a wave whose phase ramps
-/// perpendicular to `norm_dir`; blending the cells keeps the pattern a
+/// perpendicular to `norm_dir`. Blending the cells keeps the pattern a
 /// continuous wave even where neighbouring phases disagree. Returns the
 /// cosine and sine waves and the side direction in cell-scaled units.
 pub fn phacelleNoise(p: [2]f32, norm_dir: [2]f32, freq: f32, offset: f32, normalization: f32) Phacelle {
     const tau = std.math.tau;
-    // Orthogonal to the stripe direction; the magnitude carries the cell
+    // Orthogonal to the stripe direction. The magnitude carries the cell
     // scale and the wave count per unit.
     const side: [2]f32 = .{ -norm_dir[1] * freq * tau, norm_dir[0] * freq * tau };
     // Clamp before the cell floor: config-legal frequencies outrun i32 and f32's
@@ -124,7 +122,7 @@ fn cellDiffs(scaled: [2]f32, base: [2]i32) [2]CellFloatV {
     const one: CellIntV = @splat(1);
     const cell_x = @as(CellIntV, @splat(base[0])) + @mod(lane, span) - one;
     const cell_y = @as(CellIntV, @splat(base[1])) + @divTrunc(lane, span) - one;
-    // The cell point sits at the cell center plus a hash jitter; a half-unit
+    // The cell point sits at the cell center plus a hash jitter. A half-unit
     // jitter keeps all 16 neighbouring cells relevant.
     const rand = cellJitter(cell_x, cell_y);
     const half: CellFloatV = @splat(0.5);
@@ -135,10 +133,10 @@ fn cellDiffs(scaled: [2]f32, base: [2]i32) [2]CellFloatV {
 }
 
 /// Cosine/sine accumulations of the cell waves, bell-weighted by distance.
-fn blendWaves(diff: [2]CellFloatV, side: [2]f32, wave_input: f32) [2]f32 {
-    // The phase ramps perpendicular to the stripe direction; the distance is
+fn blendWaves(diff: [2]CellFloatV, side: [2]f32, phase_offset: f32) [2]f32 {
+    // The phase ramps perpendicular to the stripe direction. The distance is
     // mapped to the weight's Chebyshev interval.
-    const phase = diff[0] * @as(CellFloatV, @splat(side[0])) + diff[1] * @as(CellFloatV, @splat(side[1])) + @as(CellFloatV, @splat(wave_input));
+    const phase = diff[0] * @as(CellFloatV, @splat(side[0])) + diff[1] * @as(CellFloatV, @splat(side[1])) + @as(CellFloatV, @splat(phase_offset));
     const s = (diff[0] * diff[0] + diff[1] * diff[1]) * @as(CellFloatV, @splat(weight_scale)) - @as(CellFloatV, @splat(1.0));
     const zero: CellFloatV = @splat(0);
     const w = @select(f32, s <= @as(CellFloatV, @splat(weight_cutoff)), @max(bellWeight(s), zero), zero);
@@ -182,7 +180,7 @@ test "phacelle stripes align with the input direction" {
 }
 
 test "bell weight matches its exp reference" {
-    // The polynomial replaces the reference's exp; pin it to within 1e-5
+    // The polynomial replaces the reference's exp. Pin it to within 1e-5
     // absolute so a coefficient typo cannot silently reshape the pattern.
     const zero_v: CellFloatV = @splat(0);
     const one_v: CellFloatV = @splat(1.0);
@@ -194,7 +192,7 @@ test "bell weight matches its exp reference" {
         const expected = @max(0.0, @exp(-2.0 * d2) - 0.01111);
         try std.testing.expect(@abs(got - expected) < 1e-5);
     }
-    // Beyond distance 1.5 the weight is masked to zero.
+    // The mask sets the weight to zero beyond distance 1.5.
     const far_v = @select(f32, @as(CellFloatV, @splat(1.5)) <= one_v, @max(bellWeight(@as(CellFloatV, @splat(1.5))), zero_v), zero_v);
     try std.testing.expect(far_v[0] == 0.0);
 }

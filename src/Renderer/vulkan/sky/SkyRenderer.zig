@@ -12,6 +12,8 @@ const Csm = @import("../shadow/Csm.zig");
 const sky_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_vert_spv")));
 const sky_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_frag_spv")));
 
+const Vec3f = Csm.Vec3f;
+
 pub const max_planets: usize = 4;
 
 const min_day_length_sec: f32 = 0.001;
@@ -83,7 +85,7 @@ pub const SkyConfig = struct {
 };
 
 /// std430 storage-block layout mirrored by sky.frag: all vector members are vec4s, so Zig and GLSL agree on
-/// 16-byte slots (the shader uses `.xyz`). The direction members hold unit vectors, which `assembleParams` guarantees.
+/// 16-byte slots (the shader uses `.xyz`). `assembleParams` normalizes the derived directions and requires a unit `camera_front`.
 pub const SkyParams = extern struct {
     camera_front: [4]f32 align(16),
     camera_side: [4]f32 align(16),
@@ -122,9 +124,8 @@ pub const SkyParams = extern struct {
     moon_lit_bias: f32,
     moon_sun_side: [4]f32 align(16),
 
-    /// GPU-side params from the user config: `SkyParams` mirrors every `SkyConfig` field, so this
-    /// copies each by name. `assembleParams` writes the per-frame fields and the normalized
-    /// `planet_dirs`, so this leaves those undefined instead of writing them twice.
+    /// GPU-side params from the user config: `SkyParams` mirrors every `SkyConfig` field, so this copies each by
+    /// name and leaves the per-frame fields undefined until `assembleParams` writes them.
     fn fromConfig(cfg: SkyConfig) SkyParams {
         var params: SkyParams = undefined;
         inline for (@typeInfo(SkyConfig).@"struct".field_names) |name| @field(params, name) = @field(cfg, name);
@@ -134,7 +135,7 @@ pub const SkyParams = extern struct {
 
 /// Sun direction from the epoch-based day cycle, fixed in world space: the sun orbits in the
 /// YZ plane (elevation follows `day_length_sec`) and never depends on the camera.
-pub fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
+pub fn computeSunDirection(io: std.Io, day_length_sec: f32) Vec3f {
     const now_ns: f64 = @floatFromInt(std.Io.Timestamp.now(io, .real).nanoseconds);
     const day_seconds: f64 = @as(f64, @max(min_day_length_sec, day_length_sec));
     const day_turns = @rem(now_ns / (day_seconds * std.time.ns_per_s), 1.0);
@@ -147,8 +148,8 @@ pub fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
 /// (`tan_factor`, `tan_half`) because the view is a pure rotation about the origin.
 pub fn assembleParams(
     cfg: SkyConfig,
-    sun_dir: @Vector(3, f32),
-    camera_front: @Vector(3, f32),
+    sun_dir: Vec3f,
+    camera_front: Vec3f,
     aspect: f32,
     fov_radians: f32,
 ) SkyParams {
@@ -168,15 +169,14 @@ pub fn assembleParams(
     params.moon_above_horizon = smoothstep(-0.01, 0.02, -sun_elev);
     params.day_factor = Csm.sunDayFromSunDir(sun_dir);
 
-    const phase = std.math.clamp(-dot3(moon_dir, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-    const to_sun = sun_dir - moon_dir * @as(@Vector(3, f32), @splat(dot3(sun_dir, moon_dir)));
-    const sun_side = to_sun / @as(@Vector(3, f32), @splat(@max(@sqrt(dot3(to_sun, to_sun)), 1e-6)));
+    const phase = std.math.clamp(-Csm.dot3f(moon_dir, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+    const to_sun = sun_dir - moon_dir * @as(Vec3f, @splat(Csm.dot3f(sun_dir, moon_dir)));
+    const sun_side = to_sun / @as(Vec3f, @splat(@max(@sqrt(Csm.dot3f(to_sun, to_sun)), 1e-6)));
     params.moon_sun_side = direction4(sun_side);
     params.moon_lit_bias = 2.0 * phase - 1.0;
 
-    const world_up: @Vector(3, f32) = .{ 0.0, 1.0, 0.0 };
     // Matches `core.computeViewProjection`, so the sky turns with the scene at any pitch.
-    const side = normalize3(cross3(camera_front, world_up));
+    const side = normalize3(cross3(camera_front, Csm.world_up));
     const up = cross3(side, camera_front);
 
     const tan_half = @tan(fov_radians / 2.0);
@@ -188,7 +188,7 @@ pub fn assembleParams(
     return params;
 }
 
-fn cross3(a: @Vector(3, f32), b: @Vector(3, f32)) @Vector(3, f32) {
+fn cross3(a: Vec3f, b: Vec3f) Vec3f {
     return .{
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -196,16 +196,12 @@ fn cross3(a: @Vector(3, f32), b: @Vector(3, f32)) @Vector(3, f32) {
     };
 }
 
-fn dot3(a: @Vector(3, f32), b: @Vector(3, f32)) f32 {
-    return @reduce(.Add, a * b);
-}
-
-fn normalize3(v: @Vector(3, f32)) @Vector(3, f32) {
-    return v / @as(@Vector(3, f32), @splat(@sqrt(dot3(v, v))));
+fn normalize3(v: Vec3f) Vec3f {
+    return v / @as(Vec3f, @splat(@sqrt(Csm.dot3f(v, v))));
 }
 
 /// Pads a direction to the vec4 slot the shader reads.
-fn direction4(v: @Vector(3, f32)) [4]f32 {
+fn direction4(v: Vec3f) [4]f32 {
     return .{ v[0], v[1], v[2], 0.0 };
 }
 
@@ -341,7 +337,7 @@ pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, 
     self.params[frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
     core.memoryBarrier(cmd_buffer, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true });
     // Every target is rewritten whole this frame, so each starts from UNDEFINED and needs no
-    // first-frame case; the barriers only order last frame's reads and writes, so one stage and
+    // first-frame case. The barriers only order last frame's reads and writes, so one stage and
     // access pair serves all four.
     const src_stage: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true, .color_attachment_output = true };
     const src_access: vk.AccessFlags2 = .{ .shader_read = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true, .color_attachment_write = true };
@@ -361,7 +357,7 @@ pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, 
     core.pipelineBarrier(cmd_buffer, self.dev, vk.ImageMemoryBarrier2, pre_barriers[0..barrier_count]);
 
     // A fullscreen triangle with blending disabled writes every pixel, so the color load is
-    // dead; with MSAA the final opaque pass resolves, overwriting any resolve here.
+    // dead. With MSAA the final opaque pass resolves, overwriting any resolve here.
     const color_view = if (targets.msaa) |msaa| msaa.color.view else targets.color.view;
     const color_attachment = core.renderingAttachmentColor(color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
     self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(extent, &.{color_attachment}, null));
@@ -392,7 +388,7 @@ test "assembleParams ray matches the inverse view-projection" {
     const aspect: f32 = 1.6;
     const near: f32 = 0.01;
     const inv_tan: f32 = 1.0 / @tan(fov / 2.0);
-    const fronts: [5]@Vector(3, f32) = .{
+    const fronts: [5]Vec3f = .{
         .{ 0.0, 0.0, 1.0 },
         .{ 0.5, 0.3, -0.8 },
         .{ -0.7, 0.6, 0.2 },
@@ -426,14 +422,14 @@ test "assembleParams ray matches the inverse view-projection" {
             const clip: @Vector(4, f32) = .{ ndc[0], ndc[1], 1.0, 1.0 };
             var world: [4]f32 = undefined;
             for (inv.data, 0..) |row_values, row| world[row] = @reduce(.Add, @as(@Vector(4, f32), row_values) * clip);
-            const ref: @Vector(3, f32) = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
+            const ref: Vec3f = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
             const ref_dir = normalize3(ref);
 
-            const side: @Vector(3, f32) = params.camera_side[0..3].*;
-            const up: @Vector(3, f32) = params.camera_up[0..3].*;
-            var basis: @Vector(3, f32) = params.camera_front[0..3].*;
-            basis += side * @as(@Vector(3, f32), @splat(ndc[0] * params.tan_factor));
-            basis -= up * @as(@Vector(3, f32), @splat(ndc[1] * params.tan_half));
+            const side: Vec3f = params.camera_side[0..3].*;
+            const up: Vec3f = params.camera_up[0..3].*;
+            var basis: Vec3f = params.camera_front[0..3].*;
+            basis += side * @as(Vec3f, @splat(ndc[0] * params.tan_factor));
+            basis -= up * @as(Vec3f, @splat(ndc[1] * params.tan_half));
             const basis_dir = normalize3(basis);
 
             // Vectors are not iterable in a `for` loop, so index the lanes.

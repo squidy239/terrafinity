@@ -125,10 +125,7 @@ fn saveChunk(self: *@This(), io: std.Io, chunk: *Chunk, chunk_pos: World.ChunkPo
     self.options_lock.unlockShared(io);
     switch (save_mode) {
         .everything => {},
-        .modified_grids_all_uniforms => switch (chunk.encoding) {
-            .uniform => {},
-            .grid => if (!chunk.modified.load(.seq_cst)) return,
-        },
+        .modified_grids_all_uniforms => if (chunk.encoding == .grid and !chunk.modified.load(.seq_cst)) return,
         .only_modified => if (!chunk.modified.load(.seq_cst)) return,
     }
 

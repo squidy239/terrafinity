@@ -35,7 +35,7 @@ pub const Player = struct {
     view_direction: @Vector(2, f32),
     /// Avatar yaw in degrees: a movement key or a plain mouse look turns it, never a right-drag orbit.
     facing_yaw: f32 = 0,
-    /// Blocks between the eye and the camera. Fully in is first person; zooming out orbits behind the player.
+    /// Blocks between the eye and the camera. Fully in is first person. Zooming out orbits behind the player.
     camera_distance: f64 = 6,
 
     jump_held: bool = false,
@@ -80,7 +80,7 @@ pub const Player = struct {
         return object;
     }
 
-    /// Horizontal speed, in blocks per second, below which the avatar stands idle.
+    /// Horizontal speed, in blocks per second, at or below which the avatar stands idle.
     const walk_animation_min_speed: f64 = 0.05;
     /// Skin pixels in a Minecraft-proportioned model's height. The fractions below count in these pixels.
     const skin_pixels_per_height: f64 = 32;
@@ -104,10 +104,7 @@ pub const Player = struct {
         return self.body.pos + Vec3d{ 0, self.height() * (eye_height_fraction - 0.5), 0 };
     }
 
-    /// Where the camera sees from in open air: one `style` voxel past `eye`, so a first-person camera never sits
-    /// inside the face's voxels and sees their back faces. The voxel is capped at a skin pixel (1/32 of the height)
-    /// so coarse voxels never push the camera blocks ahead. It may lie in a wall the body touches; the caller pulls
-    /// it back toward `headCenter`.
+    /// Where an open-air camera sees from: one `style` voxel past `eye`, capped at a skin pixel so coarse voxels never push it ahead.
     pub fn cameraEye(self: *const @This(), style: Appearance.Style) Vec3d {
         const voxel = @min(std.math.ldexp(@as(f64, 1), -@as(i32, style.voxel_shift)), self.height() / skin_pixels_per_height);
         return self.eye() + self.forward() * @as(Vec3d, @splat(voxel));
@@ -125,7 +122,7 @@ pub const Player = struct {
         self.facing_yaw = @floatCast(std.math.radiansToDegrees(std.math.atan2(direction[0], direction[1])));
     }
 
-    /// Leg lengths one walk cycle, two steps, carries the body.
+    /// Leg lengths one walk cycle carries the body, which is two steps.
     const walk_cycle_leg_lengths: f64 = 3;
 
     /// Walks while the body moves horizontally, one cycle per `walk_cycle_leg_lengths` legs covered, else idles.
@@ -172,9 +169,9 @@ pub const Player = struct {
     const jump_buffer_window_ns: u64 = 150 * std.time.ns_per_ms;
     /// Fraction of upward speed that stays when the player releases the jump key early.
     const jump_cut_factor: f64 = 0.5;
-    /// Keeps the fly speed inside the i32 range.
+    /// Caps the fly speed at 2^31 blocks per second.
     const max_fly_speed_log2: f32 = 31;
-    /// Step settle walks one block per resolve pass, so keep the step within reach.
+    /// Caps the rise one step climbs, so a tall wall does not read as a step.
     const max_step_height: f64 = 4.0;
 
     /// One frame of walking input.
@@ -252,7 +249,7 @@ pub const Player = struct {
         const on_ground = try mover.isSupported(io, allocator, self.body.pos, &block_reader);
         const climbing = mover.climb_target_y != null;
         const medium = try mover.mediumAt(io, allocator, self.body.pos, &block_reader);
-        const fluid = medium.fluid_fraction;
+        const fluid_fraction = medium.fluid_fraction;
 
         const base_speed: f64 = @max(input.tuning.walk_speed, 0);
         const sprint: f64 = if (input.sprint) @max(input.tuning.sprint_multiplier, 1.0) else 1.0;
@@ -267,9 +264,9 @@ pub const Player = struct {
 
         // Sprint scales the target, so it still has to fight the same fluid drag.
         const speed = sprint * base_speed / medium.walkSlowdown();
-        const control = if (fluid > 0) walk_accel_water else if (on_ground) walk_accel_ground else walk_accel_air;
-        const decel = base_speed * @as(f64, if (fluid > 0) walk_decel_water else walk_decel_ground);
-        const steers = on_ground or fluid > 0;
+        const control = if (fluid_fraction > 0) walk_accel_water else if (on_ground) walk_accel_ground else walk_accel_air;
+        const decel = base_speed * @as(f64, if (fluid_fraction > 0) walk_decel_water else walk_decel_ground);
+        const steers = on_ground or fluid_fraction > 0;
 
         const current: @Vector(2, f64) = .{ velocity[0], velocity[2] };
         const target = input.wish * @as(@Vector(2, f64), @splat(speed));
@@ -353,6 +350,14 @@ pub const Player = struct {
     }
 };
 
+fn mapError(err: anyerror) error{ Canceled, Unrecoverable, OutOfMemory } {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Unrecoverable,
+    };
+}
+
 pub const Explosive = struct {
     /// Blocks travelled per second along the unit direction.
     const travel_speed: f32 = 10;
@@ -396,11 +401,7 @@ pub const Explosive = struct {
         self.pos += @as(Vec3d, @floatCast(move));
 
         try editor.placeSamplerShape(.grass, Sphere(f32).init(@floatCast(self.pos), blast_radius), World.standard_level);
-        editor.flush(ctx.io, ctx.allocator) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.Unrecoverable,
-        };
+        editor.flush(ctx.io, ctx.allocator) catch |err| return mapError(err);
         ctx.reschedule(0);
     }
 
@@ -496,7 +497,7 @@ pub const VoxelCube = struct {
     /// Edge length in blocks, fixed at spawn so the body never grows into a wall.
     size: f64,
     random: std.Random.DefaultPrng,
-    /// The orientation while falling or resting.
+    /// The tumble while the cube falls, or the orientation it holds while rolling and resting.
     spin: Spin,
     /// The current roll, or null while the body physics moves the cube.
     rolling: ?struct { motion: Roll, end: RollEnd = .open } = null,
@@ -724,14 +725,6 @@ pub const VoxelCube = struct {
 
     fn isSupported(self: *const @This(), ctx: Entity.UpdateContext, reader: *World.Reader, position: Vec3d) !bool {
         return self.body.mover.isSupported(ctx.io, ctx.allocator, position, reader) catch |err| mapError(err);
-    }
-
-    fn mapError(err: anyerror) error{ Canceled, Unrecoverable, OutOfMemory } {
-        return switch (err) {
-            error.Canceled => error.Canceled,
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.Unrecoverable,
-        };
     }
 
     pub const unload = Entity.DestroyUnload(@This()).unload;

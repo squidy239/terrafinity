@@ -1,11 +1,10 @@
 const std = @import("std");
 const ConcurrentHashMap = @import("ConcurrentHashMap.zig").ConcurrentHashMap;
 
-/// Exact hierarchical spatial hash over AABBs (a hash-mapped linear octree): each box sits at its home level
-/// `ceil(log2(extent))` in the cell holding its minimum corner, with one replica per coarser ancestor cell. A query
-/// scans its own level and each occupied coarser level, so empty space costs hash lookups, never cell enumeration
-/// (updates cost O(levels) hash ops; a query visits at most 64 cells per level, so clustering inside one cell
-/// degrades that cell linearly).
+/// Exact hierarchical spatial hash over AABBs (a hash-mapped linear octree): each box sits at its
+/// home level in the cell holding its minimum corner, with one replica per coarser ancestor cell.
+/// A query scans its own level and each occupied coarser level, so empty space costs hash lookups.
+/// It visits at most 64 cells per level, and clustering inside one cell degrades linearly.
 ///
 /// Updates hold one bucket lock at a time: linearizable per cell, not atomic across cells, so a query may observe a
 /// move mid-update. Concurrent mutations of the same id are unsound, so partition mutations by id. A failed `upsert`
@@ -30,41 +29,35 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
 
         cells: Cells = .init,
         index: Index = .init,
+        /// Live box count per home level, so a query skips empty levels.
         home_count: [max_levels]std.atomic.Value(usize) = @splat(.init(0)),
 
         /// Inserts or replaces the box for `id`. On allocation failure the id
-        /// ends absent (never stale); retrying heals the map.
+        /// ends absent (never stale). Retrying heals the map.
         pub fn upsert(self: *Map, io: std.Io, allocator: std.mem.Allocator, id: Id, box: Aabb) !void {
             assertValid(box);
             const home = keyFor(box);
             const entry: Entry = .{ .id = id, .box = box, .home = home.level };
             if (self.index.get(io, id)) |old| {
-                if (std.meta.eql(old, home)) {
-                    // Same chain: refresh boxes in place; counts and index stand.
-                    try self.attachChain(io, allocator, home, entry);
-                    return;
-                }
+                // The same chain refreshes the boxes in place. Counts and index stand.
+                if (std.meta.eql(old, home)) return self.attachChain(io, allocator, home, entry);
                 self.detach(io, allocator, id, old);
             }
             _ = self.home_count[home.level].fetchAdd(1, .monotonic);
-            var committed = false;
-            defer if (!committed) {
+            errdefer {
                 self.detach(io, allocator, id, home);
                 _ = self.index.fetchRemove(io, id);
-            };
+            }
             try self.attachChain(io, allocator, home, entry);
             try self.index.put(io, allocator, id, home);
-            committed = true;
         }
 
-        /// Removes `id`; returns false when absent.
         pub fn remove(self: *Map, io: std.Io, allocator: std.mem.Allocator, id: Id) bool {
             const home = self.index.fetchRemove(io, id) orelse return false;
             self.detach(io, allocator, id, home);
             return true;
         }
 
-        /// Moves an existing id to a new box (inserts when absent); reports whether it existed.
         /// Shares `upsert`'s failure contract: if the write half fails, the id is absent.
         pub fn move(self: *Map, io: std.Io, allocator: std.mem.Allocator, id: Id, box: Aabb) !bool {
             const existed = self.index.get(io, id) != null;
@@ -73,14 +66,14 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
         }
 
         /// Appends every stored box strictly overlapping `box` (touching faces miss).
-        /// On allocation failure `out` may hold partial results; discard it.
+        /// On allocation failure `out` may hold partial results. Discard it.
         pub fn query(self: *Map, io: std.Io, allocator: std.mem.Allocator, box: Aabb, out: *std.ArrayList(Hit), stats: ?*Stats) !void {
             assertValid(box);
             const own = levelFor(extentOf(box));
             try self.scanLevel(io, allocator, box, own, false, out, stats);
             var level: u8 = own + 1;
             while (level < max_levels) : (level += 1) {
-                // Zero means no completed update left entries here; races with
+                // Zero means no completed update left entries here. Races with
                 // in-flight updates follow the per-cell contract above.
                 if (self.home_count[level].load(.monotonic) == 0) continue;
                 try self.scanLevel(io, allocator, box, level, true, out, stats);
@@ -91,7 +84,7 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
         pub fn count(self: *Map, io: std.Io) usize {
             _ = io;
             var total: usize = 0;
-            for (&self.home_count) |*c| total += c.load(.monotonic);
+            for (&self.home_count) |*level_count| total += level_count.load(.monotonic);
             return total;
         }
 
@@ -127,9 +120,10 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
             // Idempotent by id: replaces on refresh or retry, appends
             // otherwise. `upsert` detaches the old chain first, so no duplicates.
             for (slot.value_ptr.entries.items) |*old| {
-                if (old.id != entry.id) continue;
-                old.* = entry;
-                return;
+                if (old.id == entry.id) {
+                    old.* = entry;
+                    return;
+                }
             }
             try slot.value_ptr.entries.append(allocator, entry);
         }
@@ -149,10 +143,11 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
             bucket.lock.lockUncancelable(io);
             defer bucket.lock.unlock(io);
             const cell = bucket.hash_map.getPtr(key) orelse return;
-            for (cell.entries.items, 0..) |candidate, i| {
-                if (candidate.id != id) continue;
-                _ = cell.entries.swapRemove(i);
-                break;
+            for (cell.entries.items, 0..) |*candidate, i| {
+                if (candidate.id == id) {
+                    _ = cell.entries.swapRemove(i);
+                    break;
+                }
             }
             if (cell.entries.items.len == 0) {
                 cell.entries.deinit(allocator);
@@ -164,20 +159,14 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
             // Min-anchored boxes can spill one cell past their anchor in +xyz,
             // so scan the overlapped cells plus a one-cell shell (at most 4 per axis).
             const pad: Vec = @splat(sizeFor(level));
-            const range_lo = box.min - pad;
-            const range_hi = box.max + pad;
-            const x0 = cellOf(range_lo[0], level);
-            const y0 = cellOf(range_lo[1], level);
-            const z0 = cellOf(range_lo[2], level);
-            const x1 = cellOf(range_hi[0], level);
-            const y1 = cellOf(range_hi[1], level);
-            const z1 = cellOf(range_hi[2], level);
-            var x = x0;
-            while (x <= x1) : (x += 1) {
-                var y = y0;
-                while (y <= y1) : (y += 1) {
-                    var z = z0;
-                    while (z <= z1) : (z += 1) {
+            const lo = cellOf(box.min - pad, level);
+            const hi = cellOf(box.max + pad, level);
+            var x = lo[0];
+            while (x <= hi[0]) : (x += 1) {
+                var y = lo[1];
+                while (y <= hi[1]) : (y += 1) {
+                    var z = lo[2];
+                    while (z <= hi[2]) : (z += 1) {
                         try self.scanCell(io, allocator, box, .{ .level = level, .x = x, .y = y, .z = z }, homes_only, out, stats);
                     }
                 }
@@ -190,7 +179,7 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
             bucket.lock.lockSharedUncancelable(io);
             defer bucket.lock.unlockShared(io);
             const cell = bucket.hash_map.get(key) orelse return;
-            for (cell.entries.items) |entry| {
+            for (cell.entries.items) |*entry| {
                 if (homes_only and entry.home != key.level) continue;
                 if (stats) |s| s.entries_tested += 1;
                 if (overlaps(box, entry.box)) try out.append(allocator, .{ .id = entry.id, .box = entry.box });
@@ -212,17 +201,17 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
         }
 
         fn extentOf(box: Aabb) f64 {
-            const span = box.max - box.min;
-            return @max(span[0], span[1], span[2]);
+            return @reduce(.Max, box.max - box.min);
         }
 
-        fn cellOf(coord: f64, level: u8) i64 {
-            return @intFromFloat(@floor(coord / sizeFor(level)));
+        fn cellOf(coord: Vec, level: u8) @Vector(3, i64) {
+            return @intFromFloat(@floor(coord / @as(Vec, @splat(sizeFor(level)))));
         }
 
         fn keyFor(box: Aabb) CellKey {
             const level = levelFor(extentOf(box));
-            return .{ .level = level, .x = cellOf(box.min[0], level), .y = cellOf(box.min[1], level), .z = cellOf(box.min[2], level) };
+            const cell = cellOf(box.min, level);
+            return .{ .level = level, .x = cell[0], .y = cell[1], .z = cell[2] };
         }
 
         fn parentKey(key: CellKey) ?CellKey {
@@ -231,18 +220,15 @@ pub fn SpatialHash(comptime bucket_amount: u32) type {
         }
 
         fn overlaps(a: Aabb, b: Aabb) bool {
-            const lo = @max(a.min, b.min);
-            const hi = @min(a.max, b.max);
-            return lo[0] < hi[0] and lo[1] < hi[1] and lo[2] < hi[2];
+            return @reduce(.And, @max(a.min, b.min) < @min(a.max, b.max));
         }
 
         fn assertValid(box: Aabb) void {
             std.debug.assert(@reduce(.And, box.min <= box.max));
-            // cellOf divides by >= 1 and must fit i64; reject absurd magnitudes.
-            inline for (0..3) |i| {
-                std.debug.assert(std.math.isFinite(box.min[i]) and std.math.isFinite(box.max[i]));
-                std.debug.assert(@abs(box.min[i]) < max_coord and @abs(box.max[i]) < max_coord);
-            }
+            // cellOf divides by a size of at least 1 and must fit i64. The bound also
+            // rejects NaN and infinity.
+            std.debug.assert(@reduce(.And, @abs(box.min) < @as(Vec, @splat(max_coord))));
+            std.debug.assert(@reduce(.And, @abs(box.max) < @as(Vec, @splat(max_coord))));
         }
     };
 }
@@ -256,13 +242,13 @@ fn fillHits(map: *TestMap, io: std.Io, allocator: std.mem.Allocator, box: TestMa
     return out;
 }
 
-fn hitIds(hits: []const TestMap.Hit) [16]TestMap.Id {
+fn expectHitIds(hits: []const TestMap.Hit, expected: []const TestMap.Id) !void {
+    var ids: [16]TestMap.Id = undefined;
     // Test-only: fail loudly instead of overflowing the stack buffer.
-    std.debug.assert(hits.len <= 16);
-    var ids: [16]TestMap.Id = @splat(std.math.maxInt(TestMap.Id));
-    for (hits, 0..) |hit, i| ids[i] = hit.id;
+    std.debug.assert(hits.len <= ids.len);
+    for (ids[0..hits.len], hits) |*id, *hit| id.* = hit.id;
     std.mem.sort(TestMap.Id, ids[0..hits.len], {}, std.sort.asc(TestMap.Id));
-    return ids;
+    try std.testing.expectEqualSlices(TestMap.Id, expected, ids[0..hits.len]);
 }
 
 test "SpatialHash crud and touching faces" {
@@ -280,13 +266,13 @@ test "SpatialHash crud and touching faces" {
 
     var probe = try fillHits(&map, io, allocator, overlap);
     defer probe.deinit(allocator);
-    // Overlaps both a and touching; touching-vs-a contact alone is not a hit.
-    try std.testing.expectEqualSlices(TestMap.Id, &.{ 1, 2 }, hitIds(probe.items)[0..probe.items.len]);
+    // Overlaps both a and touching. Touching-vs-a contact alone is not a hit.
+    try expectHitIds(probe.items, &.{ 1, 2 });
 
     var face_probe = try fillHits(&map, io, allocator, a);
     defer face_probe.deinit(allocator);
     // a vs touching share only a face: miss. a vs itself: hit.
-    try std.testing.expectEqualSlices(TestMap.Id, &.{1}, hitIds(face_probe.items)[0..face_probe.items.len]);
+    try expectHitIds(face_probe.items, &.{1});
 
     try std.testing.expect(map.remove(io, allocator, 1));
     try std.testing.expect(!map.remove(io, allocator, 1));
@@ -296,7 +282,7 @@ test "SpatialHash crud and touching faces" {
     try std.testing.expect(try map.move(io, allocator, 2, .{ .min = .{ 100, 100, 100 }, .max = .{ 101, 101, 101 } }));
     var moved_probe = try fillHits(&map, io, allocator, overlap);
     defer moved_probe.deinit(allocator);
-    try std.testing.expectEqualSlices(TestMap.Id, &.{3}, hitIds(moved_probe.items)[0..moved_probe.items.len]);
+    try expectHitIds(moved_probe.items, &.{3});
 }
 
 test "SpatialHash cross-scale differential" {
@@ -306,26 +292,31 @@ test "SpatialHash cross-scale differential" {
     defer map.deinit(io, allocator);
 
     var rng: u64 = 0x243f6a8885a308d3;
-    const next = struct {
+    const nextRandom = struct {
         fn run(state: *u64) u64 {
             state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
             return state.* >> 11;
         }
     }.run;
-    const unit = struct {
+    const randomUnit = struct {
         fn run(state: *u64) f64 {
-            return @as(f64, @floatFromInt(next(state) % 1_000_000)) / 1_000_000.0;
+            return @as(f64, @floatFromInt(nextRandom(state) % 1_000_000)) / 1_000_000.0;
+        }
+    }.run;
+    const randomBox = struct {
+        fn run(state: *u64, box: *TestMap.Aabb) void {
+            const extent = std.math.pow(f64, 10.0, -3.0 + 15.0 * randomUnit(state));
+            const half: TestMap.Vec = @splat(extent / 2);
+            const center: TestMap.Vec = .{ (randomUnit(state) - 0.5) * 2e6, (randomUnit(state) - 0.5) * 2e6, (randomUnit(state) - 0.5) * 2e6 };
+            box.* = .{ .min = center - half, .max = center + half };
         }
     }.run;
 
     const box_count = 200;
     var boxes: [box_count]TestMap.Aabb = undefined;
-    for (&boxes) |*box| {
-        const extent = std.math.pow(f64, 10.0, -3.0 + 15.0 * unit(&rng));
-        const center: TestMap.Vec = .{ (unit(&rng) - 0.5) * 2e6, (unit(&rng) - 0.5) * 2e6, (unit(&rng) - 0.5) * 2e6 };
-        const half: TestMap.Vec = @splat(extent / 2);
-        box.* = .{ .min = center - half, .max = center + half };
-        try map.upsert(io, allocator, @intCast(box - &boxes[0]), box.*);
+    for (&boxes, 0..) |*box, id| {
+        randomBox(&rng, box);
+        try map.upsert(io, allocator, @intCast(id), box.*);
     }
     try std.testing.expectEqual(@as(usize, box_count), map.count(io));
 
@@ -333,17 +324,14 @@ test "SpatialHash cross-scale differential" {
     for (&queries, 0..) |*q, i| {
         if (i < 20) {
             // Stored boxes perturbed across cell/level boundaries.
-            const stored = boxes[next(&rng) % box_count];
-            const shift: TestMap.Vec = @splat((unit(&rng) - 0.5) * 4.0);
+            const stored = boxes[nextRandom(&rng) % box_count];
+            const shift: TestMap.Vec = @splat((randomUnit(&rng) - 0.5) * 4.0);
             q.* = .{ .min = stored.min + shift, .max = stored.max + shift };
         } else if (i < 40) {
-            const extent = std.math.pow(f64, 10.0, -3.0 + 15.0 * unit(&rng));
-            const center: TestMap.Vec = .{ (unit(&rng) - 0.5) * 2e6, (unit(&rng) - 0.5) * 2e6, (unit(&rng) - 0.5) * 2e6 };
-            const half: TestMap.Vec = @splat(extent / 2);
-            q.* = .{ .min = center - half, .max = center + half };
+            randomBox(&rng, q);
         } else {
             // Degenerate point queries.
-            const at: TestMap.Vec = .{ (unit(&rng) - 0.5) * 2e6, (unit(&rng) - 0.5) * 2e6, (unit(&rng) - 0.5) * 2e6 };
+            const at: TestMap.Vec = .{ (randomUnit(&rng) - 0.5) * 2e6, (randomUnit(&rng) - 0.5) * 2e6, (randomUnit(&rng) - 0.5) * 2e6 };
             q.* = .{ .min = at, .max = at };
         }
     }
@@ -356,13 +344,13 @@ test "SpatialHash cross-scale differential" {
         var hits = try fillHits(&map, io, allocator, q);
         defer hits.deinit(allocator);
         got.clearRetainingCapacity();
-        for (hits.items) |hit| {
+        for (hits.items) |*hit| {
             try got.append(allocator, hit.id);
             // Payload must match the stored box exactly.
             try std.testing.expectEqual(boxes[hit.id], hit.box);
         }
         want.clearRetainingCapacity();
-        for (boxes, 0..) |stored, id| {
+        for (&boxes, 0..) |*stored, id| {
             const lo = @max(q.min, stored.min);
             const hi = @min(q.max, stored.max);
             if (lo[0] < hi[0] and lo[1] < hi[1] and lo[2] < hi[2]) try want.append(allocator, @intCast(id));
@@ -392,7 +380,7 @@ test "SpatialHash sparse bound and level growth" {
     try map.query(io, allocator, .{ .min = .{ 5e5, 5e5, 5e5 }, .max = .{ 5e5, 5e5, 5e5 } }, &out, &stats);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     var occupied_levels: usize = 0;
-    for (&map.home_count) |*c| occupied_levels += @intFromBool(c.load(.monotonic) > 0);
+    for (&map.home_count) |*level_count| occupied_levels += @intFromBool(level_count.load(.monotonic) > 0);
     try std.testing.expect(stats.cells_visited <= 64 * (1 + occupied_levels));
     try std.testing.expect(stats.entries_tested <= out.items.len + 64 * (1 + occupied_levels));
 }
@@ -424,11 +412,15 @@ test "SpatialHash concurrent disjoint smoke" {
         }
     };
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, k| thread.* = std.Thread.spawn(.{}, Worker.run, .{ &map, io, allocator, @as(TestMap.Id, k * 1000), &failed }) catch {
-        failed.store(true, .seq_cst);
-        break;
-    };
-    for (&threads) |*thread| thread.join();
+    var thread_count: usize = 0;
+    for (&threads, 0..) |*thread, k| {
+        thread.* = std.Thread.spawn(.{}, Worker.run, .{ &map, io, allocator, @as(TestMap.Id, k * 1000), &failed }) catch {
+            failed.store(true, .seq_cst);
+            break;
+        };
+        thread_count += 1;
+    }
+    for (threads[0..thread_count]) |*thread| thread.join();
     try std.testing.expect(!failed.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), map.count(io));
 }

@@ -1,8 +1,9 @@
-// Will be used later; keep — do not delete as dead code.
+// Will be used later. Keep it, do not delete it as dead code.
 const std = @import("std");
 
 const Sphere = @import("Sphere.zig").Sphere;
 
+/// Sphere whose surface a sampler carves, read over equirectangular coordinates.
 pub fn TexturedSphere(comptime T: type, sampler_fn: fn (x: T, y: T, args: anytype) T, SamplerArgsType: type) type {
     return struct {
         sphere: Sphere(T),
@@ -33,11 +34,11 @@ pub fn projectEquirectangular(shape_p: @Vector(3, f64), sphere_radius: f64) @Vec
     const y = shape_p[1];
     const z = shape_p[2];
 
-    const r = std.math.sqrt(x * x + y * y + z * z);
-    if (r == 0) return @Vector(2, f64){ 0.0, 0.0 };
+    const r = std.math.sqrt(@reduce(.Add, shape_p * shape_p));
+    if (r == 0) return .{ 0.0, 0.0 };
 
     const phi = std.math.asin(std.math.clamp(y / r, -1.0, 1.0));
     const lambda = std.math.atan2(z, x);
 
-    return @Vector(2, f64){ sphere_radius * lambda, sphere_radius * phi };
+    return .{ sphere_radius * lambda, sphere_radius * phi };
 }

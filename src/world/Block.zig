@@ -15,14 +15,18 @@ pub const Block = enum(Tag) {
     air = invis_end - 1,
     null = invis_end - 2,
     fine_grass = invis_end - 3,
+    /// End of the ids that never draw. Ids at or above this value draw.
     pub const invis_end = 2 << 10;
+    /// Ids below this value are not opaque.
     pub const transparent_end = 2 << 11;
+    /// First opaque block id. The normal blocks count up from here.
     pub const normal_start = transparent_end;
 
     pub fn isTransparent(self: Block) bool {
         return @backingInt(self) < transparent_end;
     }
 
+    /// True when the id draws a block. Air, null, and the fine grass marker do not draw.
     pub inline fn isVisible(self: Block) bool {
         return @backingInt(self) >= invis_end;
     }
@@ -76,6 +80,7 @@ pub const Block = enum(Tag) {
         };
     }
 
+    /// Number of block ids that draw. The item list and the material tables take their size from it.
     pub const visible_count: usize = blk: {
         var count: usize = 0;
         for (std.enums.values(@This())) |block| {

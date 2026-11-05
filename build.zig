@@ -75,12 +75,12 @@ pub fn build(b: *std.Build) void {
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/shadow"), .{ .prefix = "-I" });
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/occlusion"), .{ .prefix = "-I" });
         const out = cmd.addOutputFileArg2(def.name, .{ .prefix = "-o" });
-        cmd.addFileArg2(b.path(def.src), .{});
+        cmd.addFileArg(b.path(def.src));
         for (def.deps) |dep| cmd.addFileInput(b.path(dep));
         exe.root_module.addAnonymousImport(b.fmt("{s}_spv", .{def.name}), .{ .root_source_file = out });
     }
 
-    inline for (comptime std.enums.values(GeneratorKind)) |kind| {
+    inline for (std.enums.values(GeneratorKind)) |kind| {
         const kind_name = @tagName(kind);
         const generator = b.addLibrary(.{
             .name = kind_name ++ "_generator",
@@ -88,14 +88,13 @@ pub fn build(b: *std.Build) void {
             .root_module = createGeneratorModule(b, &deps, target, optimize, sanitize_thread, kind),
             .use_llvm = use_llvm,
         });
+        const bin = generator.getEmittedBin();
         exe.step.dependOn(&b.addInstallFileWithDir(
-            generator.getEmittedBin(),
+            bin,
             .{ .custom = "generators" },
             kind_name ++ ".generator",
         ).step);
-        exe.root_module.addAnonymousImport(kind_name ++ "_generator_bin", .{
-            .root_source_file = generator.getEmittedBin(),
-        });
+        exe.root_module.addAnonymousImport(kind_name ++ "_generator_bin", .{ .root_source_file = bin });
     }
 
     const default_textures = comptime blk: {
@@ -107,21 +106,21 @@ pub fn build(b: *std.Build) void {
         break :blk textures;
     };
 
-    var textures_options: *std.Build.Step.Options = .create(b);
+    const textures_options: *std.Build.Step.Options = .create(b);
     textures_options.addOption([]const [:0]const u8, "default", default_textures);
     exe.root_module.addOptions("textures", textures_options);
 
-    var materials_options: *std.Build.Step.Options = .create(b);
+    const materials_options: *std.Build.Step.Options = .create(b);
     materials_options.addOption([]const u8, "default", @embedFile("packs/default/blocks/materials.zon"));
     exe.root_module.addOptions("materials", materials_options);
 
     // The default pack's voxelized models, written to disk when missing like its textures.
-    var models_options: *std.Build.Step.Options = .create(b);
+    const models_options: *std.Build.Step.Options = .create(b);
     models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.glb"));
     models_options.addOption([]const u8, "player", @embedFile("packs/default/models/player.glb"));
     exe.root_module.addOptions("models", models_options);
 
-    var build_options: *std.Build.Step.Options = .create(b);
+    const build_options: *std.Build.Step.Options = .create(b);
     build_options.addOption(?u32, "test_play", test_play);
     build_options.addOption(?u32, "screenshot_after", screenshot_after);
     build_options.addOption(bool, "sanitize_thread", sanitize_thread);
@@ -153,7 +152,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
     // Generator tests are only reachable from generator_root.zig, which the exe never imports.
-    inline for (comptime std.enums.values(GeneratorKind)) |kind| {
+    inline for (std.enums.values(GeneratorKind)) |kind| {
         const generator_tests = b.addTest(.{
             .root_module = createGeneratorModule(b, &deps, target, optimize, sanitize_thread, kind),
             .use_llvm = use_llvm,
@@ -167,7 +166,7 @@ pub fn build(b: *std.Build) void {
 
     const bench = b.addTest(.{ .root_module = root_module, .use_llvm = use_llvm, .filters = &.{"benchmark mesh"} });
     const bench_run = b.addRunArtifact(bench);
-    // Mesher.zig skips its benchmarks unless this is set.
+    // Mesher.zig skips its benchmarks unless the environment sets this.
     bench_run.setEnvironmentVariable("TERRAFINITY_BENCH", "1");
     b.step("bench", "Run mesher benchmarks").dependOn(&bench_run.step);
 }

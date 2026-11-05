@@ -36,7 +36,8 @@ pub fn SetAssociativeCacheType(
     assert(math.isPowerOfTwo(@sizeOf(Key)));
 
     switch (layout.ways) {
-        // An 8-way set-associative cache has the clock hand as a u3, which would introduce padding.
+        // An 8-way set has a 3-bit CLOCK hand, and the packed-integer array holds only
+        // power-of-two field widths.
         2, 4, 16 => {},
         else => @compileError("ways must be 2, 4 or 16 for optimal CLOCK hand size."),
     }
@@ -87,11 +88,8 @@ pub fn SetAssociativeCacheType(
 
         metrics: *Metrics,
 
-        /// A short, partial hash of a Key, corresponding to a Value.
-        /// Because the tag is small, collisions are possible:
-        /// `tag(v₁) = tag(v₂)` does not imply `v₁ = v₂`.
-        /// However, most of the time, where the tag differs, a full key comparison can be avoided.
-        /// Since tags are 16-32x smaller than keys, they can also be kept hot in cache.
+        /// A short, partial hash of a Key, corresponding to a Value. Because the tag is small, equal tags do not imply
+        /// equal keys, and a differing tag usually avoids the full comparison. Tags are 16-32x smaller, so they stay hot.
         tags: []Tag,
 
         /// When the corresponding Count is zero, the Value is absent.
@@ -102,11 +100,9 @@ pub fn SetAssociativeCacheType(
         /// and the cache evicts the value when it reaches zero.
         counts: PackedUnsignedIntegerArrayType(Count),
 
-        /// Each set has a Clock hand that cycles through the ways (slots) of the set.
-        /// A cache write starts its search for a free or evictable way at the hand and wraps around.
-        /// This is "CLOCK Nth-Chance": each way has more than one count bit, so it gets more
-        /// than one chance before eviction. See "RRIParoo" in "Kangaroo: Caching Billions of
-        /// Tiny Objects on Flash", and https://en.wikipedia.org/wiki/Page_replacement_algorithm.
+        /// Each set has a Clock hand that cycles through its ways. A write starts at the hand and wraps. This is CLOCK
+        /// Nth-Chance: a way's count decrements on each pass, so a higher count survives more passes. See "RRIParoo" in
+        /// "Kangaroo: Caching Billions of Tiny Objects on Flash".
         clocks: PackedUnsignedIntegerArrayType(Clock),
 
         /// Allocates an empty cache with `value_count_max` slots.
@@ -180,11 +176,9 @@ pub fn SetAssociativeCacheType(
             /// Returns a pointer to the next active Value in the cache, or null if iteration is complete.
             pub fn next(it: *Iterator) ?*align(value_alignment) Value {
                 while (it.index < it.cache.values.len) {
-                    const current_index = it.index;
-                    it.index += 1;
-
-                    if (it.cache.counts.get(current_index) > 0) {
-                        return @alignCast(&it.cache.values[current_index]);
+                    defer it.index += 1;
+                    if (it.cache.counts.get(it.index) > 0) {
+                        return @alignCast(&it.cache.values[it.index]);
                     }
                 }
                 return null;
@@ -213,37 +207,28 @@ pub fn SetAssociativeCacheType(
         pub fn remove(self: *SetAssociativeCache, key: Key) ?Value {
             const set = self.associate(key);
             const way = self.search(set, key) orelse return null;
-
             const removed: Value = set.values[way];
             self.counts.set(set.offset + way, 0);
             set.values[way] = undefined;
             _ = self.metrics.value_count.fetchSub(1, .acq_rel);
-
             return removed;
         }
 
         /// If the key is present in the set, returns the way. Otherwise returns null.
         inline fn search(self: *const SetAssociativeCache, set: Set, key: Key) ?u16 {
-            const x: @Vector(layout.ways, Tag) = set.tags.*;
-            const y: @Vector(layout.ways, Tag) = @splat(set.tag);
-            const result: @Vector(layout.ways, bool) = x == y;
-            const ways: u16 = @as(Ways, @bitCast(result));
+            const tags: @Vector(layout.ways, Tag) = set.tags.*;
+            const wanted: @Vector(layout.ways, Tag) = @splat(set.tag);
+            const ways: Ways = @bitCast(tags == wanted);
             if (ways == 0) return null;
 
-            // Iterate over all ways to help the OOO execution.
             for (0..layout.ways) |way| {
-                if ((ways >> @as(u4, @intCast(way)) & 1) == 1 and
-                    self.counts.get(set.offset + way) > 0)
-                {
-                    if (std.meta.eql(key_from_value(&set.values[way]), key)) {
-                        return @intCast(way);
-                    }
-                }
+                if ((ways >> @intCast(way) & 1) == 0) continue;
+                if (self.counts.get(set.offset + way) == 0) continue;
+                if (std.meta.eql(key_from_value(&set.values[way]), key)) return @intCast(way);
             }
             return null;
         }
 
-        /// Where each set bit represents the index of a way that has the same tag.
         const Ways = @Int(.unsigned, layout.ways);
 
         const Victim = struct { way: Clock, occupied: bool };
@@ -303,8 +288,8 @@ pub fn SetAssociativeCacheType(
             return self.claimSlot(key).value;
         }
 
-        /// Returns the slot for `key`, which is the slot of `key` or a CLOCK victim, and
-        /// whether that slot holds a value.
+        /// Returns the slot for `key` (its own slot or a CLOCK victim) and whether that slot
+        /// already holds a value.
         fn claimSlot(self: *SetAssociativeCache, key: Key) struct {
             value: *align(value_alignment) Value,
             occupied: bool,
@@ -388,9 +373,9 @@ fn expectEviction(comptime hash: fn (u64) callconv(.@"inline") u64) !void {
 
     const checks = struct {
         fn expectEmpty(sac: *const Sac) !void {
-            for (sac.tags) |tag| try expectEqual(@as(Sac.Tag, 0), tag);
-            for (sac.counts.words) |word| try expectEqual(@as(u64, 0), word);
-            for (sac.clocks.words) |word| try expectEqual(@as(u64, 0), word);
+            try expect(std.mem.allEqual(Sac.Tag, sac.tags, 0));
+            try expect(std.mem.allEqual(u64, sac.counts.words, 0));
+            try expect(std.mem.allEqual(u64, sac.clocks.words, 0));
             try expectEqual(@as(u64, 0), sac.metrics.value_count.raw);
         }
 
@@ -426,16 +411,13 @@ fn expectEviction(comptime hash: fn (u64) callconv(.@"inline") u64) !void {
     try expectEqual(@as(u64, layout.ways), sac.metrics.value_count.raw);
     try checks.expectFirstKeyEvicted(&sac, sets);
 
-    {
-        const key = 5 * sets;
-        try expectEqual(key, sac.get(key).?.*);
-        try expect(sac.counts.get(5) == 2);
-
-        _ = sac.remove(key);
-        try expectEqual(@as(?*u64, null), sac.get(key));
-        try expect(sac.counts.get(5) == 0);
-        try expectEqual(@as(u64, layout.ways - 1), sac.metrics.value_count.raw);
-    }
+    const removed_key = 5 * sets;
+    try expectEqual(removed_key, sac.get(removed_key).?.*);
+    try expect(sac.counts.get(5) == 2);
+    _ = sac.remove(removed_key);
+    try expectEqual(@as(?*u64, null), sac.get(removed_key));
+    try expect(sac.counts.get(5) == 0);
+    try expectEqual(@as(u64, layout.ways - 1), sac.metrics.value_count.raw);
 
     sac.reset();
 
@@ -472,8 +454,6 @@ test "SetAssociativeCache: eviction" {
     }.hash);
 }
 
-/// A little simpler than PackedIntArray in the std lib, restricted to little endian 64-bit words,
-/// and using words exactly without padding.
 fn PackedUnsignedIntegerArrayType(comptime UInt: type) type {
     const Word = u64;
 
@@ -502,7 +482,7 @@ fn PackedUnsignedIntegerArrayType(comptime UInt: type) type {
 
         /// Returns the unsigned integer at `index`.
         pub inline fn get(self: PackedUnsignedIntegerArray, index: u64) UInt {
-            // This truncate is safe since we want to mask the right-shifted word by exactly a UInt:
+            // The truncate keeps the low `uint_bits` of the shifted word.
             return @as(UInt, @truncate(self.word(index).* >> bitsIndex(index)));
         }
 
@@ -522,9 +502,8 @@ fn PackedUnsignedIntegerArrayType(comptime UInt: type) type {
         }
 
         inline fn bitsIndex(index: u64) BitsIndex {
-            // If uint_bits=2, then it's normal for the maximum return value value to be 62, even
-            // where BitsIndex allows up to 63 (inclusive) for a 64-bit word. This is because 62 is
-            // the bit index of the highest 2-bit UInt (e.g. bit index + bit length == 64).
+            // With uint_bits=2 the last UInt starts at bit index 62 even though BitsIndex allows
+            // 63, because the whole UInt must still fit in the word.
             comptime assert(uint_bits * (math.maxInt(WordIndex) + 1) == math.maxInt(BitsIndex) + 1);
 
             return @as(BitsIndex, uint_bits) * @as(WordIndex, @truncate(index));

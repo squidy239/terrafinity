@@ -78,31 +78,32 @@ pub const Tree = struct {
         const half_leaf = self.config.leaf_size * self.scale * 0.5;
 
         while (stack.pop()) |data| {
-            const pstep = tracy.Zone.begin(.{ .src = @src(), .name = "placeStep" });
-            defer pstep.end();
+            const step_zone = tracy.Zone.begin(.{ .src = @src(), .name = "placeStep" });
+            defer step_zone.end();
             const step = self.config.steps[data.recursion_depth];
-            const first_branches = rand.intRangeAtMost(usize, step.branch_count_min, step.branch_count_max);
+            const branch_count = rand.intRangeAtMost(usize, step.branch_count_min, step.branch_count_max);
 
-            for (0..first_branches) |i| {
+            for (0..branch_count) |i| {
                 const length = data.last_length * step.length_percent + getRand(&cursor) * step.length_percent_randomness;
                 if (length < self.config.min_length * self.scale or data.recursion_depth >= self.config.max_recursion_depth) {
-                    const l = tracy.Zone.begin(.{ .src = @src(), .name = "leaves" });
-                    defer l.end();
+                    const leaf_zone = tracy.Zone.begin(.{ .src = @src(), .name = "leaves" });
+                    defer leaf_zone.end();
                     var y = -half_leaf;
                     while (y < half_leaf) : (y += 1) {
                         var x = -half_leaf;
                         while (x < half_leaf) : (x += 1) {
                             var z = -half_leaf;
                             while (z < half_leaf) : (z += 1) {
-                                const block: Block = if (getRand(&cursor) < self.config.leaf_density) step.end_block else .null; // Null keeps the current block.
+                                // A null block keeps the block already at the position.
+                                const block: Block = if (getRand(&cursor) < self.config.leaf_density) step.end_block else .null;
                                 try editor.placeBlock(block, @round(data.pos + @Vector(3, f32){ x, y, z }), level);
                             }
                         }
                     }
                 } else {
-                    const b = tracy.Zone.begin(.{ .src = @src(), .name = "branch" });
-                    defer b.end();
-                    const branch_vec = branchDirection(i, data.direction, step.branch_range, first_branches) + rand3Vec(&cursor, step.branch_randomness);
+                    const branch_zone = tracy.Zone.begin(.{ .src = @src(), .name = "branch" });
+                    defer branch_zone.end();
+                    const branch_vec = branchDirection(i, data.direction, step.branch_range, branch_count) + rand3Vec(&cursor, step.branch_randomness);
                     const radius = data.last_radius * step.radius_percent + getRand(&cursor) * step.radius_percent_randomness;
                     const branch = Cone(f64).init(data.pos, branch_vec, @floatCast(length), @floatCast(@max(self.config.min_radius, data.last_radius * step.base_radius_percent)), @floatCast(@max(self.config.min_radius, radius)));
                     try editor.placeSamplerShape(step.block_type, branch, level);
@@ -126,7 +127,6 @@ pub const Tree = struct {
         return std.math.lerp(-high, high, unit);
     }
 
-    /// Spreads branches over a sphere. Range sets the per-axis angular width.
     fn branchDirection(iteration: usize, base: @Vector(3, f64), range: @Vector(3, f64), branch_count: usize) @Vector(3, f64) {
         @setFloatMode(.optimized);
         const i: f64 = @floatFromInt(iteration);

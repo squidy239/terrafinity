@@ -1,8 +1,9 @@
-//! The appearance of every visible entity. Updates on drain tasks write it, and the frame copies it out to pose
-//! the entities. `mutex` is a leaf lock: nothing else is taken while it is held.
+//! The appearance of every visible entity. Drain tasks write it, and the frame copies it out to pose the entities.
+//! `mutex` is a leaf lock: a holder never takes another lock.
 
 const std = @import("std");
 
+const VoxelObject = @import("../Renderer/VoxelObject.zig");
 const Entity = @import("Entity.zig");
 const Appearance = @import("EntityTypes.zig").Appearance;
 
@@ -32,14 +33,12 @@ pub fn pose(self: *Appearances, io: std.Io, allocator: std.mem.Allocator, now_ns
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
     try out.resize(allocator, self.map.count());
-    for (self.map.values(), out.items) |appearance, *object| object.* = appearance.voxelObject(now_ns, style);
+    for (self.map.values(), out.items) |*appearance, *object| object.* = appearance.voxelObject(now_ns, style);
 }
 
 test {
     std.testing.refAllDecls(@This());
 }
-
-const VoxelObject = @import("../Renderer/VoxelObject.zig");
 
 fn testAppearance(height: f64) Appearance {
     return .{ .voxel_cube = .{ .falling = .{

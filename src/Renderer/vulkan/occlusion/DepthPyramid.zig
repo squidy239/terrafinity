@@ -110,15 +110,15 @@ pub fn init(vk_ctx: *VulkanContext, single_time: *core.SingleTime) !DepthPyramid
 
     const comp_module = try core.createShaderModule(vk_ctx, depth_pyramid_spv);
     defer self.dev.destroyShaderModule(comp_module, &vk_ctx.vkalloc);
-    const cpci: vk.ComputePipelineCreateInfo = .{
+    const pipeline_info: vk.ComputePipelineCreateInfo = .{
         .flags = .{},
         .stage = core.shaderStageCreateInfo(.{ .compute = true }, comp_module),
         .layout = self.build_pipeline_layout,
         .base_pipeline_handle = .null_handle,
         .base_pipeline_index = -1,
     };
-    const res = try self.dev.createComputePipelines(.null_handle, (&cpci)[0..1], &vk_ctx.vkalloc, (&self.build_pipeline)[0..1]);
-    if (res != .success) return error.PipelineCreationFailed;
+    const result = try self.dev.createComputePipelines(.null_handle, (&pipeline_info)[0..1], &vk_ctx.vkalloc, (&self.build_pipeline)[0..1]);
+    if (result != .success) return error.PipelineCreationFailed;
 
     return self;
 }
@@ -213,14 +213,15 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
         // general, so a memory barrier replaces an image barrier.
         if (mip > 0) core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true });
 
-        const src_size = if (mip == 0) mips.source_extent else mips.mipExtent(mip - 1);
+        const first = mip == 0;
+        const src_size = if (first) mips.source_extent else mips.mipExtent(mip - 1);
         const dst_size = mips.mipExtent(mip);
-        const src_view = if (mip == 0) source.view else mip_views[mip - 1];
-        self.pushBuildSet(cmd, src_view, if (mip == 0) source.layout else .general, dst_view);
+        const src_view = if (first) source.view else mip_views[mip - 1];
+        self.pushBuildSet(cmd, src_view, if (first) source.layout else .general, dst_view);
 
         const push_constants: BuildPushConstants = .{
             .src_size = .{ @intCast(src_size.width), @intCast(src_size.height) },
-            .src_offset = if (mip == 0) .{ @intCast(source.offset[0]), @intCast(source.offset[1]) } else .{ 0, 0 },
+            .src_offset = if (first) .{ @intCast(source.offset[0]), @intCast(source.offset[1]) } else .{ 0, 0 },
             .reduce_max = @backingInt(mips.reduce),
         };
         self.dev.cmdPushConstants(cmd, self.build_pipeline_layout, .{ .compute = true }, 0, @sizeOf(BuildPushConstants), &push_constants);

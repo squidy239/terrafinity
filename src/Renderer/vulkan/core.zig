@@ -15,9 +15,9 @@ pub const fullscreen_triangle_vertices: u32 = 3;
 pub fn computeViewProjection(front: @Vector(3, f32), aspect: f32, fov_radians: f32) @Vector(16, f32) {
     std.debug.assert(front[0] != 0 or front[2] != 0);
     const view = zm.matrix.Mat4f.lookAtRH(
-        .{ .data = @Vector(3, f32){ 0, 0, 0 } },
+        .{ .data = @splat(0) },
         .{ .data = front },
-        .{ .data = @Vector(3, f32){ 0, 1, 0 } },
+        .{ .data = .{ 0, 1, 0 } },
     );
     const projection = makeInfReversedZProjRh(fov_radians, aspect, near_plane);
     return @bitCast(projection.multiply(view).data);
@@ -128,27 +128,31 @@ pub fn allocateImageWithMemory(vk_ctx: *const VulkanContext, create_info: *const
     return .{ image, memory };
 }
 
+inline fn subresourceRange(aspect: vk.ImageAspectFlags) vk.ImageSubresourceRange {
+    return .{
+        .aspect_mask = aspect,
+        .base_mip_level = 0,
+        .level_count = 1,
+        .base_array_layer = 0,
+        .layer_count = 1,
+    };
+}
+
 pub fn imageViewCreateInfo(image: vk.Image, format: vk.Format, aspect: vk.ImageAspectFlags) vk.ImageViewCreateInfo {
     return .{
         .image = image,
         .view_type = .@"2d",
         .format = format,
         .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
-        .subresource_range = .{
-            .aspect_mask = aspect,
-            .base_mip_level = 0,
-            .level_count = 1,
-            .base_array_layer = 0,
-            .layer_count = 1,
-        },
+        .subresource_range = subresourceRange(aspect),
     };
 }
 
 /// Converts a sample count to its `vk.SampleCountFlags` bit. An invalid count falls back to one sample.
 pub fn sampleCountToFlags(count: u32) vk.SampleCountFlags {
     // SampleCountFlags packs sample count N at bit log2(N).
-    if (count >= 1 and count <= 64 and std.math.isPowerOfTwo(count)) return @bitCast(count);
-    return .{ .@"1" = true };
+    if (count == 0 or count > 64 or !std.math.isPowerOfTwo(count)) return .{ .@"1" = true };
+    return @bitCast(count);
 }
 
 pub fn createImageWithMemory(vk_ctx: *const VulkanContext, extent: vk.Extent2D, format: vk.Format, usage: vk.ImageUsageFlags, aspect: vk.ImageAspectFlags, samples: vk.SampleCountFlags) !RenderTarget {
@@ -421,13 +425,7 @@ pub fn makeImageBarrier2(
 ) vk.ImageMemoryBarrier2 {
     return imageBarrier2Range(
         image,
-        .{
-            .aspect_mask = aspect,
-            .base_mip_level = 0,
-            .level_count = 1,
-            .base_array_layer = 0,
-            .layer_count = 1,
-        },
+        subresourceRange(aspect),
         old_layout,
         new_layout,
         src_stage,
@@ -786,6 +784,7 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .alpha_to_coverage_enable = .false,
         .alpha_to_one_enable = .false,
     };
+    const depth_format = desc.depth_format;
     // Compare op and write are placeholders (both dynamic). Stencil stays disabled but Vulkan still reads it, so hand a no-op.
     const no_stencil: vk.StencilOpState = .{
         .fail_op = .keep,
@@ -815,7 +814,7 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .blend_constants = .{ 0, 0, 0, 0 },
     };
 
-    const has_depth = desc.depth_format != .undefined;
+    const has_depth = depth_format != .undefined;
     // The caller sets these dynamic states via `setDynamicState`. Vulkan reads only the first count.
     const dyn_states: [5]vk.DynamicState = .{ .viewport, .scissor, .cull_mode, .depth_compare_op, .depth_write_enable };
     const dyn: vk.PipelineDynamicStateCreateInfo = .{
@@ -848,7 +847,6 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
     var stage_feedbacks: [3]vk.PipelineCreationFeedback = @splat(.{ .flags = .{}, .duration = 0 });
     var feedback_info: vk.PipelineCreationFeedbackCreateInfo = .{ .p_pipeline_creation_feedback = &pipeline_feedback, .pipeline_stage_creation_feedback_count = stage_count, .p_pipeline_stage_creation_feedbacks = &stage_feedbacks };
 
-    const depth_format = desc.depth_format;
     const stencil_format: vk.Format = if (depth_format == .d32_sfloat_s8_uint or depth_format == .d24_unorm_s8_uint) depth_format else .undefined;
     const rendering_create_info: vk.PipelineRenderingCreateInfo = .{
         .p_next = if (vk_ctx.pipeline_creation_feedback) @ptrCast(&feedback_info) else null,

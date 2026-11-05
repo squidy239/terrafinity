@@ -28,7 +28,7 @@ current: Playback,
 fade: ?struct { from: Playback, start_ns: u64 } = null,
 
 /// Plays `clip` at `rate` units per second from `now_ns`. The playing clip keeps its time, so a pace change never
-/// jumps; returning to the clip still fading out reverses the fade from its current blend, and another clip
+/// jumps. Returning to the clip that still fades out reverses the fade from its current blend, and another clip
 /// crossfades in from its beginning.
 pub fn play(self: *AnimationLayer, clip: VoxelObject.Clip, unit: VoxelObject.ClipUnit, rate: f64, now_ns: u64) void {
     const progress = self.progressAt(now_ns);
@@ -44,7 +44,8 @@ pub fn play(self: *AnimationLayer, clip: VoxelObject.Clip, unit: VoxelObject.Cli
         self.current = .{ .clip = clip, .unit = unit, .anchor_ns = now_ns, .time = time, .rate = rate };
         return;
     }
-    const outgoing = if (fading != null and progress < 0.5) fading.?.from else self.current;
+    // The outgoing clip shows more while the incoming one is below half weight.
+    const outgoing = if (progress < 0.5) fading.?.from else self.current;
     self.fade = .{ .from = outgoing, .start_ns = now_ns };
     self.current = .{ .clip = clip, .unit = unit, .anchor_ns = now_ns, .rate = rate };
 }

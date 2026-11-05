@@ -92,7 +92,8 @@ pub const GpuProfiler = struct {
     pub fn markSubmitted(self: *GpuProfiler, frame_index: u32) void {
         if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
-        self.frames[frame_index].submitted = self.frames[frame_index].query_count > 0;
+        const state = &self.frames[frame_index];
+        state.submitted = state.query_count > 0;
     }
 
     pub fn beginZone(
@@ -117,11 +118,6 @@ pub const GpuProfiler = struct {
         self.queue.beginZone(.{ .loc = location, .query_id = @intCast(query_id) });
 
         return .{ .profiler = self, .cmd_buffer = cmd_buffer, .kind = .{ .timed = query_id + 1 } };
-    }
-
-    fn endZone(self: *GpuProfiler, cmd_buffer: vk.CommandBuffer, query_id: u32) void {
-        self.dev.cmdWriteTimestamp2(cmd_buffer, timestamp_stage, self.query_pool, query_id);
-        self.queue.endZone(@intCast(query_id));
     }
 
     fn resolveFrame(self: *GpuProfiler, frame_index: u32, query_count: u32) void {
@@ -209,7 +205,10 @@ pub const GpuProfiler = struct {
         pub fn end(self: @This()) void {
             switch (self.kind) {
                 .label_only => {},
-                .timed => |query_id| self.profiler.endZone(self.cmd_buffer, query_id),
+                .timed => |query_id| {
+                    self.profiler.dev.cmdWriteTimestamp2(self.cmd_buffer, timestamp_stage, self.profiler.query_pool, query_id);
+                    self.profiler.queue.endZone(@intCast(query_id));
+                },
             }
             if (self.profiler.labels) self.profiler.dev.cmdEndDebugUtilsLabelEXT(self.cmd_buffer);
         }

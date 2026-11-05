@@ -38,14 +38,14 @@ const NewGameState = struct {
 };
 
 const main_theme: dvui.Theme = blk: {
-    const text: dvui.Color = .{ .r = 216, .g = 240, .b = 216, .a = 255 };
-    const fill: dvui.Color = .{ .r = 16, .g = 24, .b = 16, .a = 255 };
-    const border: dvui.Color = .{ .r = 77, .g = 129, .b = 77, .a = 255 };
-    const accent: dvui.Color = .{ .r = 156, .g = 204, .b = 0, .a = 255 };
-    const control_fill: dvui.Color = .{ .r = 44, .g = 77, .b = 44, .a = 255 };
-    const control_hover: dvui.Color = .{ .r = 61, .g = 107, .b = 61, .a = 255 };
-    const highlight_fill: dvui.Color = .{ .r = 0, .g = 128, .b = 128, .a = 255 };
-    const highlight_hover: dvui.Color = .{ .r = 0, .g = 160, .b = 160, .a = 255 };
+    const text = rgba(216, 240, 216, 255);
+    const fill = rgba(16, 24, 16, 255);
+    const border = rgba(77, 129, 77, 255);
+    const accent = rgba(156, 204, 0, 255);
+    const control_fill = rgba(44, 77, 44, 255);
+    const control_hover = rgba(61, 107, 61, 255);
+    const highlight_fill = rgba(0, 128, 128, 255);
+    const highlight_hover = rgba(0, 160, 160, 255);
     break :blk .{
         .name = "Terrafinity",
         .dark = true,
@@ -287,8 +287,11 @@ fn drawFrame(self: *Ui, io: std.Io, gpa: std.mem.Allocator, frame_time: std.Io.T
             // clicks and wheel, because dvui hands an event to the first widget that matches.
             .game => {
                 if (menu.debug_info) self.debugInfo();
-                _ = dvui.label(@src(), "+", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .color_fill = .transparent, .font = .{ .size = 32 } });
-                self.hotbar();
+                _ = dvui.label(@src(), "+", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .font = .{ .size = 32 } });
+                // Play has no cursor, so the hotbar takes no clicks. The inventory page has its own.
+                const column = bottomColumn();
+                defer column.deinit();
+                self.gridPanel(.hotbar, null);
             },
             .inventory => |*held| self.inventoryMenu(held),
             .esc => self.escMenu(),
@@ -358,9 +361,13 @@ pub fn recordCommandBuffer(
     try vk_ctx.dev.endCommandBuffer(cmd);
 }
 
+fn rgba(r: u8, g: u8, b: u8, a: u8) dvui.Color {
+    return .{ .r = r, .g = g, .b = b, .a = a };
+}
+
 /// A flat color for the `dvui.Options` color fields.
 fn solid(r: u8, g: u8, b: u8, a: u8) dvui.ColorOrGradient {
-    return .{ .color = .{ .r = r, .g = g, .b = b, .a = a } };
+    return .{ .color = rgba(r, g, b, a) };
 }
 
 fn menuCard(src: std.lang.SourceLocation, opts: dvui.Options) *dvui.BoxWidget {
@@ -394,6 +401,9 @@ fn pageContent(id_extra: usize) *dvui.BoxWidget {
         .padding = .{ .x = 24, .w = 24, .y = 16, .h = 16 },
     });
 }
+
+const page_fill = solid(48, 77, 84, 225);
+const config_fill = solid(24, 40, 28, 255);
 
 fn escMenu(self: *Ui) void {
     const button_options: dvui.Options = .{ .min_size_content = .width(640 * 0.75), .gravity_x = 0.5 };
@@ -479,9 +489,7 @@ fn debugInfo(self: *Ui) void {
     }));
 
     const chunk_hits = self.game.world.chunks.hits();
-    const chunk_misses = self.game.world.chunks.misses();
-
-    const total = chunk_hits + chunk_misses;
+    const total = chunk_hits + self.game.world.chunks.misses();
     const chunk_hit_ratio: f32 = if (total == 0) 0 else @as(f32, @floatFromInt(chunk_hits)) / @as(f32, @floatFromInt(total));
     const pos: @Vector(3, i64) = @intFromFloat(@round(self.game.player().body.pos));
     const spawn: @Vector(3, i64) = @intFromFloat(@round(self.game.spawn.pos));
@@ -588,7 +596,7 @@ fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, settings: *
     const scroll = dvui.scrollArea(@src(), .{ .vertical_bar = .auto }, .{
         .expand = .both,
         .background = true,
-        .color_fill = solid(48, 77, 84, 225),
+        .color_fill = page_fill,
         .id_extra = if (settings.group) |group| @backingInt(group) + 1 else 0,
     });
     defer scroll.deinit();
@@ -617,21 +625,24 @@ fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, settings: *
     const options = &working_config.game_config;
     options.render_options.selected_pack = try allocator.dupe(u8, first_config.game_config.render_options.selected_pack);
 
-    if (settings.group) |group| {
-        // The group draws once more after a Back click, so the click applies at the end.
-        const back = dvui.button(@src(), "< Back", .{}, .{ .margin = .{ .y = 8 } });
-        defer if (back) {
-            settings.group = null;
-        };
-        dvui.labelNoFmt(@src(), group.title(), .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
-        const box = configBox(@src(), @backingInt(group), solid(24, 40, 28, 255), .{ .x = 16, .w = 16, .y = 8, .h = 8 });
-        defer box.deinit();
-        self.drawSettingsGroup(io, allocator, options, settings);
-    } else {
+    if (settings.group != null) self.settingsGroupPage(io, allocator, options, settings) else {
         dvui.labelNoFmt(@src(), "Settings", .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
         settingsGroupList(settings);
     }
     try self.commitSettings(io, allocator, first_config, &working_config);
+}
+
+/// Draws the open group under its Back button and title. A Back click clears the group after it draws.
+fn settingsGroupPage(self: *Ui, io: std.Io, allocator: std.mem.Allocator, options: *Game.Options, settings: *SettingsPage) void {
+    const group = settings.group orelse return;
+    const back = dvui.button(@src(), "< Back", .{}, .{ .margin = .{ .y = 8 } });
+    defer if (back) {
+        settings.group = null;
+    };
+    dvui.labelNoFmt(@src(), group.title(), .{}, .{ .font = .{ .size = 28 }, .gravity_x = 0.5 });
+    const box = configBox(@src(), @backingInt(group), config_fill, .{ .x = 16, .w = 16, .y = 8, .h = 8 });
+    defer box.deinit();
+    self.drawSettingsGroup(io, allocator, options, settings);
 }
 
 /// Stores the edited copy of `first_config` and takes ownership of its pack name.
@@ -666,6 +677,7 @@ fn settingsId(path: []const u8) usize {
 }
 
 const section_header_style: dvui.Options = .{
+    .expand = .horizontal,
     .color_fill = solid(44, 77, 44, 255),
     .margin = .{ .y = 8 },
     .padding = .{ .y = 8, .h = 8 },
@@ -697,11 +709,11 @@ fn configBox(src: std.lang.SourceLocation, id: usize, color_fill: dvui.ColorOrGr
 /// Draws a button per settings group under its category heading. A click opens that group.
 /// Admin edits the open world, so it lists only in a game.
 fn settingsGroupList(settings: *SettingsPage) void {
-    for (settings_categories) |category| {
+    for (&settings_categories) |*category| {
         settingsSubheading(category.title, settingsId(category.title));
         for (category.groups) |candidate| {
             if (candidate == .admin and !settings.in_game) continue;
-            const style = section_header_style.override(.{ .expand = .horizontal, .id_extra = @backingInt(candidate) });
+            const style = section_header_style.override(.{ .id_extra = @backingInt(candidate) });
             if (dvui.button(@src(), candidate.title(), .{}, style)) settings.group = candidate;
         }
     }
@@ -710,7 +722,7 @@ fn settingsGroupList(settings: *SettingsPage) void {
 /// Draws a toggle header and returns the open section's box, or null when collapsed.
 fn collapsibleSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8, id: usize, default_open: bool, padding_y: f32) ?*dvui.BoxWidget {
     if (!self.sectionHeader(id, default_open, section_header_style, "{s}", .{label})) return null;
-    return configBox(src, id, solid(24, 40, 28, 255), .{ .x = 16, .w = 16, .y = padding_y, .h = padding_y });
+    return configBox(src, id, config_fill, .{ .x = 16, .w = 16, .y = padding_y, .h = padding_y });
 }
 
 fn configSliderInt(name: []const u8, value: anytype, spec: generator_api.Spec, min: f64, max: f64, id: usize) void {
@@ -723,10 +735,7 @@ fn configSliderInt(name: []const u8, value: anytype, spec: generator_api.Spec, m
 fn settingsEnum(label: []const u8, comptime T: type, value: *T, id: usize) void {
     const row = configRow(label, id);
     defer row.deinit();
-    _ = dvui.dropdownEnum(@src(), T, .{ .choice = value }, .{ .null_selectable = false }, .{
-        .id_extra = configId(id, "value"),
-        .expand = .horizontal,
-    });
+    _ = dvui.dropdownEnum(@src(), T, .{ .choice = value }, .{ .null_selectable = false }, .{ .id_extra = configId(id, "value"), .expand = .horizontal });
 }
 
 fn settingsSubheading(label: []const u8, id: usize) void {
@@ -798,11 +807,7 @@ fn settingsColors(target: anytype, parent_id: usize, comptime prefix: []const u8
 fn settingsColor(name: []const u8, color: *[4]f32, id: usize) void {
     const row = configRow(name, id);
     defer row.deinit();
-    var hex_value: dvui.Color = .{
-        .r = colorByte(color[0]),
-        .g = colorByte(color[1]),
-        .b = colorByte(color[2]),
-    };
+    var hex_value: dvui.Color = .{ .r = colorByte(color[0]), .g = colorByte(color[1]), .b = colorByte(color[2]) };
     const result = dvui.textEntryColor(@src(), .{ .value = &hex_value, .allow_alpha = false }, .{
         .id_extra = id,
         .expand = .horizontal,
@@ -909,29 +914,7 @@ fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Alloca
     const contents = dvui.scrollArea(@src(), .{ .vertical_bar = .auto }, .{ .expand = .both });
     defer contents.deinit();
 
-    {
-        const warning = dvui.box(@src(), .{ .dir = .vertical }, .{
-            .expand = .horizontal,
-            .background = true,
-            .color_fill = solid(96, 24, 24, 255),
-            .border = .all(4),
-            .color_border = .red,
-            .padding = .{ .x = 16, .w = 16, .y = 12, .h = 12 },
-            .margin = .{ .y = 8 },
-        });
-        defer warning.deinit();
-
-        dvui.labelNoFmt(@src(), "WARNING: THIS WILL DELETE THE WORLD", .{}, .{
-            .font = .{ .size = 18 },
-            .color_fill = .white,
-            .gravity_x = 0.5,
-        });
-        dvui.labelNoFmt(@src(), "Recreating the terrain permanently deletes this world's saved chunks and regenerates them from the settings below.", .{}, .{
-            .color_fill = .white,
-            .gravity_x = 0.5,
-            .padding = .{ .y = 8, .h = 8 },
-        });
-    }
+    terrainDeleteWarning();
 
     const generator = &self.game.generator;
     dvui.labelNoFmt(@src(), generator.generator.info.name, .{}, .{ .font = .{ .size = 20 }, .gravity_x = 0.5 });
@@ -961,6 +944,30 @@ fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Alloca
     if (dvui.button(@src(), "Close", .{}, .{ .gravity_x = 0.5, .margin = .{ .y = 8 } })) {
         self.menu_state.terrain_developer_settings = false;
     }
+}
+
+fn terrainDeleteWarning() void {
+    const warning = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .expand = .horizontal,
+        .background = true,
+        .color_fill = solid(96, 24, 24, 255),
+        .border = .all(4),
+        .color_border = .red,
+        .padding = .{ .x = 16, .w = 16, .y = 12, .h = 12 },
+        .margin = .{ .y = 8 },
+    });
+    defer warning.deinit();
+
+    dvui.labelNoFmt(@src(), "WARNING: THIS WILL DELETE THE WORLD", .{}, .{
+        .font = .{ .size = 18 },
+        .color_fill = .white,
+        .gravity_x = 0.5,
+    });
+    dvui.labelNoFmt(@src(), "Recreating the terrain permanently deletes this world's saved chunks and regenerates them from the settings below.", .{}, .{
+        .color_fill = .white,
+        .gravity_x = 0.5,
+        .padding = .{ .y = 8, .h = 8 },
+    });
 }
 
 /// Binds `button` to the slot waiting for a press, or cancels the wait on Escape.
@@ -1198,31 +1205,32 @@ fn drawRenderingSettings(io: std.Io, allocator: std.mem.Allocator, render_option
 }
 
 fn drawSkySettings(self: *Ui, render_options: *RenderOptions) void {
+    const sky = &render_options.sky;
     settingsSubheading("Sun", settingsId("sky.sun"));
     settingsNumbers(render_options, settings_root_id, "sky.", .{.{ "Day/Night Cycle Length (seconds)", "day_length_sec", 0.001, null }});
-    settingsSliders(&render_options.sky, settings_root_id, "sky.", .{.{ "Sun Brightness", "sun_intensity", 0, 10 }});
-    settingsNumbers(&render_options.sky, settings_root_id, "sky.", .{
+    settingsSliders(sky, settings_root_id, "sky.", .{.{ "Sun Brightness", "sun_intensity", 0, 10 }});
+    settingsNumbers(sky, settings_root_id, "sky.", .{
         .{ "Sun Glow Strength", "sun_glow_power", 0, 1000 },
         .{ "Sun Size (radians)", "sun_angular_radius", 0, 0.2 },
     });
 
     settingsSubheading("Atmosphere", settingsId("sky.atmosphere"));
-    settingsNumbers(&render_options.sky, settings_root_id, "sky.", .{.{ "Horizon Transition", "transition_power", 0, 8 }});
-    settingsSliders(&render_options.sky, settings_root_id, "sky.", .{.{ "Exposure", "exposure", 0, 4 }});
+    settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Horizon Transition", "transition_power", 0, 8 }});
+    settingsSliders(sky, settings_root_id, "sky.", .{.{ "Exposure", "exposure", 0, 4 }});
 
     settingsSubheading("Night Sky", settingsId("sky.night"));
-    settingsNumbers(&render_options.sky, settings_root_id, "sky.", .{
+    settingsNumbers(sky, settings_root_id, "sky.", .{
         .{ "Distant Planet Count", "planet_count", 0, 4 },
         .{ "Star Density", "star_density", 0, 200 },
     });
-    settingsSliders(&render_options.sky, settings_root_id, "sky.", .{
+    settingsSliders(sky, settings_root_id, "sky.", .{
         .{ "Star Brightness Minimum", "star_brightness_min", Config.star_brightness_range.min, Config.star_brightness_range.max },
         .{ "Star Brightness Maximum", "star_brightness_max", Config.star_brightness_range.min, Config.star_brightness_range.max },
     });
 
     if (self.collapsibleSection(@src(), "Colors and Details", settingsId("sky.advanced"), false, 8)) |advanced| {
         defer advanced.deinit();
-        drawAdvancedSkySettings(&render_options.sky, settingsId("sky.advanced"));
+        drawAdvancedSkySettings(sky, settingsId("sky.advanced"));
     }
 }
 
@@ -1297,14 +1305,6 @@ const selected_slot_color = solid(90, 140, 220, 255);
 const slot_border_color = solid(150, 150, 150, 160);
 const item_icon_size: f32 = 36;
 const hotbar_gap: f32 = 12;
-
-/// Hotbar along the bottom. Number keys move the selection. Slots do not take
-/// clicks: play has no cursor, and the inventory page draws its own clickable hotbar.
-fn hotbar(self: *Ui) void {
-    const column = bottomColumn();
-    defer column.deinit();
-    self.gridPanel(.hotbar, null);
-}
 
 /// The column the hotbar sits in, so the inventory page can draw the hotbar in the same place.
 fn bottomColumn() *dvui.BoxWidget {
@@ -1482,7 +1482,7 @@ fn newGameMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
 
     self.sidebar();
 
-    const options = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .color_fill = solid(48, 77, 84, 225) });
+    const options = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true, .color_fill = page_fill });
     defer options.deinit();
 
     const content = pageContent(1);
@@ -1492,6 +1492,7 @@ fn newGameMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
 
     const create = dvui.button(@src(), "Create World", .{}, .{ .gravity_x = 0.5, .color_fill = .blue, .margin = .all(16), .expand = .horizontal, .padding = .{ .y = 16, .h = 16 } });
 
+    // The name entry closes here so the rest of the page draws under the content box.
     {
         const world_name_widget = dvui.textEntry(@src(), .{ .placeholder = "World Name" }, .{ .gravity_x = 0.5 });
         defer world_name_widget.deinit();
@@ -1511,7 +1512,7 @@ fn newGameMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
 fn ensureNewGameGenerator(self: *Ui, allocator: std.mem.Allocator) !void {
     const generators = self.generators.generators.items;
     if (self.new_game.generator != null or generators.len == 0) return;
-    const initial = for (generators, 0..) |generator, i| {
+    const initial = for (generators, 0..) |*generator, i| {
         if (std.mem.eql(u8, generator.info.name, Game.WorldOptions.default.generator_name)) break i;
     } else 0;
     try self.selectNewGameGenerator(allocator, initial);
@@ -1523,10 +1524,10 @@ fn createWorld(self: *Ui, io: std.Io, allocator: std.mem.Allocator, world_name: 
     if (std.mem.findScalar(u8, world_name, '/') != null) return error.InvalidName;
 
     std.log.info("Creating world: {s}", .{world_name});
-    var worlds_dir = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{});
+    const worlds_dir = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{});
     defer worlds_dir.close(io);
     if (try worldExists(io, worlds_dir, world_name)) return error.WorldNameExists;
-    var world_folder = try worlds_dir.createDirPathOpen(io, world_name, .{});
+    const world_folder = try worlds_dir.createDirPathOpen(io, world_name, .{});
     defer world_folder.close(io);
     const game_path = try std.Io.Dir.path.join(allocator, &.{ self.worlds_path, world_name });
     defer allocator.free(game_path);
@@ -1536,7 +1537,7 @@ fn createWorld(self: *Ui, io: std.Io, allocator: std.mem.Allocator, world_name: 
         .spawn = self.new_game.spawn_config,
     };
     try world_options.save(io, game_path);
-    try self.saveGeneratorConfig(allocator, io, game_path);
+    try self.saveGeneratorConfig(io, allocator, game_path);
     // Mark the list stale before the fallible open so a failed open still refreshes.
     self.world_list_dirty = true;
     try self.openGame(io, allocator, game_path);
@@ -1550,7 +1551,7 @@ fn worldExists(io: std.Io, dir: std.Io.Dir, name: []const u8) !bool {
     return true;
 }
 
-fn saveGeneratorConfig(self: *Ui, allocator: std.mem.Allocator, io: std.Io, game_path: []const u8) !void {
+fn saveGeneratorConfig(self: *Ui, io: std.Io, allocator: std.mem.Allocator, game_path: []const u8) !void {
     const generator = self.newGameGenerator() orelse return;
     const config = self.new_game.generator.?.config;
     generator.api.config_set_seeds(&io, config);
@@ -1612,7 +1613,7 @@ fn mainPage(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
 
     self.sidebar();
 
-    const menu = dvui.box(@src(), .{}, .{ .background = false, .color_fill = solid(24, 24, 24, 255), .expand = .both });
+    const menu = dvui.box(@src(), .{}, .{ .expand = .both });
     defer menu.deinit();
 
     const top = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
@@ -1641,7 +1642,7 @@ fn sidebar(self: *Ui) void {
 }
 
 const FolderData = struct {
-    access_time: std.Io.Timestamp,
+    changed_time: std.Io.Timestamp,
     name: []const u8,
 };
 
@@ -1671,7 +1672,7 @@ fn continueMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
     }
 
     if (self.world_list_dirty) try self.refreshWorldList(io, allocator);
-    for (self.world_list.items, 0..) |item, i| {
+    for (self.world_list.items, 0..) |*item, i| {
         const game = menuCard(@src(), .{ .id_extra = i, .expand = .vertical });
         defer game.deinit();
 
@@ -1697,9 +1698,8 @@ fn continueMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
     if (self.delete_world) |index| try self.deleteWorldDialog(io, self.world_list.items[index].name);
 }
 
-/// Reads the worlds folder again and sorts the list with the newest world first.
 fn refreshWorldList(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
-    var worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{ .open_options = .{ .iterate = true } });
+    const worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{ .open_options = .{ .iterate = true } });
     defer worlds_folder.close(io);
     // The pending deletion indexes the old list, so a refresh dismisses it.
     self.delete_world = null;
@@ -1708,7 +1708,7 @@ fn refreshWorldList(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
     while (try it.next(io)) |item| {
         if (item.kind != .directory) continue;
         const stat = try worlds_folder.statFile(io, item.name, .{});
-        const world: FolderData = .{ .access_time = stat.ctime, .name = try allocator.dupe(u8, item.name) };
+        const world: FolderData = .{ .changed_time = stat.ctime, .name = try allocator.dupe(u8, item.name) };
         errdefer allocator.free(world.name);
         try self.world_list.append(allocator, world);
     }
@@ -1742,7 +1742,7 @@ fn deleteWorldDialog(self: *Ui, io: std.Io, name: []const u8) !void {
         self.delete_world = null;
         // A failed removal can leave a stale entry, so refresh the list on every path.
         self.world_list_dirty = true;
-        var worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{});
+        const worlds_folder = try std.Io.Dir.cwd().createDirPathOpen(io, self.worlds_path, .{});
         defer worlds_folder.close(io);
         return worlds_folder.deleteTree(io, name);
     }
@@ -1752,7 +1752,7 @@ fn deleteWorldDialog(self: *Ui, io: std.Io, name: []const u8) !void {
 }
 
 fn newerFirst(_: void, a: FolderData, b: FolderData) bool {
-    return a.access_time.nanoseconds > b.access_time.nanoseconds;
+    return a.changed_time.nanoseconds > b.changed_time.nanoseconds;
 }
 
 fn openGame(self: *Ui, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
@@ -1800,6 +1800,7 @@ fn drawConfigTree(self: *Ui, allocator: std.mem.Allocator, tree: *generator_api.
 
 const config_root_id: usize = 0x7465727261696e;
 
+/// Hashes the config path under `parent_id`, so a widget id follows the path and not the draw order.
 fn configId(parent_id: usize, name: []const u8) usize {
     return @intCast(std.hash.Wyhash.hash(parent_id, name));
 }
@@ -1865,7 +1866,7 @@ fn drawArray(self: *Ui, allocator: std.mem.Allocator, name: []const u8, array: *
             .padding = .{ .y = 6, .h = 6 },
         }, "Item {d}", .{i + 1})) continue;
 
-        const item_box = configBox(@src(), configId(item_id, "contents"), solid(24, 40, 28, 255), .{ .x = 12, .w = 12, .y = 4, .h = 4 });
+        const item_box = configBox(@src(), configId(item_id, "contents"), config_fill, .{ .x = 12, .w = 12, .y = 4, .h = 4 });
         defer item_box.deinit();
         if (item.value == .group) drawParams(self, allocator, &item.value.group.params, item_id);
         if (dvui.button(@src(), "Remove", .{}, .{ .id_extra = configId(item_id, "remove") })) {
@@ -1931,7 +1932,9 @@ fn configTextString(allocator: std.mem.Allocator, name: []const u8, value: *[]co
 fn configChoiceDropdown(name: []const u8, spec: generator_api.Spec, choice: *usize, id: usize) void {
     const row = configRow(name, id);
     defer row.deinit();
-    if (choice.* >= spec.entries.len and spec.entries.len > 0) choice.* = 0;
+    // dvui reads `entries[choice.*]`, so an empty list has no entry to show.
+    if (spec.entries.len == 0) return;
+    if (choice.* >= spec.entries.len) choice.* = 0;
     _ = dvui.dropdown(@src(), spec.entries, .{ .choice = choice }, .{}, .{ .id_extra = id, .expand = .horizontal });
 }
 

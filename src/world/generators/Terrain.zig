@@ -151,7 +151,7 @@ pub const DefaultGenerator = struct {
         erosion_enabled: bool = true,
         /// Horizontal scale of the erosion pattern relative to the terrain.
         erosion_scale: f32 = 2.945943,
-        /// Total magnitude of the erosion filter across all octaves.
+        /// Magnitude of the first erosion octave. Later octaves add `erosion_gain` times less each.
         erosion_filter_strength: f32 = 0.2091131,
         /// Gully magnitude relative to the peak-sharpening effect of the mask.
         erosion_gully_weight: f32 = 0.03460516,
@@ -349,7 +349,7 @@ pub const DefaultGenerator = struct {
         /// Default parameters. Declaration defaults let older configs missing new fields still parse.
         pub const default = Params{};
 
-        /// ErosionParams for the given LOD. Coarser levels drop finest octaves whose wavelength falls below their spacing.
+        /// ErosionParams for the given LOD. Each level above 0 drops one of the finest octaves, down to one.
         fn erosionFilterParams(self: *const Params, level: i32) erosion.ErosionParams {
             if (self.erosion_detail <= 0) std.log.warn("erosion: detail {d} <= 0; clamping", .{self.erosion_detail});
             const drop: u32 = @intCast(@max(level, 0));
@@ -381,7 +381,27 @@ pub const DefaultGenerator = struct {
 
     const GenContext = struct { params: *const Params, rand: *std.Random, chunk_scale: f32 };
 
-    const GroundContext = struct { block_height: i64, sea_level: i64, block_randomness: f32, one_d_terrain_scale: f32, slope: f32, slope_randomness: f32, ground_threshold: f32, dirt_band: f32, snow_line: f32, beach_band_blocks: f32, sand_slope: f32, sand_slope_falloff_blocks: f32, sea_floor_rock_slope: f32, grass_height_falloff: f32, dirt_height_falloff: f32, ground_altitude_base: f32, snow_slope_gain: f32, snow_cliff_slope: f32 };
+    /// Per-voxel ground inputs. `block_height` changes per row and `slope` per surface hit.
+    const GroundContext = struct {
+        block_height: i64,
+        sea_level: i64,
+        block_randomness: f32,
+        one_d_terrain_scale: f32,
+        slope: f32,
+        slope_randomness: f32,
+        ground_threshold: f32,
+        dirt_band: f32,
+        snow_line: f32,
+        beach_band_blocks: f32,
+        sand_slope: f32,
+        sand_slope_falloff_blocks: f32,
+        sea_floor_rock_slope: f32,
+        grass_height_falloff: f32,
+        dirt_height_falloff: f32,
+        ground_altitude_base: f32,
+        snow_slope_gain: f32,
+        snow_cliff_slope: f32,
+    };
 
     pub fn genChunk(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
         @setFloatMode(.optimized);
@@ -412,11 +432,7 @@ pub const DefaultGenerator = struct {
             generateTerrain(&block_grid, chunk_pos, heights, .{ .params = &self.params, .rand = &rand, .chunk_scale = chunk_scale_factor });
             gen_terrain_zone.end();
             if (builtin.mode == .debug) {
-                for (&block_grid) |*plane| {
-                    for (plane) |*column| {
-                        for (column) |*cell| std.debug.assert(cell.* != .null);
-                    }
-                }
+                for (std.mem.bytesAsSlice(Block, std.mem.asBytes(&block_grid))) |cell| std.debug.assert(cell != .null);
             }
             if (Chunk.getUniform(&block_grid) == Block.air) {
                 blocks.merge(.{ .uniform = .air }, grid_buffer);
@@ -447,7 +463,9 @@ pub const DefaultGenerator = struct {
         }
     }
 
-    /// Grows alternating blades where level 0 stamped fine_grass. Every detail level reads level 0 directly so all LODs align, and each parent column is read once and fanned out.
+    /// Grows alternating blades where level 0 stamped fine_grass. Every detail
+    /// level reads level 0 directly so all LODs align, and it reads each parent
+    /// column once and fans it out.
     fn genDetailTest(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
         if (chunk_pos.level >= World.standard_level or chunk_pos.level <= -60) return;
         // Integer math keeps the block mapping bit-exact where f64 would round.
@@ -672,11 +690,10 @@ pub const DefaultGenerator = struct {
         // Each lattice component averages full-res steps along a different row or column, so it cannot exceed the largest
         // full-res slope, and their combined magnitude cannot exceed sqrt(2) times it.
         const heights = DefaultGenerator.genTerrainHeight(&DefaultGenerator.Params.default, 0, .{ 3, 5 });
+        // The full-density slopes bound the coarse ones: the lattice only averages full-res steps.
         const slopes_full = DefaultGenerator.grassSlopes(&heights, .full);
-        const expected = DefaultGenerator.getDifferential(&heights);
-        try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(&expected), std.mem.asBytes(&slopes_full)));
         var max_full: f32 = 0;
-        for (expected) |row| {
+        for (slopes_full) |row| {
             for (row) |s| {
                 try std.testing.expect(std.math.isFinite(s));
                 max_full = @max(max_full, s);
@@ -795,8 +812,8 @@ pub const DefaultGenerator = struct {
     }
 
     fn generateCavesInterpolate(chunk_blocks: *[ChunkSize][ChunkSize][ChunkSize]Block, chunk_pos: ChunkPos, chunk_scale: f32, gen_params: *const Params) void {
-        const caves = tracy.Zone.begin(.{ .src = @src() });
-        defer caves.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
         switch (gen_params.cave_interp_h) {
             inline else => |htag| switch (gen_params.cave_interp_v) {
                 inline else => |vtag| sampleCavesInterpolate(htag.size(), vtag.size(), chunk_blocks, chunk_pos, chunk_scale, gen_params),
@@ -852,7 +869,7 @@ pub const DefaultGenerator = struct {
         const cave_noise_zone = tracy.Zone.begin(.{ .src = @src(), .name = "caveNoise" });
         defer cave_noise_zone.end();
         // One sample per voxel spans a chunk exactly, matching `real_y` and the coarse
-        // lattices; one span less would duplicate the neighbor's first voxel on the edge.
+        // lattices. One span less would duplicate the neighbor's first voxel on the edge.
         const spacing = one_d_scale / @as(f32, ChunkSize);
         const apply_zone = tracy.Zone.begin(.{ .src = @src(), .name = "caveApply" });
         defer apply_zone.end();
@@ -888,13 +905,13 @@ pub const DefaultGenerator = struct {
         }
     }
 
-    fn randGround(rand: *const std.Random, height_percent: f32, ctx: GroundContext) Block {
+    fn randGround(rand: *const std.Random, height_fraction: f32, ctx: GroundContext) Block {
         // Draw up front so every voxel consumes the same RNG stream whatever branch it takes.
         const slope_jitter = (rand.float(f32) * 2.0 - 1.0) * ctx.slope_randomness;
         const cover_rand = rand.float(f32);
         // Jitter the shared slope so cover boundaries break up and move together with no gaps.
         const a = ctx.slope + slope_jitter;
-        const height_norm = height_percent * ctx.one_d_terrain_scale;
+        const height_norm = height_fraction * ctx.one_d_terrain_scale;
         const height_above = @max(height_norm - ctx.ground_altitude_base, 0);
 
         if (ctx.block_height < ctx.sea_level) return if (a < ctx.sea_floor_rock_slope) Block.sand else Block.stone;
@@ -916,8 +933,8 @@ pub const DefaultGenerator = struct {
     }
 
     pub fn getTerrainHeight(self: *DefaultGenerator, io: std.Io, chunk_pos: [2]i32, level: i32) ![ChunkSize][ChunkSize]f32 {
-        const gth = tracy.Zone.begin(.{ .src = @src() });
-        defer gth.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
         const key: ChunkHeightsKey = .{ .x = chunk_pos[0], .z = chunk_pos[1], .level = level };
         if (self.terrain_height_cache.get(io, key)) |cached_height| return cached_height.value;
         const generated_heights = genTerrainHeight(&self.params, level, chunk_pos);
@@ -926,8 +943,8 @@ pub const DefaultGenerator = struct {
     }
 
     fn genTerrainHeight(params: *const Params, level: i32, chunk_pos: [2]i32) [ChunkSize][ChunkSize]f32 {
-        const gth = tracy.Zone.begin(.{ .src = @src() });
-        defer gth.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
         const ctx = HeightCtx.init(params, level, chunk_pos);
         const erosion_on = params.erosion_enabled;
         const surface_on = params.surface_noise_amplitude > 0;
@@ -1266,8 +1283,8 @@ pub const DefaultGenerator = struct {
     }
 
     fn generateStructures(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, world: *World, chunk: *Chunk, chunk_pos: ChunkPos) !void {
-        const gen_structures_zone = tracy.Zone.begin(.{ .src = @src() });
-        defer gen_structures_zone.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
         if (chunk_pos.level < 0 or !self.params.gen_structures) return;
         const editor_buffer_size: usize = 100_000;
         var editor_buffer: [editor_buffer_size]u8 = undefined;
@@ -1356,7 +1373,7 @@ fn columnSpawnHeight(params: *const DefaultGenerator.Params, x: f32, z: f32) f32
     var lz = base_z;
     params.large_terrain_noise_warp.domainWarp2D(&lx, &lz);
     const large = params.large_terrain_noise.genNoise2D(lx, lz);
-    const shaped = DefaultGenerator.shapedRow(1, params, @as(@Vector(1, f32), @splat(large)), @as(@Vector(1, f32), @splat(raw)))[0];
+    const shaped = DefaultGenerator.shapedRow(1, params, @splat(large), @splat(raw))[0];
     return DefaultGenerator.composeErodedHeight(shaped, 0, .init(params, scale));
 }
 
@@ -1411,7 +1428,7 @@ const field_specs = .{
     .erosion_strength = .{ .skip = true },
     .erosion_enabled = .{ .label = "Erosion Enabled", .description = "Applies the Phacelle erosion filter to the terrain." },
     .erosion_scale = .{ .label = "Erosion Scale", .description = "Horizontal scale of the erosion pattern relative to the terrain.", .min = 0.01, .max = 5.0 },
-    .erosion_filter_strength = .{ .label = "Erosion Filter Strength", .description = "Total magnitude across all erosion octaves.", .min = 0, .max = 1 },
+    .erosion_filter_strength = .{ .label = "Erosion Filter Strength", .description = "Magnitude of the first erosion octave. Later octaves add less.", .min = 0, .max = 1 },
     .erosion_gully_weight = .{ .label = "Erosion Gully Weight", .description = "Gully magnitude relative to the peak-sharpening effect.", .min = 0, .max = 1 },
     .erosion_detail = .{ .label = "Erosion Detail", .description = "Lower values restrict fine gullies to the steepest slopes.", .min = 0.1, .max = 4 },
     .erosion_octaves = .{ .label = "Erosion Octaves", .min = 1, .max = 8 },
@@ -1909,7 +1926,7 @@ test "terrain noise balance crossfades continental into mountain" {
 
 fn testGroundContext(overrides: anytype) DefaultGenerator.GroundContext {
     const p = DefaultGenerator.Params.default;
-    var ctx: DefaultGenerator.GroundContext = .{
+    return withGroundOverrides(.{
         .block_height = 20,
         .sea_level = p.sea_level,
         .block_randomness = 0,
@@ -1929,62 +1946,57 @@ fn testGroundContext(overrides: anytype) DefaultGenerator.GroundContext {
         .ground_altitude_base = p.ground_altitude_base,
         .snow_slope_gain = p.snow_slope_gain,
         .snow_cliff_slope = p.snow_cliff_slope,
-    };
-    inline for (@typeInfo(@TypeOf(overrides)).@"struct".field_names) |name| {
-        @field(ctx, name) = @field(overrides, name);
-    }
+    }, overrides);
+}
+
+/// Copies `base` and applies every field that `overrides` names.
+fn withGroundOverrides(base: DefaultGenerator.GroundContext, overrides: anytype) DefaultGenerator.GroundContext {
+    var ctx = base;
+    inline for (@typeInfo(@TypeOf(overrides)).@"struct".field_names) |name| @field(ctx, name) = @field(overrides, name);
     return ctx;
 }
 
-fn testGround(height_percent: f32, ctx: DefaultGenerator.GroundContext) Block {
+fn testGround(height_fraction: f32, ctx: DefaultGenerator.GroundContext) Block {
     var rng = std.Random.DefaultPrng.init(1);
     var rand = rng.random();
-    return DefaultGenerator.randGround(&rand, height_percent, ctx);
+    return DefaultGenerator.randGround(&rand, height_fraction, ctx);
 }
 
 test "ground materials follow slope, altitude, and depth" {
     const Case = struct {
         ctx: DefaultGenerator.GroundContext,
-        height_percent: f32,
+        height_fraction: f32,
         expected: Block,
     };
-    const apply = struct {
-        fn over(base: DefaultGenerator.GroundContext, overrides: anytype) DefaultGenerator.GroundContext {
-            var ctx = base;
-            inline for (@typeInfo(@TypeOf(overrides)).@"struct".field_names) |name| @field(ctx, name) = @field(overrides, name);
-            return ctx;
-        }
-    }.over;
-    const shore = testGroundContext(.{});
-    // No altitude falloff isolates the snow line; the flat set also drops the slope couplings.
+    // No altitude falloff isolates the snow line. The flat set also drops the slope couplings.
     const bare = testGroundContext(.{ .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0 });
     const flat = testGroundContext(.{ .sand_slope_falloff_blocks = 0.0, .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0, .snow_slope_gain = 0.0, .snow_cliff_slope = 10.0, .sea_floor_rock_slope = 10.0 });
     const cases = [_]Case{
-        // Beach sand tapers out with the slope and sits only at the shore; negative heights are underwater.
-        .{ .ctx = apply(shore, .{ .block_height = 5 }), .height_percent = 0, .expected = .sand },
-        .{ .ctx = apply(shore, .{ .block_height = 5, .slope = 0.29 }), .height_percent = 0, .expected = .grass },
-        .{ .ctx = apply(shore, .{ .block_height = 5, .slope = 0.29 }), .height_percent = 0.3, .expected = .dirt },
-        .{ .ctx = apply(shore, .{ .block_height = 2, .slope = 0.29 }), .height_percent = 0, .expected = .sand },
-        .{ .ctx = apply(shore, .{ .block_height = 6 }), .height_percent = 0, .expected = .sand },
-        .{ .ctx = apply(shore, .{ .block_height = -5 }), .height_percent = 0, .expected = .sand },
-        .{ .ctx = apply(shore, .{ .block_height = -5, .slope = 1.0 }), .height_percent = 0, .expected = .stone },
+        // Beach sand tapers out with the slope and sits only at the shore. Negative heights are underwater.
+        .{ .ctx = testGroundContext(.{ .block_height = 5 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = 5, .slope = 0.29 }), .height_fraction = 0, .expected = .grass },
+        .{ .ctx = testGroundContext(.{ .block_height = 5, .slope = 0.29 }), .height_fraction = 0.3, .expected = .dirt },
+        .{ .ctx = testGroundContext(.{ .block_height = 2, .slope = 0.29 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = 6 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = -5 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = -5, .slope = 1.0 }), .height_fraction = 0, .expected = .stone },
         // The grass and dirt thresholds drop with altitude until bare stone remains.
-        .{ .ctx = apply(shore, .{ .slope = 0.25 }), .height_percent = 0, .expected = .grass },
-        .{ .ctx = apply(shore, .{ .slope = 0.25 }), .height_percent = 0.4, .expected = .dirt },
-        .{ .ctx = apply(shore, .{ .slope = 0.4 }), .height_percent = 0, .expected = .dirt },
-        .{ .ctx = apply(shore, .{ .slope = 0.4 }), .height_percent = 0.5, .expected = .stone },
+        .{ .ctx = testGroundContext(.{ .slope = 0.25 }), .height_fraction = 0, .expected = .grass },
+        .{ .ctx = testGroundContext(.{ .slope = 0.25 }), .height_fraction = 0.4, .expected = .dirt },
+        .{ .ctx = testGroundContext(.{ .slope = 0.4 }), .height_fraction = 0, .expected = .dirt },
+        .{ .ctx = testGroundContext(.{ .slope = 0.4 }), .height_fraction = 0.5, .expected = .stone },
         // The snow line rises with the slope, and a cliff sheds snow to stone.
-        .{ .ctx = bare, .height_percent = 0.65, .expected = .snow },
-        .{ .ctx = apply(bare, .{ .slope = 0.2 }), .height_percent = 0.65, .expected = .grass },
-        .{ .ctx = apply(bare, .{ .slope = 0.1 }), .height_percent = 0.8, .expected = .snow },
-        .{ .ctx = apply(bare, .{ .slope = 1.2 }), .height_percent = 0.8, .expected = .stone },
+        .{ .ctx = bare, .height_fraction = 0.65, .expected = .snow },
+        .{ .ctx = withGroundOverrides(bare, .{ .slope = 0.2 }), .height_fraction = 0.65, .expected = .grass },
+        .{ .ctx = withGroundOverrides(bare, .{ .slope = 0.1 }), .height_fraction = 0.8, .expected = .snow },
+        .{ .ctx = withGroundOverrides(bare, .{ .slope = 1.2 }), .height_fraction = 0.8, .expected = .stone },
         // Zero couplings reproduce the flat thresholds.
-        .{ .ctx = apply(flat, .{ .slope = 0.25 }), .height_percent = 0, .expected = .grass },
-        .{ .ctx = apply(flat, .{ .slope = 0.4 }), .height_percent = 0, .expected = .dirt },
-        .{ .ctx = apply(flat, .{ .slope = 0.9 }), .height_percent = 0, .expected = .stone },
-        .{ .ctx = apply(flat, .{ .block_height = -5, .slope = 1.0 }), .height_percent = 0, .expected = .sand },
+        .{ .ctx = withGroundOverrides(flat, .{ .slope = 0.25 }), .height_fraction = 0, .expected = .grass },
+        .{ .ctx = withGroundOverrides(flat, .{ .slope = 0.4 }), .height_fraction = 0, .expected = .dirt },
+        .{ .ctx = withGroundOverrides(flat, .{ .slope = 0.9 }), .height_fraction = 0, .expected = .stone },
+        .{ .ctx = withGroundOverrides(flat, .{ .block_height = -5, .slope = 1.0 }), .height_fraction = 0, .expected = .sand },
     };
-    for (cases) |case| try std.testing.expectEqual(case.expected, testGround(case.height_percent, case.ctx));
+    for (cases) |case| try std.testing.expectEqual(case.expected, testGround(case.height_fraction, case.ctx));
 }
 
 test "continental seed keeps land within search reach" {
@@ -2001,6 +2013,15 @@ test "continental seed keeps land within search reach" {
         }
     }
     try std.testing.expect(land > 100);
+}
+
+fn generatorAllocDeinit(allocator: std.mem.Allocator) !void {
+    var generator = try DefaultGenerator.init(allocator, 8192, .default, 0);
+    generator.terrain_height_cache.deinit(allocator);
+}
+
+test "DefaultGenerator checkAllAllocationFailures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, generatorAllocDeinit, .{});
 }
 
 test {

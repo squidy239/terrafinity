@@ -15,8 +15,7 @@ const ChunkStreamer = @This();
 /// Extra chunks each window holds past the keep set, so a lingering mesh survives
 /// this much travel at its level before eviction detaches it.
 const lingering_margin = 2;
-/// The streamer drops a detached mesh farther than this many window radii from the
-/// player even while nothing covers it yet, which bounds the set and clears teleports.
+/// Drop a detached mesh beyond this many window half extents, which bounds the set and clears a teleport.
 const detached_reach = 2;
 /// Streaming settings must hold still this long before the clipmap is rebuilt,
 /// so dragging a slider rebuilds once, on release.
@@ -422,8 +421,7 @@ fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, h
     const candidates = streamer.loads.items[0..unique];
     for (candidates) |pos| streamer.loads_in_flight.putAssumeCapacityNoClobber(pos, {});
 
-    // One dispatcher per level: when the pool is full, `async` runs a load inline on
-    // its dispatcher, and the other levels keep spawning on the threads that free up.
+    // One dispatcher per level. A full pool runs `async` inline on its dispatcher. The other levels keep spawning on the threads that free up.
     var group: std.Io.Group = .init;
     var rest = candidates;
     while (rest.len > 0) {
@@ -461,7 +459,7 @@ fn ring(clipmap: *const ChunkClipmap, pos: World.ChunkPos) u32 {
     return @reduce(.Max, @abs(pos.position - clipmap.levelAt(pos.level).?.center));
 }
 
-/// Removes lingering chunks that something covers again, keeping the rest for a later pass.
+/// Forgets each lingering chunk back in the keep set and removes the mesh of one outside it that something else covers.
 fn unloadLingering(streamer: *ChunkStreamer, io: std.Io, host: anytype) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "ChunkStreamer.unloadLingering" });
     defer zone.end();
@@ -495,9 +493,7 @@ fn canUnload(streamer: *ChunkStreamer, pos: World.ChunkPos, state: ChunkClipmap.
         ancestor = ancestor.parent();
         if (clipmap.get(ancestor).?.mesh != .active) continue;
         if (state.allCoveredChildren()) return true;
-        // Keep this mesh while the player is close enough that the loader
-        // could still be refining the area, so a stale low-res view does
-        // not flash before the higher-res chunks land.
+        // Keep this mesh while the loader can still refine the area near the player. A stale low-res view must not flash before the higher-res chunks land.
         const refine_region: ChunkClipmap.Region = .{ .center = clipmap.levelAt(pos.level).?.center, .outer = horizontal(current.settings.render_distance / @as(@Vector(2, u32), @splat(World.scale_factor))) };
         return !refine_region.contains(pos.position);
     }
@@ -529,11 +525,9 @@ fn unloadDetached(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, 
                 streamer.markActive(pos, state);
                 if (!current.keeps(pos)) try streamer.lingering.put(gpa, pos, {});
             }
-        } else if (!streamer.detachedShownElsewhere(pos)) {
-            continue;
-        } else {
+        } else if (streamer.detachedShownElsewhere(pos)) {
             try host.removeMesh(io, pos);
-        }
+        } else continue;
         streamer.detached.removeByPtr(pos_ptr);
     }
 }

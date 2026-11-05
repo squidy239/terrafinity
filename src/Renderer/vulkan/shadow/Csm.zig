@@ -15,7 +15,7 @@ pub const max_map_size = 8192;
 pub const min_tile_size = 64;
 /// Keeps the redraw budget positive, since the renderer draws one due tile anyway.
 pub const min_budget_ms = 0.1;
-/// Memory the depth array may take; over it, the settings trim the cascade count instead of
+/// Memory the depth array may take. Over it, the settings trim the cascade count instead of
 /// letting the allocation fail. The default 4096 map with 12 cascades needs 832 MiB.
 pub const max_image_bytes = 1 << 30;
 /// Bytes per texel of the widest depth format `pickDepthFormat` may fall back to.
@@ -34,8 +34,8 @@ const clamped_split_near: f32 = 1.0;
 const day_dawn: f32 = -0.1;
 const day_dusk: f32 = 0.25;
 
-/// Sun elevation length below which the horizontal direction is degenerate.
-const degenerate_horizon_eps: f32 = 1e-6;
+/// Length below which `normalize3f` falls back to straight down, and below which a sun's horizontal part counts as degenerate.
+const degenerate_length_eps: f32 = 1e-6;
 
 /// Tiles the camera may drift from the window center before it moves. The value is past half a
 /// tile, so an oscillating camera does not redraw a row each frame.
@@ -54,7 +54,7 @@ pub const ShadowConfig = struct {
     min_split_radius: f32 = 4.0,
     /// Texels per side of one cached tile: a power of two giving 4 to 16 tiles per side.
     shadow_tile_size: u32 = 256,
-    /// GPU milliseconds per frame that the redraws may spend. One tile always draws.
+    /// Milliseconds per frame the tile redraws may spend. A tile costs the larger of its GPU and CPU record time.
     shadow_budget_ms: f32 = 1.0,
     /// Near-cascade frames between re-latches. Outer cascades ramp toward `relatch_max_frames`.
     relatch_min_frames: u32 = 64,
@@ -192,7 +192,7 @@ fn cross3f(a: Vec3f, b: Vec3f) Vec3f {
 
 pub fn normalize3f(v: Vec3f) Vec3f {
     const length_squared = dot3f(v, v);
-    if (length_squared <= degenerate_horizon_eps * degenerate_horizon_eps) return .{ 0, -1, 0 };
+    if (length_squared <= degenerate_length_eps * degenerate_length_eps) return .{ 0, -1, 0 };
     return v / @as(Vec3f, @splat(@sqrt(length_squared)));
 }
 
@@ -213,7 +213,7 @@ pub fn clampSunElevation(sun_dir: Vec3f, min_elevation_deg: f32) Vec3f {
     const horizontal = sun_dir * Vec3f{ 1.0, 0.0, 1.0 };
     const horiz_len = @sqrt(dot3f(horizontal, horizontal));
     // At/above the minimum elevation, or straight overhead (degenerate azimuth), leave alone.
-    if (elevation >= min_rad or horiz_len < degenerate_horizon_eps) return normalize3f(sun_dir);
+    if (elevation >= min_rad or horiz_len < degenerate_length_eps) return normalize3f(sun_dir);
     return horizontal * @as(Vec3f, @splat(@cos(min_rad) / horiz_len)) + Vec3f{ 0.0, @sin(min_rad), 0.0 };
 }
 
@@ -293,14 +293,14 @@ pub fn recenteredWindow(window_min: [2]i64, camera_tile: [2]f64, tiles_per_side:
     return if (std.meta.eql(moved, window_min)) null else moved;
 }
 
-/// The layer slot a world tile wraps into.
+/// The layer a world tile wraps into.
 pub fn layerTile(world_tile: i64, tiles_per_side: u32) u32 {
     return @intCast(@mod(world_tile, @as(i64, tiles_per_side)));
 }
 
-/// The window's world tile that wraps into the layer slot, the inverse of `layerTile`.
-pub fn windowTile(window_min: i64, layer_slot: u32, tiles_per_side: u32) i64 {
-    return window_min + @mod(layer_slot - window_min, @as(i64, tiles_per_side));
+/// The world tile that wraps into `layer_coord`, the inverse of `layerTile`.
+pub fn windowTile(window_min: i64, layer_coord: u32, tiles_per_side: u32) i64 {
+    return window_min + @mod(layer_coord - window_min, @as(i64, tiles_per_side));
 }
 
 /// Inclusive world tile range a light-space box covers, clipped to the window. Null when it misses.
@@ -473,11 +473,12 @@ test "viewProjAtOrigin maps corners, stays origin-independent and holds far out"
     // center as a world point and projecting it back with the f32 basis would miss by tens of blocks here.
     const far_view: Vec3d = .{ 1_000_000_000.3, 64.81, -1_000_000_000.6 };
     const camera = box.basis.project(far_view);
-    const far_box: OrthoBox = .{ .center_light = .{ camera[0] + 1000.0, camera[1] - 250.0, camera[2] + 40.0 }, .radius = box.radius, .near_plane = box.near_plane, .far_plane = box.far_plane, .basis = box.basis };
+    var far_box = box;
+    far_box.center_light = .{ camera[0] + 1000.0, camera[1] - 250.0, camera[2] + 40.0 };
     const point: Vec3d = far_view + Vec3d{ 500.0, 120.0, -300.0 };
     const clip = mulVec(viewProjAtOrigin(far_box, far_view), relativeVec(point, far_view));
-    try testing.expectApproxEqAbs(@as(f32, @floatCast(dot3d(point, @floatCast(box.basis.right)) - far_box.center_light[0])), clip[0] * far_box.radius, 1e-2);
-    try testing.expectApproxEqAbs(@as(f32, @floatCast(dot3d(point, @floatCast(box.basis.forward)) - far_box.center_light[2] - @as(f64, far_box.near_plane))), clip[2] * (far_box.far_plane - far_box.near_plane), 1e-2);
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(dot3d(point, @floatCast(far_box.basis.right)) - far_box.center_light[0])), clip[0] * far_box.radius, 1e-2);
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(dot3d(point, @floatCast(far_box.basis.forward)) - far_box.center_light[2] - @as(f64, far_box.near_plane))), clip[2] * (far_box.far_plane - far_box.near_plane), 1e-2);
 }
 
 test "cull planes accept the box center and reject points past each face" {
@@ -508,7 +509,7 @@ test "tile window sizes and centers the split sphere through the drift band" {
     try testing.expectEqual(@as(?[2]i64, null), recenteredWindow(window, .{ 10.6, -3.4 }, tiles));
     try testing.expectEqual(@as(?[2]i64, .{ 7, -8 }), recenteredWindow(window, .{ 10.7, -3.4 }, tiles));
 
-    // Below the minimum the drift band meets the half extent, collapsing the window.
+    // A grid below the minimum clamps to it, so the tile size stays finite and positive.
     try testing.expectEqual(tileWorldSize(100.0, min_tiles_per_side), tileWorldSize(100.0, 0));
     try testing.expect(tileWorldSize(100.0, 0) > 0.0);
     // A truncated half would offset an odd window's center by a full half tile.
@@ -523,10 +524,10 @@ test "layerTile and windowTile wrap negative tiles and invert each other" {
 
     const tiles: u32 = 8;
     for ([_]i64{ -13, 0, 21 }) |window_min| {
-        for (0..tiles) |layer_slot| {
-            const world = windowTile(window_min, @intCast(layer_slot), tiles);
+        for (0..tiles) |coord| {
+            const world = windowTile(window_min, @intCast(coord), tiles);
             try testing.expect(world >= window_min and world < window_min + tiles);
-            try testing.expectEqual(layer_slot, layerTile(world, tiles));
+            try testing.expectEqual(@as(usize, layerTile(world, tiles)), coord);
         }
     }
 }

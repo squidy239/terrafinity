@@ -16,7 +16,7 @@ pub const max_voxel_shift: i5 = 10;
 /// The coarsest voxel: 1024 blocks.
 pub const min_voxel_shift: i5 = -10;
 
-/// A closed triangle model, loaded from `models/<name>.glb` in the selected pack; voxelization fills between surface
+/// A closed triangle model, loaded from `models/<name>.glb` in the selected pack. Voxelization fills between surface
 /// crossings, so the mesh must be closed. Loading centers the rest pose and scales its largest extent to one model
 /// unit, and each glTF material becomes a material, numbered by first use.
 pub const Model = enum {
@@ -67,7 +67,7 @@ voxel_shift: i5 = 4,
 /// voxels move smoothly with the object and a model whose size fits the voxel keeps its texels on whole voxels, but
 /// block textures no longer repeat on whole blocks.
 snap_to_grid: bool = true,
-/// Block per model material; a material past the end takes the last block, and empty paints the model with its own
+/// Block per model material. A material past the end takes the last block, and empty paints the model with its own
 /// glTF colors and textures instead. It need only stay valid for the draw, since the renderer copies it to reuse a pose.
 palette: []const Block,
 /// The clips posing the model. Weights below a total of 1 leave the rest to the rest pose, so none shows it.

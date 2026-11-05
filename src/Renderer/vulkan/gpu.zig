@@ -440,8 +440,7 @@ pub const GpuMemory = struct {
     }
 
     pub fn deinit(self: *GpuMemory) void {
-        // SafeAllocator only tracks CPU lifetimes. Every GPU free here must already be gated by device idle or a
-        // timeline value; the allocator has no way to know a buffer is still read by the GPU.
+        // SafeAllocator tracks CPU lifetimes only, so the caller must gate every GPU free here by device idle or a timeline value.
         const gpu_leaks = self.gpu_only_gpa.deinit();
         const cpu_leaks = self.cpu_to_gpu_gpa.deinit();
         if (gpu_leaks != 0 or cpu_leaks != 0) {
@@ -473,8 +472,9 @@ pub const HostMirror = struct {
     device: []align(cull_buffer_alignment.toByteUnits()) u8 = &.{},
 
     pub fn init(memory: *GpuMemory, len: usize) !HostMirror {
-        const host = try memory.cpuToGpu().alignedAlloc(u8, cull_buffer_alignment, len);
-        errdefer memory.cpuToGpu().free(host);
+        const cpu_to_gpu = memory.cpuToGpu();
+        const host = try cpu_to_gpu.alignedAlloc(u8, cull_buffer_alignment, len);
+        errdefer cpu_to_gpu.free(host);
         @memset(host, 0);
         return .{ .host = host, .device = try memory.gpuOnly().alignedAlloc(u8, cull_buffer_alignment, len) };
     }
@@ -625,7 +625,7 @@ pub const MeshUploader = struct {
     }
 
     pub fn deinit(self: *MeshUploader) void {
-        // Every upload reservation must have reached the batch or been cancelled before the backing memory goes.
+        // Every upload reservation must reach the batch or cancel before this frees the backing memory.
         std.debug.assert(self.open_reservations.load(.acquire) == 0);
         for (self.retired_face_buffers.items) |entry| self.memory.gpuOnly().free(entry.slice);
         self.retired_face_buffers.deinit(self.allocator);
@@ -848,8 +848,7 @@ pub const MeshUploader = struct {
         self.region_allocator.freeRegion(io, mesh.byte_offset, mesh.byte_count, current_graphics_val);
     }
 
-    /// Frees many mesh regions with one merge instead of one sorted insertion each. Use for teardown and other mass
-    /// removals; single-mesh paths keep `freeMesh`.
+    /// Frees many mesh regions with one merge instead of one sorted insertion each. Single-mesh paths keep `freeMesh`.
     pub fn freeMeshRegions(self: *MeshUploader, io: std.Io, regions: []GpuRegionAllocator.FreedRegion) void {
         self.region_allocator.freeRegions(io, regions);
     }
@@ -1018,7 +1017,7 @@ pub const View = extern struct {
     /// Camera-relative position per unit clip w, affine in the pixel coordinate:
     /// `(x * ray_x + y * ray_y + ray_origin) / gl_FragCoord.w`. Fragment stages rebuild the
     /// position this way so the mesh stage outputs only `gl_Position`. The w components hold the
-    /// texture shift along x, y and z (`textureShift`), so no face outputs a uv; zero for shadow views.
+    /// texture shift along x, y and z (`textureShift`), so no face outputs a uv. Zero for shadow views.
     ray_x: [4]f32 align(16) = @splat(0),
     ray_y: [4]f32 align(16) = @splat(0),
     ray_origin: [4]f32 align(16) = @splat(0),
@@ -1136,7 +1135,7 @@ pub const voxel_demand_words = 4;
 /// One object for voxelize.comp. Mirrors `VoxelParams` there.
 pub const VoxelParams = extern struct {
     /// Rows of the affine model-to-grid map. Grid units are voxels, with voxel centers on whole coordinates and
-    /// voxel (0, 0, 0) at brick (0, 0, 0)'s first voxel.
+    /// voxel (0, 0, 0) at the center of brick (0, 0, 0)'s first voxel.
     model_to_grid: [3][4]f32 align(16),
     first_triangle: u32,
     first_brick: u32,
@@ -1297,7 +1296,7 @@ const FrameResources = struct {
     readback_buffer: vk.Buffer = .null_handle,
     readback_offset: vk.DeviceSize = 0,
 
-    fn free(self: FrameResources, memory: *GpuMemory) void {
+    fn free(self: *const FrameResources, memory: *GpuMemory) void {
         self.globals.deinit(memory);
         if (self.readback.len > 0) memory.cpuToGpu().free(self.readback);
     }
@@ -1383,14 +1382,18 @@ pub const MeshletScene = struct {
     }
 
     pub fn deinit(self: *MeshletScene) void {
-        for (self.frames) |frame| frame.free(self.memory);
+        for (&self.frames) |*frame| frame.free(self.memory);
         if (self.batch_device.len > 0) self.memory.gpuOnly().free(self.batch_device);
         self.allocator.free(self.instances);
+        self.freeInstanceBuffers();
+        self.allocator.free(self.slot_batches);
+        self.index_pool.deinit(self.allocator);
+    }
+
+    fn freeInstanceBuffers(self: *MeshletScene) void {
         for (self.instance_staging) |staging| if (staging.len > 0) self.memory.cpuToGpu().free(staging);
         if (self.device_instances.len > 0) self.memory.gpuOnly().free(self.device_instances);
         if (self.instance_visibility.len > 0) self.memory.gpuOnly().free(self.instance_visibility);
-        self.allocator.free(self.slot_batches);
-        self.index_pool.deinit(self.allocator);
     }
 
     fn allocInstanceBuffers(self: *MeshletScene, capacity: usize) !void {
@@ -1410,9 +1413,7 @@ pub const MeshletScene = struct {
         @memset(instances[self.instances.len..], .inactive);
         @memcpy(instances[0..self.instances.len], self.instances);
         self.allocator.free(self.instances);
-        for (self.instance_staging) |slice| if (slice.len > 0) self.memory.cpuToGpu().free(slice);
-        if (self.device_instances.len > 0) self.memory.gpuOnly().free(self.device_instances);
-        if (self.instance_visibility.len > 0) self.memory.gpuOnly().free(self.instance_visibility);
+        self.freeInstanceBuffers();
 
         self.instances = instances;
         self.instance_staging = staging;
@@ -1496,9 +1497,10 @@ pub const MeshletScene = struct {
     /// (`tryShrinkMaxAllocatedIndex` reads it) plus one partial batch per direction. `reserveVoxelBatches` covers the
     /// meshlets themselves.
     pub fn activateVoxelInstance(self: *MeshletScene, gpu_index: u32) void {
-        self.instances[gpu_index] = .inactive;
-        self.instances[gpu_index].meshlet_count = voxel_brick_max_meshlets;
-        self.instances[gpu_index].flags.dynamic = true;
+        const instance = &self.instances[gpu_index];
+        instance.* = .inactive;
+        instance.meshlet_count = voxel_brick_max_meshlets;
+        instance.flags.dynamic = true;
         // A release may have shrunk the bound past this slot while it was inactive.
         self.max_allocated_index = @max(self.max_allocated_index, gpu_index + 1);
         self.setSlotBatches(gpu_index, meshlet.direction_count);
@@ -1674,6 +1676,10 @@ fn testRegionAllocator(gpa: std.mem.Allocator) !GpuRegionAllocator {
     return .init(gpa, try gpa.alignedAlloc(u8, buf_align, 1024 * 1024), @fromBackingInt(@intCast(1)), 0);
 }
 
+fn stagingOffset(ring: *const StagingRing, slice: []const u8) vk.DeviceSize {
+    return @intCast(@intFromPtr(slice.ptr) - @intFromPtr(ring.mapping.ptr));
+}
+
 test "GpuRegionAllocator merges freed regions and keeps the newest safe_graphics" {
     const io = std.testing.io;
 
@@ -1843,20 +1849,14 @@ test "StagingRing split gap boundary and degenerate full" {
     var ring = try StagingRing.init(std.testing.allocator, std.testing.allocator, 1024);
     defer ring.deinit(std.testing.allocator);
 
-    const Off = struct {
-        fn run(r: *const StagingRing, slice: []const u8) vk.DeviceSize {
-            return @intCast(@intFromPtr(slice.ptr) - @intFromPtr(r.mapping.ptr));
-        }
-    }.run;
-
     const a = (try ring.alloc(io, 256)).?;
     const b = (try ring.alloc(io, 256)).?;
     const c = (try ring.alloc(io, 256)).?;
     const d = (try ring.alloc(io, 256)).?;
-    try std.testing.expectEqual(@as(vk.DeviceSize, 0), Off(&ring, a));
-    try std.testing.expectEqual(@as(vk.DeviceSize, 256), Off(&ring, b));
-    try std.testing.expectEqual(@as(vk.DeviceSize, 512), Off(&ring, c));
-    try std.testing.expectEqual(@as(vk.DeviceSize, 768), Off(&ring, d));
+    try std.testing.expectEqual(@as(vk.DeviceSize, 0), stagingOffset(&ring, a));
+    try std.testing.expectEqual(@as(vk.DeviceSize, 256), stagingOffset(&ring, b));
+    try std.testing.expectEqual(@as(vk.DeviceSize, 512), stagingOffset(&ring, c));
+    try std.testing.expectEqual(@as(vk.DeviceSize, 768), stagingOffset(&ring, d));
     @memset(a, 0xaa);
     @memset(b, 0xbb);
     @memset(c, 0xcc);
@@ -1874,7 +1874,7 @@ test "StagingRing split gap boundary and degenerate full" {
 
     // Contiguous wrap prefix fit: 256 fits the prefix and wraps to 0, leaving a split ring.
     const e = (try ring.alloc(io, 256)).?;
-    try std.testing.expectEqual(@as(vk.DeviceSize, 0), Off(&ring, e));
+    try std.testing.expectEqual(@as(vk.DeviceSize, 0), stagingOffset(&ring, e));
     @memset(e, 0xee);
 
     // Split gap is exactly [256, 512): 257 aligns to 512 and the ring refuses it ...
@@ -1882,7 +1882,7 @@ test "StagingRing split gap boundary and degenerate full" {
 
     // ... while 256 fits exactly and fills the ring to head == tail with live entries.
     const f = (try ring.alloc(io, 256)).?;
-    try std.testing.expectEqual(@as(vk.DeviceSize, 256), Off(&ring, f));
+    try std.testing.expectEqual(@as(vk.DeviceSize, 256), stagingOffset(&ring, f));
     @memset(f, 0xff);
 
     // Degenerate full: head == tail with live entries refuses 1 byte. A misclassification would overwrite c.

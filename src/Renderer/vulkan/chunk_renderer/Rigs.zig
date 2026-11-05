@@ -1,6 +1,6 @@
 //! Every model's skeleton and looping clips, kept on the CPU to pose objects each frame. A bone is a skin joint or
-//! an unskinned mesh node, so a rigid model moves its parts by their nodes; each frame's bone matrices pose the
-//! normalized mesh-space vertices into normalized model space, where the rest pose centers on the origin with its
+//! an unskinned mesh node, so a rigid model moves its parts by their nodes. Each frame's bone matrices pose the
+//! normalized mesh-space vertices into normalized model space. There the rest pose centers on the origin with its
 //! largest extent one unit.
 
 const std = @import("std");
@@ -293,9 +293,10 @@ pub fn pose(self: *const Rigs, rig: Rig, playbacks: [VoxelObject.max_playbacks]?
 /// Each bone's `normalize * global * inverse_bind * denormalize`, globals composed parents first.
 fn boneMatrices(self: *const Rigs, rig: Rig, locals: *const [max_nodes]Mat4, normalize: Mat4, denormalize: Mat4, out: *[max_bones]Mat4) []Mat4 {
     var globals: [max_nodes]Mat4 = undefined;
-    for (self.modelNodes(rig), 0..) |node, index| globals[index] = if (node.parent) |parent| multiply(globals[parent], locals[index]) else locals[index];
+    for (self.modelNodes(rig), locals[0..rig.node_count], globals[0..rig.node_count]) |*node, *local, *global|
+        global.* = if (node.parent) |parent| multiply(globals[parent], local.*) else local.*;
     const bones = out[0..rig.bone_count];
-    for (bones, self.modelBones(rig)) |*matrix, bone| matrix.* = multiply(normalize, multiply(globals[bone.node], multiply(bone.inverse_bind, denormalize)));
+    for (bones, self.modelBones(rig)) |*matrix, *bone| matrix.* = multiply(normalize, multiply(globals[bone.node], multiply(bone.inverse_bind, denormalize)));
     return bones;
 }
 
@@ -377,12 +378,12 @@ fn sampleChannel(self: *const Rigs, channel: Channel, time: f32) Vec4f {
 pub fn bounds(self: *const Rigs, rig: Rig, bones: []const Mat4) [2]Vec3f {
     var low: Vec3f = @splat(std.math.floatMax(f32));
     var high: Vec3f = @splat(-std.math.floatMax(f32));
-    for (self.modelBones(rig), bones) |bone, matrix| {
+    for (self.modelBones(rig), bones) |*bone, *matrix| {
         const box = bone.box orelse continue;
         for (0..8) |corner_index| {
             var corner: Vec3f = undefined;
             inline for (0..3) |axis| corner[axis] = box[(corner_index >> axis) & 1][axis];
-            const posed = transformPoint(matrix, corner);
+            const posed = transformPoint(matrix.*, corner);
             low = @min(low, posed);
             high = @max(high, posed);
         }

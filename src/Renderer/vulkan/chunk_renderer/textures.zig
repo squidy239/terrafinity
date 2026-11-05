@@ -53,6 +53,7 @@ fn stageAccess(layout: vk.ImageLayout) StageAccess {
     };
 }
 
+/// Vulkan objects the texture manager borrows.
 pub const Services = struct {
     dev: DeviceProxy,
     vk_ctx: *VulkanContext,
@@ -60,6 +61,12 @@ pub const Services = struct {
     single_time: *core.SingleTime,
 };
 
+/// The size of `mip` along one axis of a texture `size` texels wide.
+fn mipExtent(size: u32, mip: u32) u32 {
+    return @max(1, size >> @intCast(mip));
+}
+
+/// Owns the pack's block textures and the bindless set that exposes them.
 pub const TextureManager = struct {
     services: Services,
     sampler: vk.Sampler = .null_handle,
@@ -82,11 +89,9 @@ pub const TextureManager = struct {
                 const filename = try allocator.print("{s}.png", .{name});
                 defer allocator.free(filename);
 
-                if (pack.dir.openFile(io, filename, .{})) |f| {
-                    f.close(io);
-                } else |err| switch (err) {
+                if (pack.dir.openFile(io, filename, .{})) |f| f.close(io) else |err| switch (err) {
                     error.FileNotFound => try pack.dir.writeFile(io, .{ .data = data, .sub_path = filename }),
-                    else => |e| return e,
+                    else => return err,
                 }
             }
         }
@@ -172,40 +177,42 @@ pub const TextureManager = struct {
         var loaded_image = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, content);
         defer loaded_image.deinit(allocator);
 
-        var texture: Texture = .{};
+        var texture: Texture = undefined;
         const staging = try self.uploadSingleTexture(cmd, &texture, @intCast(loaded_image.cols), @intCast(loaded_image.rows), loaded_image.asBytes());
         self.textures.set(entry.block, texture);
         return staging;
     }
 
     fn createDescriptorResources(self: *TextureManager) !void {
-        const num_textures = self.textures.values.len;
+        const dev = self.services.dev;
+        const vkalloc = &self.services.vk_ctx.vkalloc;
+        const num_textures: u32 = self.textures.values.len;
         const binding_flags = vk.DescriptorBindingFlags{ .update_after_bind = true, .partially_bound = true };
         const flags_info = vk.DescriptorSetLayoutBindingFlagsCreateInfo{ .binding_count = 1, .p_binding_flags = (&binding_flags)[0..1] };
 
-        self.descriptor_set_layout = try self.services.dev.createDescriptorSetLayout(&.{
+        self.descriptor_set_layout = try dev.createDescriptorSetLayout(&.{
             .flags = .{ .update_after_bind_pool = true },
             .p_next = &flags_info,
             .binding_count = 1,
             .p_bindings = &.{.{
                 .binding = 0,
                 .descriptor_type = .combined_image_sampler,
-                .descriptor_count = @intCast(num_textures),
+                .descriptor_count = num_textures,
                 .stage_flags = .{ .fragment = true },
                 .p_immutable_samplers = null,
             }},
-        }, &self.services.vk_ctx.vkalloc);
-        errdefer core.destroyIfValid(self.services.dev, &self.descriptor_set_layout, &self.services.vk_ctx.vkalloc);
+        }, vkalloc);
+        errdefer core.destroyIfValid(dev, &self.descriptor_set_layout, vkalloc);
 
-        self.descriptor_pool = try self.services.dev.createDescriptorPool(&.{
+        self.descriptor_pool = try dev.createDescriptorPool(&.{
             .flags = .{ .update_after_bind = true },
             .max_sets = 1,
             .pool_size_count = 1,
-            .p_pool_sizes = &.{.{ .type = .combined_image_sampler, .descriptor_count = @intCast(num_textures) }},
-        }, &self.services.vk_ctx.vkalloc);
-        errdefer core.destroyIfValid(self.services.dev, &self.descriptor_pool, &self.services.vk_ctx.vkalloc);
+            .p_pool_sizes = &.{.{ .type = .combined_image_sampler, .descriptor_count = num_textures }},
+        }, vkalloc);
+        errdefer core.destroyIfValid(dev, &self.descriptor_pool, vkalloc);
 
-        try self.services.dev.allocateDescriptorSets(&.{
+        try dev.allocateDescriptorSets(&.{
             .descriptor_pool = self.descriptor_pool,
             .descriptor_set_count = 1,
             .p_set_layouts = (&self.descriptor_set_layout)[0..1],
@@ -216,11 +223,11 @@ pub const TextureManager = struct {
             info.* = .{ .sampler = self.sampler, .image_view = (texture orelse self.default_texture).view, .image_layout = .shader_read_only_optimal };
         }
 
-        self.services.dev.updateDescriptorSets(&.{vk.WriteDescriptorSet{
+        dev.updateDescriptorSets(&.{vk.WriteDescriptorSet{
             .dst_set = self.descriptor_set,
             .dst_binding = 0,
             .dst_array_element = 0,
-            .descriptor_count = @intCast(num_textures),
+            .descriptor_count = num_textures,
             .descriptor_type = .combined_image_sampler,
             .p_image_info = &image_infos,
             .p_buffer_info = (&core.null_buffer_info)[0..1],
@@ -255,13 +262,15 @@ pub const TextureManager = struct {
         };
 
         const image, const memory = try core.allocateImageWithMemory(self.services.vk_ctx, &image_info);
-        errdefer self.services.dev.freeMemory(memory, &self.services.vk_ctx.vkalloc);
-        errdefer self.services.dev.destroyImage(image, &self.services.vk_ctx.vkalloc);
+        const dev = self.services.dev;
+        const vkalloc = &self.services.vk_ctx.vkalloc;
+        errdefer dev.freeMemory(memory, vkalloc);
+        errdefer dev.destroyImage(image, vkalloc);
         // The view needs no upload, so create it here over the full mip range.
         var view_info = core.imageViewCreateInfo(image, texture_format, .{ .color = true });
         view_info.subresource_range.level_count = num_mip_levels;
-        const view = try self.services.dev.createImageView(&view_info, &self.services.vk_ctx.vkalloc);
-        errdefer self.services.dev.destroyImageView(view, &self.services.vk_ctx.vkalloc);
+        const view = try dev.createImageView(&view_info, vkalloc);
+        errdefer dev.destroyImageView(view, vkalloc);
 
         const staging = try self.services.memory.cpuToGpu().alloc(u8, image_size);
         @memcpy(staging, rgba_data);
@@ -270,7 +279,7 @@ pub const TextureManager = struct {
 
         self.imageBarrier(cmd, image, .undefined, .transfer_dst_optimal, 0);
 
-        self.services.dev.cmdCopyBufferToImage(cmd, staging_info.buffer, image, .transfer_dst_optimal, &.{vk.BufferImageCopy{
+        dev.cmdCopyBufferToImage(cmd, staging_info.buffer, image, .transfer_dst_optimal, &.{vk.BufferImageCopy{
             .buffer_offset = staging_info.offset,
             .buffer_row_length = 0,
             .buffer_image_height = 0,
@@ -295,10 +304,10 @@ pub const TextureManager = struct {
     ) void {
         var mip: u32 = 1;
         while (mip < num_mip_levels) : (mip += 1) {
-            const sw = @max(1, width >> @intCast(mip - 1));
-            const sh = @max(1, height >> @intCast(mip - 1));
-            const dw = @max(1, width >> @intCast(mip));
-            const dh = @max(1, height >> @intCast(mip));
+            const sw = mipExtent(width, mip - 1);
+            const sh = mipExtent(height, mip - 1);
+            const dw = mipExtent(width, mip);
+            const dh = mipExtent(height, mip);
 
             // Each mip comes from a downscale of the previous one: make mip (mip-1) readable as the
             // blit source, then target mip `mip` as the destination.

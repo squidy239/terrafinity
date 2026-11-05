@@ -85,14 +85,14 @@ pub fn main(init: std.process.Init) !void {
             test_play_error = err;
         };
     }
-    const in_game = options.test_play != null and test_play_error == null;
+    const test_play_loaded = options.test_play != null and test_play_error == null;
     var ui: Ui = .{
         .vk_ctx = vk_ctx,
         .config = &config,
         .config_lock = &config_lock,
         .game = &game,
         .generators = &generators,
-        .menu_state = .{ .page = if (in_game) .game else .main },
+        .menu_state = .{ .page = if (test_play_loaded) .game else .main },
         .world_error = test_play_error,
         .config_path = config_path,
         .keymap = &keymap,
@@ -170,8 +170,8 @@ pub fn main(init: std.process.Init) !void {
             else => return err,
         };
 
-        const was_ingame = ui.menu_state.inGame();
-        if (was_ingame) {
+        const was_in_game = ui.menu_state.inGame();
+        if (was_in_game) {
             try game.frame(io, gpa, .{
                 .frame_index = frame_ctx.frame_index,
                 .cmd_buffer = frame_ctx.cmd_buffer,
@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init) !void {
 
         try ui.recordCommandBuffer(io, gpa, &backend, ui_cmd_buffers[frame_ctx.frame_index], frame_ctx, frame_time);
 
-        try vk_ctx.submitFrameWithExtra(io, frame_ctx, backend.takePrepass(), ui_cmd_buffers[frame_ctx.frame_index], if (was_ingame) frame_ctx.cmd_buffer else null);
+        try vk_ctx.submitFrameWithExtra(io, frame_ctx, backend.takePrepass(), ui_cmd_buffers[frame_ctx.frame_index], if (was_in_game) frame_ctx.cmd_buffer else null);
 
         vk_ctx.present(io, frame_ctx) catch |err| switch (err) {
             // `present` already requested the recreation.
@@ -203,7 +203,8 @@ pub fn main(init: std.process.Init) !void {
             .game_deinit => {
                 vk_ctx.deviceWaitIdleLocked(io) catch |err| std.log.err("failed to wait for device idle before game deinit: {any}", .{err});
                 game.deinit(io);
-                vk_ctx.swapchain_needs_recreate = true;
+                // The renderer's targets go with the game, so the next frame needs a new swapchain.
+                vk_ctx.requestSwapchainRecreate();
             },
             .world_recreate => recreateWorld(io, gpa, &ui),
         }
@@ -428,7 +429,7 @@ const Input = struct {
     /// The size until the window reports its real size.
     const default_size: wio.Size = .{ .height = 480, .width = 640 };
 
-    /// Applies a physical size, recreating the swapchain only when it changed.
+    /// Applies a physical size, requesting the swapchain recreation only when it changed.
     fn resize(self: *Input, vk_ctx: *VulkanContext, size: wio.Size) void {
         if (std.meta.eql(self.window_size, size)) return;
         self.window_size = size;
@@ -459,9 +460,9 @@ fn bindingMatches(binding: Key.Binding, button: wio.Button) bool {
     return false;
 }
 
-fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, win: *wio.Window, events: *wio.EventQueue, ui: *Ui) !void {
+fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, window: *wio.Window, events: *wio.EventQueue, ui: *Ui) !void {
     const playing = ui.menu_state.playing();
-    if (playing) win.enableRelativeMouse(.{ .unaccelerated = true }) else win.disableRelativeMouse();
+    if (playing) window.enableRelativeMouse(.{ .unaccelerated = true }) else window.disableRelativeMouse();
     if (!playing and input.secondary == .clicked) input.secondary = .idle;
 
     while (events.pop()) |event| {

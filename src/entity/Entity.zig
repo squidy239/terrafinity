@@ -5,13 +5,13 @@ const EntityRegistry = @import("EntityRegistry.zig");
 
 const Entity = @This();
 
+/// The opaque entity body, which `update` and `unload` cast back to their concrete type.
 pub const Implementation = opaque {};
 
-/// Canceled unwinds the pass as a cancellation; any other error is fatal to the game.
+/// Canceled unwinds the pass as a cancellation. Any other error is fatal to the game.
 pub const UpdateError = error{ Canceled, Unrecoverable, OutOfMemory };
 
-/// Handed to every update. Call reschedule to run again later (zero fires on the
-/// next drain) or delete to be reaped; returning parks the entity dormant.
+/// Handed to every update. Call reschedule to run again later or delete it. A bare return parks it.
 pub const UpdateContext = struct {
     io: std.Io,
     world: *World,
@@ -21,8 +21,7 @@ pub const UpdateContext = struct {
     uuid: Handle,
     registry: *EntityRegistry,
 
-    /// Re-arm from the drain watermark; recorded on the in-flight claim and
-    /// applied after the update returns, so zero lands on the next drain.
+    /// Re-arms from the drain watermark. The registry applies it after the update, so zero lands on the next drain.
     pub fn reschedule(self: UpdateContext, delay_ms: u64) void {
         _ = self.registry.rescheduleAt(self.io, self.uuid, self.now_ns, delay_ms);
     }
@@ -36,12 +35,11 @@ uuid: Handle,
 ptr: *Implementation,
 ref_count: std.atomic.Value(u32),
 deleted: std.atomic.Value(bool) = .init(false),
-/// Index into the registry's timer slab; every resident entity owns one.
 timer_slot: u32,
 vtable: Interface,
 
 pub const Interface = struct {
-    /// Call ctx.reschedule to keep running or ctx.delete to remove; return parks.
+    /// Call ctx.reschedule to keep running, or ctx.delete it to be reaped. A bare return parks it.
     update: ?*const fn (ptr: *Implementation, ctx: UpdateContext) UpdateError!void = null,
     /// Frees the implementation. Must not acquire locks held where the entity system runs.
     unload: *const fn (ptr: *Implementation, io: std.Io, world: *World, uuid: Handle, allocator: std.mem.Allocator) void,
@@ -68,13 +66,15 @@ pub fn release(self: *@This()) void {
     _ = self.ref_count.fetchSub(1, .seq_cst);
 }
 
-/// Flags deletion; unloads once unreferenced.
+/// Flags deletion. The entity unloads once unreferenced.
 pub fn markDeleted(self: *@This()) void {
     self.deleted.store(true, .seq_cst);
 }
 
-/// Weak reference to a resident entity, keyed by uuid. Resolve it with
-/// `EntityRegistry.getAndAddRef`: a miss means the entity was evicted, and the
-/// returned `*Entity` carries a caller-owned reference the caller must release.
-/// A handle does not keep its entity resident; some owner must hold that ref.
+/// Weak reference to a resident entity. `EntityRegistry.getAndAddRef` resolves it, and the returned `*Entity` carries
+/// a caller-owned reference. A handle alone does not keep the entity resident.
 pub const Handle = u64;
+
+test {
+    std.testing.refAllDecls(@This());
+}

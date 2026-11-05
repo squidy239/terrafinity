@@ -106,7 +106,7 @@ pub const Item = struct {
                 if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, World.standard_level);
             },
             .PlaceSphere => {
-                // Primary and secondary are the mouse use buttons; tertiary gives the same use a key.
+                // Primary and secondary are the mouse use buttons. Tertiary gives the same use a key.
                 if (ctx.actions.intersectWith(use_actions).count() > 0) {
                     const sphere: Sphere(f32) = .init(@floatCast(ctx.player_pos), @floatFromInt(ctx.sphere_size));
                     try editor.placeSamplerShape(ctx.sphere_block, sphere, World.standard_level);
@@ -138,8 +138,7 @@ pub const UseContext = struct {
 pub const block_types: [Block.visible_count]Block = blk: {
     var list: [Block.visible_count]Block = undefined;
     var count: usize = 0;
-    for (@typeInfo(Block).@"enum".field_names) |name| {
-        const block: Block = @field(Block, name);
+    for (std.enums.values(Block)) |block| {
         if (!block.isVisible()) continue;
         list[count] = block;
         count += 1;
@@ -170,8 +169,8 @@ pub const ExtraItemType = enum(u16) {
 pub const ItemType = utils.joinEnums(u16, &.{ BlockItemType, ExtraItemType });
 
 /// Item form of every extra item, in declaration order.
-pub const extra_item_types: [@typeInfo(ExtraItemType).@"enum".field_names.len]ItemType = blk: {
-    var list: [@typeInfo(ExtraItemType).@"enum".field_names.len]ItemType = undefined;
+pub const extra_item_types: [std.enums.values(ExtraItemType).len]ItemType = blk: {
+    var list: [std.enums.values(ExtraItemType).len]ItemType = undefined;
     for (&list, 0..) |*slot, i| slot.* = @fromBackingInt(@intCast(block_types.len + i));
     break :blk list;
 };
@@ -190,8 +189,7 @@ pub fn toBlock(item_type: ItemType) ?Block {
 }
 
 test "ItemType covers every visible block" {
-    inline for (@typeInfo(Block).@"enum".field_names) |name| {
-        const block: Block = @field(Block, name);
+    for (std.enums.values(Block)) |block| {
         if (!block.isVisible()) continue;
         const item_type = fromBlock(block) orelse return error.MissingItemType;
         try std.testing.expectEqual(block, toBlock(item_type).?);

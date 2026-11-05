@@ -40,7 +40,9 @@ pub const Body = struct {
         const delta_t = @min(elapsed, max_step_s);
 
         if (rules.gravity) {
-            self.applyMedium(try self.mover.mediumAt(io, allocator, self.pos, reader), rules.swim_up, delta_t);
+            const medium = try self.mover.mediumAt(io, allocator, self.pos, reader);
+            if (medium.fluid_fraction > 0) self.applyFluid(medium, rules.swim_up, delta_t);
+            self.velocity[1] = @max(self.velocity[1], -terminal_speed);
             self.velocity[1] -= self.gravity * delta_t;
         }
         defer if (rules.zero_velocity) {
@@ -53,36 +55,34 @@ pub const Body = struct {
         }
     }
 
-    /// Applies the drag and buoyancy of the fluid around the body, then caps the fall speed.
-    fn applyMedium(self: *Body, medium: Mover.Medium, swim_up: bool, dt_s: f64) void {
-        if (medium.fluid_fraction > 0) self.applyFluid(medium, swim_up, dt_s);
-        self.velocity[1] = @max(self.velocity[1], -terminal_speed);
-    }
-
     /// Buoyancy lifts with the submerged fraction and drag drains every axis. The swim clamp only applies to a
     /// buoyant fluid, so leaves slow the fall instead of holding the body at swim speed.
     fn applyFluid(self: *Body, medium: Mover.Medium, swim_up: bool, dt_s: f64) void {
-        const fluid = medium.fluid;
+        const properties = medium.fluid;
+        const buoyancy = medium.buoyant();
         const velocity = &self.velocity;
-        const drag: @Vector(3, f64) = @splat(@min(1.0, fluid.drag * dt_s * medium.fluid_fraction));
-        velocity[1] += self.gravity * medium.buoyant() * dt_s;
+        const drag: @Vector(3, f64) = @splat(@min(1.0, properties.drag * dt_s * medium.fluid_fraction));
+        velocity[1] += self.gravity * buoyancy * dt_s;
         velocity.* -= velocity.* * drag;
-        if (medium.buoyant() <= 0) return;
-        if (swim_up) velocity[1] = @min(velocity[1] + fluid.swim_accel * dt_s, fluid.swim_speed);
-        velocity[1] = std.math.clamp(velocity[1], -fluid.swim_speed, fluid.swim_speed);
+        if (buoyancy <= 0) return;
+        if (swim_up) velocity[1] = @min(velocity[1] + properties.swim_accel * dt_s, properties.swim_speed);
+        velocity[1] = std.math.clamp(velocity[1], -properties.swim_speed, properties.swim_speed);
     }
 };
 
+/// A body's box and step state, which moves the body and resolves its collisions.
 pub const Mover = struct {
     /// Downward probe that decides whether the body rests on something.
     pub const ground_probe: f64 = 0.02;
     /// Extra clearance on a step probe so a raised box does not graze a ceiling.
     pub const skin: f64 = 0.001;
-    /// Caps separation work when the body is wedged and cannot fully separate.
+    /// Caps the separation loop when a wedged body cannot fully separate.
     pub const max_resolve_iterations: u32 = 8;
     /// Largest substep, independent of body size.
     pub const max_substep_size: f64 = 0.4;
-    /// Substeps are capped because a fast flyer covers many blocks per update.
+    /// Floor on a substep, so a tiny body still advances.
+    const min_substep_size: f64 = 0.001;
+    /// Caps substeps because a fast flyer covers many blocks per update.
     pub const max_substeps: u32 = 4096;
 
     const CellIter = struct {
@@ -106,11 +106,11 @@ pub const Mover = struct {
     };
 
     bounding_box: zm.AABB(3, f64),
-    /// Rise the body climbs automatically when a horizontal move is blocked.
+    /// Rise the body climbs automatically when a horizontal move hits a wall.
     step_height: f64 = 1.0,
     /// Rate the body climbs a step, so the rise reads as motion, not a teleport.
     step_climb_speed: f64 = 20.0,
-    /// Absolute Y the body is climbing toward while stepping up; null when idle.
+    /// Absolute Y the body climbs toward while stepping up. Null when idle.
     climb_target_y: ?f64 = null,
 
     /// Body box centered on the position, sized in blocks. Width spans X and Z, height spans Y.
@@ -144,7 +144,7 @@ pub const Mover = struct {
     /// a large, slow one is not over-stepped.
     fn maxSubstep(self: *const @This()) f64 {
         const min_extent = @reduce(.Min, @as(@Vector(3, f64), self.bounding_box.size().data));
-        return @max(@min(max_substep_size, min_extent / 2), 0.001);
+        return @max(@min(max_substep_size, min_extent / 2), min_substep_size);
     }
 
     fn moveAxis(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: *@Vector(3, f64), velocity: *@Vector(3, f64), comptime axis: usize, amount: f64, reader: *World.Reader) !void {
@@ -175,9 +175,8 @@ pub const Mover = struct {
         return pushed;
     }
 
-    /// Raises the body toward a pending step target at a bounded rate. Vertical
-    /// velocity is cleared while climbing so gravity cannot fight the rise, which
-    /// keeps a step smooth instead of an instant snap.
+    /// Raises the body toward a pending step target, clearing the vertical velocity while it
+    /// climbs so gravity cannot fight the rise and the step stays smooth.
     fn advanceClimb(self: *@This(), physics: *Body, delta_t: f64) void {
         const target = self.climb_target_y orelse return;
         physics.velocity[1] = 0;
@@ -189,19 +188,20 @@ pub const Mover = struct {
     /// Detects a step ahead: when the raised, forward-moved body is clear and ground
     /// lies within `step_height`, records a climb target instead of teleporting up.
     fn tryStepUp(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), comptime axis: usize, amount: f64, reader: *World.Reader) !bool {
-        // A climb already in progress keeps the body rising; do not recompute it.
+        // A climb already in progress keeps the body rising. Do not recompute it.
         if (self.climb_target_y != null) return true;
 
         var raised = pos;
-        raised[1] += self.step_height + skin;
+        const rise = self.step_height + skin;
+        raised[1] += rise;
         if (try self.collides(io, allocator, raised, reader)) return false;
 
         raised[axis] += amount;
         if (try self.collides(io, allocator, raised, reader)) return false;
 
         var landing = raised;
-        landing[1] -= self.step_height + skin;
-        if (!try self.pushOut(io, allocator, &landing, 1, -(self.step_height + skin), reader)) return false;
+        landing[1] -= rise;
+        if (!try self.pushOut(io, allocator, &landing, 1, -rise, reader)) return false;
         if (landing[1] <= pos[1]) return false;
         self.climb_target_y = landing[1];
         return true;
@@ -234,8 +234,8 @@ pub const Mover = struct {
     pub const Medium = struct {
         /// Fraction of the body box inside fluid blocks, 0..1.
         fluid_fraction: f64 = 0,
-        /// Every property averaged by volume over the overlapped fluid blocks; zero when dry.
-        fluid: Block.FluidProperties = zeroFluid(),
+        /// Every property averaged by volume over the overlapped fluid blocks. Zero when dry.
+        fluid: Block.FluidProperties = zeroed(),
 
         /// Buoyancy weighted by the submerged fraction.
         pub fn buoyant(self: Medium) f64 {
@@ -252,21 +252,21 @@ pub const Mover = struct {
             return 1 + self.fluid.walk_slowdown * self.fluid_fraction;
         }
 
-        fn zeroFluid() Block.FluidProperties {
-            var fluid: Block.FluidProperties = undefined;
-            inline for (@typeInfo(Block.FluidProperties).@"struct".field_names) |name| @field(fluid, name) = 0;
-            return fluid;
+        fn zeroed() Block.FluidProperties {
+            var properties: Block.FluidProperties = undefined;
+            inline for (@typeInfo(Block.FluidProperties).@"struct".field_names) |name| @field(properties, name) = 0;
+            return properties;
         }
     };
 
-    /// Measures the fluid the body box sits in; it drives swim, wade, and canopy drag.
+    /// Measures the fluid the body box sits in. It drives swim, wade, and canopy drag.
     pub fn mediumAt(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), reader: *World.Reader) !Medium {
         const body_volume = @reduce(.Mul, self.highCorner(pos) - self.lowCorner(pos));
         if (body_volume <= 0) return .{};
 
         const field_names = @typeInfo(Block.FluidProperties).@"struct".field_names;
         var fluid_volume: f64 = 0;
-        var sums: Block.FluidProperties = Medium.zeroFluid();
+        var sums: Block.FluidProperties = Medium.zeroed();
         var cells = self.overlappingCells(pos);
         while (cells.next()) |block_pos| {
             const overlap = self.blockOverlap(block_pos, pos) orelse continue;
@@ -294,7 +294,7 @@ pub const Mover = struct {
         return best;
     }
 
-    /// Per-axis overlap of the body and a block cell, or null when any axis is separated.
+    /// Per-axis overlap of the body and a block cell, or null when any axis has no overlap.
     fn blockOverlap(self: *const @This(), block_pos: World.BlockPos, pos: @Vector(3, f64)) ?@Vector(3, f64) {
         const block_center: @Vector(3, f64) = @floatFromInt(block_pos);
         const half: @Vector(3, f64) = @splat(0.5);
@@ -318,8 +318,8 @@ pub const Mover = struct {
         return pos + self.bounding_box.max.data;
     }
 
-    /// Cells the body can overlap, plus a one-cell shell so a contact on the boundary
-    /// is not missed. Each axis is bounded from the box, not from its largest extent.
+    /// Cells the body can overlap, plus a one-cell shell, so a contact on the boundary still counts. Each axis
+    /// bounds from the box's own corners, not from its largest extent.
     fn overlappingCells(self: *const @This(), pos: @Vector(3, f64)) CellIter {
         const one: @Vector(3, i64) = @splat(1);
         const first: @Vector(3, i64) = @as(@Vector(3, i64), @intFromFloat(@floor(self.lowCorner(pos)))) - one;
@@ -338,6 +338,8 @@ pub const Mover = struct {
     }
 };
 
+const testing = std.testing;
+
 fn testMover(width: f64, height: f64) Mover {
     return .{ .bounding_box = Mover.boxFor(width, height) };
 }
@@ -350,7 +352,7 @@ const free_flight: Body.Rules = .{ .gravity = false, .collisions = false, .zero_
 const walking: Body.Rules = .{ .gravity = false, .collisions = true, .zero_velocity = false };
 
 /// `below` fills chunks under y = 0, and a `band` of `band_height` layers sits on
-/// it over world x in [0, 16); everything else is air.
+/// it over world x in [0, 16). Everything else is air.
 fn BandSource(comptime below: World.Block, comptime band: World.Block, comptime band_height: usize) type {
     return struct {
         fn getBlocks(_: World.ChunkSource, _: std.Io, _: std.mem.Allocator, _: *World, blocks: *Chunk.Encoding, chunk_pos: World.ChunkPos, grid_buffer: *align(Chunk.Encoding.GridAlignment) [World.ChunkSize][World.ChunkSize][World.ChunkSize]World.Block) error{ Unrecoverable, OutOfMemory, Canceled }!?World.ChunkSource.GetBlocksMetadata {
@@ -371,7 +373,7 @@ fn BandSource(comptime below: World.Block, comptime band: World.Block, comptime 
     };
 }
 
-/// Installs a single chunk source on a testing world; the other slots stay empty.
+/// Installs a single chunk source on a testing world. The other slots stay empty.
 fn setTestSource(world: *World, get_blocks: anytype) void {
     world.chunk_sources = .{ .{
         .data = undefined,
@@ -383,7 +385,7 @@ fn setTestSource(world: *World, get_blocks: anytype) void {
     }, null, null, null };
 }
 
-// A thin mover that substeps by `max_substep_size` tunnels through one-block walls.
+// A thin mover that substeps by `max_substep_size` would tunnel through one-block walls.
 test "Mover substep follows the smallest extent" {
     const small = testMover(0.2, 0.2);
     try std.testing.expectApproxEqAbs(@as(f64, 0.1), small.maxSubstep(), 1e-9);
@@ -404,7 +406,6 @@ test "Mover push direction and overlap" {
 }
 
 test "Gravity" {
-    const testing = std.testing;
     const io = testing.io;
     const allocator = testing.allocator;
 
@@ -425,7 +426,6 @@ test "Gravity" {
 }
 
 test "Body update without collisions" {
-    const testing = std.testing;
     var body = testBody(testing.io, 1, 1, @splat(0), .{ 4, 0, 0 });
     // Without gravity or collisions the step reads no blocks, so the reader's world stays unread.
     var reader = World.Reader{ .world = undefined };
@@ -436,13 +436,13 @@ test "Body update without collisions" {
     try body.update(testing.io, testing.allocator, &reader, free_flight);
     try testing.expect(body.last_update.nanoseconds > before.nanoseconds);
 
-    // Timer lapped forward; bounds reject a zero timer while tolerating scheduling delay toward the clamp.
+    // About 50 ms at 4 blocks per second, with slack for scheduler delay.
     try testing.expect(body.pos[0] > 0.1);
     try testing.expect(body.pos[0] < 0.5);
     try testing.expect(body.pos[1] == 0);
     try testing.expect(body.pos[2] == 0);
 
-    // Clamp: backdate 1s so the step uses velocity * 0.1. Collisions stay off, so the world stays undereferenced.
+    // Clamp: backdate 1s so the step uses velocity * 0.1. Collisions stay off, so the code never dereferences the world.
     const clamped_base = body.pos[0];
     body.last_update.nanoseconds -|= std.time.ns_per_s;
     try body.update(testing.io, testing.allocator, &reader, free_flight);
@@ -452,7 +452,6 @@ test "Body update without collisions" {
 }
 
 test "Mover lands on a flat floor and reports support" {
-    const testing = std.testing;
     const io = testing.io;
     const allocator = testing.allocator;
 
@@ -497,7 +496,6 @@ test "Mover climb advances at a bounded rate" {
 }
 
 test "Mover steps up a one-block rise" {
-    const testing = std.testing;
     const io = testing.io;
     const allocator = testing.allocator;
 
@@ -526,7 +524,6 @@ test "Mover steps up a one-block rise" {
 }
 
 test "Mover medium measures fluid and leaf overlap" {
-    const testing = std.testing;
     const io = testing.io;
     const allocator = testing.allocator;
 

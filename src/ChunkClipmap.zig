@@ -58,10 +58,11 @@ pub const Region = struct {
     hole: @Vector(3, u32) = @splat(0),
 
     pub fn contains(region: Region, position: Position) bool {
+        // The difference of two i32 coordinates fits u32, so it compares with `outer` and `hole` directly.
         const offset = @as(@Vector(3, i64), @intCast(position)) - @as(@Vector(3, i64), @intCast(region.center));
-        const distance = @abs(offset);
-        if (@reduce(.Or, distance > @as(@Vector(3, u64), @intCast(region.outer)))) return false;
-        return !@reduce(.And, distance < @as(@Vector(3, u64), @intCast(region.hole)));
+        const distance: @Vector(3, u32) = @intCast(@abs(offset));
+        if (@reduce(.Or, distance > region.outer)) return false;
+        return !@reduce(.And, distance < region.hole);
     }
 
     /// Calls `visit(context, position)` once for each position in `a` that is not in `b`.
@@ -172,10 +173,11 @@ pub fn get(clipmap: ChunkClipmap, pos: World.ChunkPos) ?*State {
 /// The window position that owns `slot` in a window centered on `center`.
 pub fn positionAt(clipmap: ChunkClipmap, center: Position, slot: usize) Position {
     const dims = dimsFor(clipmap.half_extent);
+    const sizes: @Vector(3, usize) = @intCast(dims);
     const wrapped: Position = .{
-        @intCast(slot % @as(usize, @intCast(dims[0]))),
-        @intCast(slot / @as(usize, @intCast(dims[0])) % @as(usize, @intCast(dims[1]))),
-        @intCast(slot / @as(usize, @intCast(dims[0] * dims[1]))),
+        @intCast(slot % sizes[0]),
+        @intCast(slot / sizes[0] % sizes[1]),
+        @intCast(slot / (sizes[0] * sizes[1])),
     };
     const origin = center - @as(Position, @intCast(clipmap.half_extent));
     return origin + @mod(wrapped - origin, dims);
@@ -189,8 +191,9 @@ pub fn childBit(pos: World.ChunkPos) u8 {
 
 fn slotIndex(clipmap: ChunkClipmap, position: Position) usize {
     const dims = dimsFor(clipmap.half_extent);
+    const sizes: @Vector(3, usize) = @intCast(dims);
     const wrapped: @Vector(3, usize) = @intCast(@mod(position, dims));
-    return wrapped[0] + @as(usize, @intCast(dims[0])) * (wrapped[1] + @as(usize, @intCast(dims[1])) * wrapped[2]);
+    return wrapped[0] + sizes[0] * (wrapped[1] + sizes[1] * wrapped[2]);
 }
 
 fn dimsFor(half_extent: @Vector(3, u32)) Position {

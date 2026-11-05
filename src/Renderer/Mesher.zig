@@ -451,12 +451,10 @@ fn neighborBlock(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encod
         .grid => |grid| grid[@intCast(neighbor[0])][@intCast(neighbor[1])][@intCast(neighbor[2])],
     };
     const face_axes = meshlet.axes(direction);
-    // The x faces store [y][z], the y faces [x][z], and the z faces [x][y].
-    const first = if (face_axes.normal == 0) position[1] else position[0];
-    const second = if (face_axes.normal == 2) position[1] else position[2];
+    // The x faces store [y][z], the y faces [x][z], and the z faces [x][y], which are the face's u and v axes.
     return switch (neighbor_faces[@backingInt(direction)]) {
         .uniform => |block| block,
-        .grid => |*face_grid| face_grid[first][second],
+        .grid => |*face_grid| face_grid[position[face_axes.u]][position[face_axes.v]],
     };
 }
 

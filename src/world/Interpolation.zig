@@ -95,7 +95,6 @@ pub fn MultilinearInterpolator(
             }
         }
 
-        /// Interpolates a regular sample grid. Sample i of an axis sits at t = i / count, so t = 1 is the first sample of the next chunk.
         pub fn sampleGrid(self: *const Self) Samples {
             var result: Samples = undefined;
             // `Samples` has the same layout as a flat array of lanes, so `reduceAxis` writes the lanes in place.
@@ -146,17 +145,18 @@ fn randomPoints(comptime Interpolator: type) Interpolator.Points {
 /// Walks `samples` from `axis` inward and compares each sample with `reference.sample(t)`.
 fn expectSamples(reference: anytype, samples: anytype, t: anytype, comptime axis: usize) !void {
     const Float = @TypeOf(t[0]);
-    if (@typeInfo(@TypeOf(samples)) == .vector) {
-        const row: [@typeInfo(@TypeOf(samples)).vector.len]Float = samples;
-        for (row, 0..) |actual, x| {
-            t[0] = @as(Float, @floatFromInt(x)) / row.len;
-            try std.testing.expectApproxEqAbs(reference.sample(t.*), actual, 1e-5);
-        }
-        return;
-    }
-    for (samples, 0..) |inner, i| {
-        t[axis] = @as(Float, @floatFromInt(i)) / samples.len;
-        try expectSamples(reference, inner, t, axis + 1);
+    switch (@typeInfo(@TypeOf(samples))) {
+        .vector => |vector| {
+            const row: [vector.len]Float = samples;
+            for (row, 0..) |actual, x| {
+                t[0] = @as(Float, @floatFromInt(x)) / row.len;
+                try std.testing.expectApproxEqAbs(reference.sample(t.*), actual, 1e-5);
+            }
+        },
+        else => for (samples, 0..) |inner, i| {
+            t[axis] = @as(Float, @floatFromInt(i)) / samples.len;
+            try expectSamples(reference, inner, t, axis + 1);
+        },
     }
 }
 

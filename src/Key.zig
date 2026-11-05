@@ -22,10 +22,8 @@ pub const Binding = struct {
         return .{ binding.primary, binding.alternate };
     }
 
-    fn isAnyIn(binding: Binding, set: ButtonSet) bool {
-        for (binding.buttons()) |maybe_button| {
-            if (maybe_button) |button| if (set.contains(button)) return true;
-        }
+    fn hasButtonIn(binding: Binding, set: ButtonSet) bool {
+        for (binding.buttons()) |maybe_button| if (maybe_button) |button| if (set.contains(button)) return true;
         return false;
     }
 };
@@ -89,14 +87,12 @@ pub const Keymap = struct {
         try utils.saveZon(io, std.Io.Dir.cwd(), path, keymap.*);
     }
 
-    /// Returns the binding of `action`.
     pub fn get(keymap: Keymap, action: Action) Binding {
         return switch (action) {
             inline else => |tag| @field(keymap, @tagName(tag)),
         };
     }
 
-    /// Returns a pointer to the binding of `action`, so the settings editor can change it.
     pub fn binding(keymap: *Keymap, action: Action) *Binding {
         return switch (action) {
             inline else => |tag| &@field(keymap, @tagName(tag)),
@@ -110,7 +106,6 @@ pub const Action = std.meta.FieldEnum(Keymap);
 pub const ActionSet = std.enums.EnumSet(Action);
 pub const ButtonSet = std.enums.EnumSet(wio.Button);
 
-/// One of the two slots of an action, as the settings editor addresses it.
 pub const Slot = struct { action: Action, which: Binding.Which };
 
 /// Actions that fire once per press instead of while held.
@@ -156,9 +151,9 @@ pub const Buttons = struct {
         self.held = .empty;
     }
 
-    /// Whether a button bound to `action` is held now, for input that arrives between frames, such as scrolling.
+    /// Whether the player holds a button of `action` now, for input that arrives between frames, such as scrolling.
     pub fn holds(self: *const Buttons, keymap: *const Keymap, action: Action) bool {
-        return keymap.get(action).isAnyIn(self.held);
+        return keymap.get(action).hasButtonIn(self.held);
     }
 
     /// Returns this frame's actions and clears the press set for the next frame.
@@ -172,7 +167,7 @@ pub const Buttons = struct {
         const down = self.held.unionWith(self.pressed);
         for (std.enums.values(Action)) |action| {
             const active = if (single_press.contains(action)) self.pressed else down;
-            if (keymap.get(action).isAnyIn(active)) actions.insert(action);
+            if (keymap.get(action).hasButtonIn(active)) actions.insert(action);
         }
         return actions;
     }

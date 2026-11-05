@@ -103,12 +103,12 @@ transfer_semaphore: vk.Semaphore = .null_handle,
 transfer_semaphore_value: std.atomic.Value(u64) = .init(0),
 graphics_timeline_semaphore: vk.Semaphore = .null_handle,
 gpu_profiler: GpuProfiler = .{},
-// Cross-thread frame counter. Consumers load it with .acquire and `submitFrameWithExtra`
-// advances it with .release, which orders the two submit paths.
+// Cross-thread frame counter. Readers load it with .acquire. `submitFrameWithExtra`
+// advances it after a successful submit with .release.
 frame_number: std.atomic.Value(u64) = .init(0),
 queue_mutex: std.Io.Mutex = .init,
-/// Serializes transfer-queue submissions against the face-buffer grow. A transfer submit
-/// then does not queue behind graphics submits, present, or scene growth stalls.
+/// Serializes transfer-queue submissions against the face-buffer grow. On a dedicated transfer
+/// family a submit takes no graphics mutex, so it never queues behind graphics work or present.
 transfer_queue_mutex: std.Io.Mutex = .init,
 
 /// Routes Vulkan host allocations to `allocator`.
@@ -159,6 +159,10 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
 
     var selected_pdev: ?vk.PhysicalDevice = null;
     var best_score: u32 = 0;
+    // A device below this much free device-local memory cannot hold the renderer's startup buffers. It loses to
+    // any device that has enough, and stays a fallback so a machine whose only GPU is busy still tries.
+    var fallback_pdev: ?vk.PhysicalDevice = null;
+    var fallback_score: u32 = 0;
 
     for (pdevs) |pdev| {
         var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{};
@@ -203,12 +207,29 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
         defer allocator.free(present_modes);
         if (surface_formats.len == 0 or present_modes.len == 0) continue;
 
-        var score: u32 = if (props.device_type == .discrete_gpu) 10 else if (props.device_type == .integrated_gpu) 5 else 1;
+        var score: u32 = switch (props.device_type) {
+            .discrete_gpu => 10,
+            .integrated_gpu => 5,
+            else => 1,
+        };
         // NVIDIA's Vulkan driver produces false-positive thread sanitizer errors, so TSAN builds
         // demote NVIDIA to lowest priority and another GPU wins instead.
         if (options.sanitize_thread) {
             const device_name = std.mem.sliceTo(&props.device_name, 0);
             if (std.mem.find(u8, device_name, "NVIDIA") != null) score = 1;
+        }
+        const free_device_local = self.freeDeviceLocalBytes(pdev, ext_props);
+        if (free_device_local < min_device_local_bytes) {
+            std.log.warn("{s}: {d} MiB of device-local memory free, below the {d} MiB the renderer needs", .{
+                std.mem.sliceTo(&props.device_name, 0),
+                free_device_local >> 20,
+                min_device_local_bytes >> 20,
+            });
+            if (score > fallback_score) {
+                fallback_score = score;
+                fallback_pdev = pdev;
+            }
+            continue;
         }
         if (score > best_score) {
             best_score = score;
@@ -223,7 +244,26 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             self.transfer_queue_family_index = families.transfer;
         }
     }
-    return selected_pdev orelse error.NoSuitablePhysicalDevice;
+    return selected_pdev orelse fallback_pdev orelse error.NoSuitablePhysicalDevice;
+}
+
+/// Device-local memory the renderer needs at startup: the 256 MiB face buffer plus the shadow array's 1 GiB cap.
+const min_device_local_bytes: vk.DeviceSize = 256 * 1024 * 1024 + (1 << 30);
+
+/// Bytes the device can still allocate in its device-local heaps. Falls back to their total size when
+/// the driver reports no budget.
+fn freeDeviceLocalBytes(self: *VulkanContext, pdev: vk.PhysicalDevice, ext_props: []const vk.ExtensionProperties) vk.DeviceSize {
+    const has_budget = hasExtension(ext_props, vk.extensions.ext_memory_budget.name);
+    var budget: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = .{ .heap_budget = @splat(0), .heap_usage = @splat(0) };
+    var props: vk.PhysicalDeviceMemoryProperties2 = .{ .memory_properties = undefined, .p_next = if (has_budget) @ptrCast(&budget) else null };
+    self.instance.getPhysicalDeviceMemoryProperties2(pdev, &props);
+    const mem = props.memory_properties;
+    var total: vk.DeviceSize = 0;
+    for (mem.memory_heaps[0..@min(mem.memory_heap_count, mem.memory_heaps.len)], 0..) |heap, i| {
+        if (!heap.flags.device_local) continue;
+        total += if (has_budget) budget.heap_budget[i] else heap.size;
+    }
+    return total;
 }
 
 /// The device's preferred mesh workgroup size, clamped so a meshlet's 64 vertices divide evenly.
@@ -249,9 +289,7 @@ const required_device_extensions = [_][*:0]const u8{
 };
 
 fn hasExtension(ext_props: []const vk.ExtensionProperties, name: [*:0]const u8) bool {
-    for (ext_props) |ext| {
-        if (std.mem.eql(u8, std.mem.sliceTo(&ext.extension_name, 0), std.mem.span(name))) return true;
-    }
+    for (ext_props) |ext| if (std.mem.eql(u8, std.mem.sliceTo(&ext.extension_name, 0), std.mem.span(name))) return true;
     return false;
 }
 
@@ -298,11 +336,12 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 
     const vkb: vk.BaseWrapper = .load(getProcAddr);
 
+    const app_version = vk.makeApiVersion(0, 1, 0, 0).toU32();
     const app_info: vk.ApplicationInfo = .{
         .p_application_name = "Terrafinity",
-        .application_version = vk.makeApiVersion(0, 1, 0, 0).toU32(),
+        .application_version = app_version,
         .p_engine_name = "No Engine",
-        .engine_version = vk.makeApiVersion(0, 1, 0, 0).toU32(),
+        .engine_version = app_version,
         .api_version = vk.API_VERSION_1_3.toU32(),
     };
 
@@ -547,9 +586,7 @@ pub fn deinit(self: *VulkanContext, io: std.Io) void {
 }
 
 fn destroyImageAcquiredSemaphores(self: *VulkanContext) void {
-    for (self.image_acquired_semaphores) |semaphore| {
-        if (semaphore != .null_handle) self.dev.destroySemaphore(semaphore, &self.vkalloc);
-    }
+    for (self.image_acquired_semaphores) |semaphore| if (semaphore != .null_handle) self.dev.destroySemaphore(semaphore, &self.vkalloc);
 }
 
 /// Destroys the view and the semaphore of each entry. The caller frees the slice.
@@ -581,9 +618,9 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: Pre
             .height = std.math.clamp(self.swapchain_extent.height, caps.min_image_extent.height, caps.max_image_extent.height),
         };
 
-    // A 0x0 surface extent means the window is minimized: keep the existing swapchain instead of
-    // treating it as a failed recreate, which would spin the retry loop. On first creation there
-    // is none to keep, so fall through and fail loudly.
+    // A 0x0 surface extent means a minimized window, so keep the existing swapchain instead of
+    // treating it as a failed recreate, which would spin the retry loop. On first creation
+    // there is none to keep, so fall through and fail loudly.
     if (self.swapchain != .null_handle and (actual_extent.width == 0 or actual_extent.height == 0)) {
         std.log.info("Swapchain: surface reports a 0x0 extent (window minimized), keeping existing swapchain", .{});
         return;
@@ -773,8 +810,8 @@ pub fn requestSwapchainRecreate(self: *VulkanContext) void {
 
 /// Sets the swapchain extent to the window size and requests a recreation.
 pub fn setExtentFromWindow(self: *VulkanContext, size: wio.Size) void {
-    // xdg-shell reports a 0x0 content size while the window is minimized. Keep the last
-    // valid extent so rendering keeps working until the window returns.
+    // xdg-shell reports a 0x0 content size when the user minimizes the window. Keep the
+    // last valid extent so rendering keeps working until the window returns.
     if (size.width == 0 or size.height == 0) return;
     self.swapchain_extent = .{ .width = @intCast(size.width), .height = @intCast(size.height) };
     self.requestSwapchainRecreate();
@@ -974,7 +1011,7 @@ fn destroyScreenshotStaging(self: *VulkanContext) void {
 
 /// Bytes per texel of the swapchain formats the screenshot path can save, or null.
 /// `writeScreenshot` swizzles BGRA and hands RGBA straight to zignal, so only 8-bit
-/// RGBA/BGRA formats work; a wider texel would also overrun the staging buffer.
+/// RGBA/BGRA formats work.
 fn screenshotBytesPerTexel(format: vk.Format) ?u32 {
     return switch (format) {
         .b8g8r8a8_srgb, .b8g8r8a8_unorm, .r8g8b8a8_srgb, .r8g8b8a8_unorm => 4,
@@ -983,7 +1020,7 @@ fn screenshotBytesPerTexel(format: vk.Format) ?u32 {
 }
 
 /// Records the requested screenshot copy of `image`, a current swapchain image, which also moves `image` to present
-/// layout. Returns false and records nothing while no screenshot request is pending.
+/// layout. Returns false when no request is pending or the previous screenshot still saves.
 pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image) !bool {
     const extent = self.swapchain_extent;
     const resolution = self.screenshot_request orelse return false;

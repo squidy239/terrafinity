@@ -79,7 +79,7 @@ pub const InfiniteMengerGenerator = struct {
                     else if (!isMengerSolid(pos + @Vector(3, i64){ 0, 1, 0 }, fractal_scale))
                         if (by >= sea_level) .grass else .dirt
                     else if (!isMengerSolid(pos - @Vector(3, i64){ 0, 1, 0 }, fractal_scale) and by > sea_level)
-                        // Sparse emissive markers break up dark ceilings.
+                        // Sparse snow breaks up the plain stone ceilings.
                         if (@as(u64, @bitCast(pos[0] *% 73856093 +% pos[2] *% 19349663 +% pos[1] *% 83492791)) % 15 == 0) .snow else .stone
                     else
                         .stone;
@@ -226,15 +226,14 @@ pub fn generator_create(opts: *const generator_api.CreateOptions, config: *const
     errdefer opts.allocator.destroy(instance);
     instance.* = .{
         .generator = InfiniteMengerGenerator.init(params, seed),
-        .source = undefined,
-    };
-    instance.source = .{
-        .data = instance,
-        .getTerrainHeight = null,
-        .getBlocks = generator_api.instanceGenBlocks(SpongeInstance),
-        .placeStructures = null,
-        .deinit = generator_api.instanceDeinit(SpongeInstance),
-        .save = null,
+        .source = .{
+            .data = instance,
+            .getTerrainHeight = null,
+            .getBlocks = generator_api.instanceGenBlocks(SpongeInstance),
+            .placeStructures = null,
+            .deinit = generator_api.instanceDeinit(SpongeInstance),
+            .save = null,
+        },
     };
     return instance;
 }

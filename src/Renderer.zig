@@ -13,11 +13,9 @@ pub const cameraUp = @Vector(3, f64){ 0, 1, 0 };
 
 /// Shared camera math: converts view direction (pitch in [0], yaw in [1]) to a unit front vector.
 pub fn cameraFrontFromViewDirection(view_dir: @Vector(2, f32)) @Vector(3, f32) {
-    return @Vector(3, f32){
-        @sin(std.math.degreesToRadians(view_dir[1])) * @cos(std.math.degreesToRadians(view_dir[0])),
-        @sin(std.math.degreesToRadians(view_dir[0])),
-        @cos(std.math.degreesToRadians(view_dir[1])) * @cos(std.math.degreesToRadians(view_dir[0])),
-    };
+    const pitch = std.math.degreesToRadians(view_dir[0]);
+    const yaw = std.math.degreesToRadians(view_dir[1]);
+    return .{ @sin(yaw) * @cos(pitch), @sin(pitch), @cos(yaw) * @cos(pitch) };
 }
 
 pub const Implementation = opaque {};
@@ -46,7 +44,7 @@ pub const VTable = struct {
     recreateSwapchain: *const fn (*Implementation, io: std.Io) anyerror!void,
 };
 
-/// May be called on any thread; the encoding and neighbor faces stay valid for the call.
+/// May be called on any thread. The encoding and neighbor faces stay valid for the call.
 pub fn addChunk(self: *@This(), io: std.Io, chunk_pos: ChunkPos, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) (std.Io.Cancelable || error{AddChunkFailed})!void {
     return self.vtable.addChunk(self.userdata, io, chunk_pos, encoding, neighbor_faces);
 }
@@ -56,15 +54,14 @@ pub fn removeChunk(self: *@This(), io: std.Io, chunk_pos: ChunkPos) (std.Io.Canc
     return self.vtable.removeChunk(self.userdata, io, chunk_pos);
 }
 
-/// May be called on any thread; true when any mesh currently exists for the position.
+/// May be called on any thread. True when any mesh currently exists for the position.
 pub fn hasMesh(self: *@This(), io: std.Io, chunk_pos: ChunkPos) bool {
     return self.vtable.hasMesh(self.userdata, io, chunk_pos);
 }
 
-/// Draws all loaded chunk meshes and `scene` to the screen from `viewpos`, looking along the unit
-/// vector `view_front`. The renderer draws at the size of its own targets. Only call on the main thread.
-pub fn draw(self: *@This(), io: std.Io, frame_ctx: FrameDrawContext, scene: DrawScene, viewpos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
-    return self.vtable.draw(self.userdata, io, frame_ctx, scene, viewpos, view_front);
+/// Draws all loaded chunk meshes and `scene` from `eye` along the unit vector `front`, at the size of the renderer's own targets. Main thread only.
+pub fn draw(self: *@This(), io: std.Io, frame_ctx: FrameDrawContext, scene: DrawScene, eye: @Vector(3, f64), front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
+    return self.vtable.draw(self.userdata, io, frame_ctx, scene, eye, front);
 }
 
 /// What one draw shows besides the chunk meshes. It need only stay valid for the duration of `draw`.

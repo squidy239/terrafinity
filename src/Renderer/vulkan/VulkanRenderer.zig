@@ -360,22 +360,23 @@ fn readCullStats(self: *VulkanRenderer, current_frame: u32) void {
     // `beginFrame` waited on this slot's previous submission, so its readback is complete.
     // The other slot's frame may still be in flight, so reading it here would race its copy.
     const cull = self.scene.readStats(current_frame);
-    const stats = &self.frame_stats;
     const early = @backingInt(gpu.Phase.early);
     const late = @backingInt(gpu.Phase.late);
     const transparent = @backingInt(gpu.Phase.transparent);
-    stats.opaque_meshlets = cull.main_meshlets[early] + cull.main_meshlets[late];
-    stats.opaque_late_meshlets = cull.main_meshlets[late];
-    stats.transparent_meshlets = cull.main_meshlets[transparent];
-    stats.occluded_instances = cull.occluded_instances;
-    stats.occluded_meshlets = cull.occluded_meshlets;
-    stats.frustum_culled = cull.frustum_culled;
-    stats.opaque_faces = cull.main_faces[early] + cull.main_faces[late];
-    stats.transparent_faces = cull.main_faces[transparent];
-    stats.shadow_faces = cull.shadow_faces;
-    stats.batch_overflow = cull.batch_overflow;
-    stats.shadow_tiles = @intCast(self.shadow.frameTiles().len);
-    stats.shadow_valid_tiles = self.shadow.validTileCount();
+    self.frame_stats = .{
+        .opaque_meshlets = cull.main_meshlets[early] + cull.main_meshlets[late],
+        .opaque_late_meshlets = cull.main_meshlets[late],
+        .transparent_meshlets = cull.main_meshlets[transparent],
+        .occluded_instances = cull.occluded_instances,
+        .occluded_meshlets = cull.occluded_meshlets,
+        .frustum_culled = cull.frustum_culled,
+        .opaque_faces = cull.main_faces[early] + cull.main_faces[late],
+        .transparent_faces = cull.main_faces[transparent],
+        .shadow_faces = cull.shadow_faces,
+        .batch_overflow = cull.batch_overflow,
+        .shadow_tiles = @intCast(self.shadow.frameTiles().len),
+        .shadow_valid_tiles = self.shadow.validTileCount(),
+    };
 }
 
 fn publishFrameStats(self: *VulkanRenderer, io: std.Io, view_pos: @Vector(3, f64), view_front: @Vector(3, f32), frame_start_ns: u64) void {

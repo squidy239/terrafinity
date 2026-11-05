@@ -8,6 +8,7 @@ const ConfigTree = generator_api.ConfigTree;
 /// A loaded generator shared library and its resolved exports.
 pub const Generator = struct {
     lib: std.DynLib,
+    /// Copy of the library's info. Its strings point into the library, which stays open.
     info: generator_api.GeneratorInfo,
     api: *const generator_api.GeneratorApi,
 
@@ -31,6 +32,7 @@ pub const Generator = struct {
         defer file.close(io);
 
         const stat = try file.stat(io);
+        // `config_from_zon` takes a sentinel slice, so the buffer keeps a zero byte after the last one.
         const bytes = try allocator.alloc(u8, stat.size + 1);
         defer allocator.free(bytes);
         var buffer: [1024]u8 = undefined;

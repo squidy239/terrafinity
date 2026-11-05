@@ -23,7 +23,7 @@
 //
 // VERSION: 1.1.1
 // https://github.com/Auburn/FastNoiseLite
-// This has been modified from the original source.
+// This version modifies the original source.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -62,9 +62,9 @@ pub const NoiseType = enum {
     cellular,
     /// A classic general-purpose gradient noise.
     perlin,
-    /// A more complex variation of value noise that employs a cubic function.
+    /// A more complex variation of value noise that uses a cubic function.
     value_cubic,
-    /// Consists of the creation of a lattice of points which are assigned random values.
+    /// Value noise over a lattice of points, each with a random value.
     value,
 };
 
@@ -107,8 +107,9 @@ pub const DomainWarpType = enum {
 };
 
 // Lookup tables are module-level so every Noise(Float) instantiation
-// shares one copy; the values are FastNoise's f32 tables. `f64` uses
-// them via `@floatCast` (exact for these values); not duplicated per-Float.
+// shares one copy. The values are FastNoise's f32 tables. `f64` reads
+// them through `@floatCast`, which is exact for these values, so there is
+// no per-Float copy.
 const warp_gradient_pairs: [16][2]f32 = .{
     .{ 0.130526192220052, 0.99144486137381 },
     .{ 0.38268343236509, 0.923879532511287 },
@@ -195,7 +196,7 @@ const grad_gy_table: [8]f32 = .{
 };
 
 // The 16 warp gradient pairs split into two 8-entry tables for the AVX2
-// vpermps path; the high bit of the index picks the half.
+// vpermps path. The high bit of the index picks the half.
 fn warpTable(comptime offset: usize, comptime component: usize) [8]f32 {
     var t: [8]f32 = undefined;
     for (&t, warp_gradient_pairs[offset..][0..8]) |*value, pair| value.* = pair[component];
@@ -206,9 +207,9 @@ const warp_gy_lo = warpTable(0, 1);
 const warp_gx_hi = warpTable(8, 0);
 const warp_gy_hi = warpTable(8, 1);
 
-/// AVX2 vpermps over eight f32 lanes: `out[i] = table[idx[i] & 7]`.  Call
-/// sites gate on x86-64 with AVX2, so this is only instantiated there; the
-/// pure-Zig select/bit-math paths are the fallback on other targets.
+/// AVX2 vpermps over eight f32 lanes: `out[i] = table[idx[i] & 7]`. Call
+/// sites gate on x86-64 with AVX2, so only that target instantiates this
+/// function. The pure-Zig select/bit-math paths serve the other targets.
 inline fn vpermpsF32(idx: @Vector(8, i32), table: @Vector(8, f32)) @Vector(8, f32) {
     var out: @Vector(8, f32) = undefined;
     asm volatile ("vpermps %[src], %[idx], %[out]"
@@ -219,7 +220,7 @@ inline fn vpermpsF32(idx: @Vector(8, i32), table: @Vector(8, f32)) @Vector(8, f3
     return out;
 }
 
-/// Returns the state type for one noise generator. Sampler calls read the state, never write it; set fields to configure.
+/// Returns the state type for one noise generator. Sampler calls read the state and never write it. Set fields to configure.
 pub fn Noise(comptime Float: type) type {
     switch (@typeInfo(Float)) {
         .float => |f| switch (f.bits) {
@@ -277,7 +278,7 @@ pub fn Noise(comptime Float: type) type {
         /// Lanes processed per SIMD chunk, tuned to the target's vector width.
         const grid_lanes = std.simd.suggestVectorLength(Float) orelse 1;
 
-        /// A regular grid: index `(z * height + y) * width + x` is sampled at
+        /// A regular grid. The sampler reads index `(z * height + y) * width + x` at
         /// `(x0 + x * spacing, y0 + y * spacing, z0 + z * spacing)`.
         const Grid = struct { width: usize, depth: usize, x0: Float, y0: Float, z0: Float, spacing: Float };
 
@@ -312,8 +313,8 @@ pub fn Noise(comptime Float: type) type {
 
         /// Fills `out` with 2D noise samples.
         ///
-        /// `out` holds a `width`-column grid of `out.len / width` rows in row-major order;
-        /// the sample at index `y * width + x` is generated at
+        /// `out` holds a `width`-column grid of `out.len / width` rows in row-major order.
+        /// The sampler generates the sample at index `y * width + x` at
         /// `(x0 + x * spacing, y0 + y * spacing)`.
         pub fn fillGrid2D(state: *const State, out: []Float, width: usize, x0: Float, y0: Float, spacing: Float) void {
             std.debug.assert(width != 0);
@@ -323,14 +324,14 @@ pub fn Noise(comptime Float: type) type {
 
         /// Fills `out` with 2D noise samples at explicit coordinates.
         ///
-        /// `out[i]` is the noise at `(xs[i], ys[i])`; the slices must have equal lengths.
+        /// `out[i]` is the noise at `(xs[i], ys[i])`. The slices must have equal lengths.
         pub fn fillNoise2DGrid(state: *const State, out: []Float, xs: []const Float, ys: []const Float) void {
             std.debug.assert(out.len == xs.len and out.len == ys.len);
             fillGridDispatch(grid_lanes, 2, state, out, .{ .points = .{ xs, ys, &.{} } });
         }
 
-        /// Generates 2D noise at given position using the currently configured state.
-        /// The return value is mapped to the given range and numeric type.
+        /// Generates 2D noise at the given position with the configured state.
+        /// It maps the result to the given range and numeric type.
         pub fn genNoise2DRange(state: *const State, x: Float, y: Float, comptime T: type, min: T, max: T) T {
             std.debug.assert(min < max);
             return mapNoiseToRange(state.genNoise2D(x, y), T, min, max);
@@ -345,8 +346,8 @@ pub fn Noise(comptime Float: type) type {
         /// Fills `out` with 3D noise samples.
         ///
         /// `out` holds a `width`-by-`height`-by-`depth` grid in row-major order, where
-        /// `height = out.len / (width * depth)`; the sample at index
-        /// `(z * height + y) * width + x` is generated at
+        /// `height = out.len / (width * depth)`. The sampler generates the sample at index
+        /// `(z * height + y) * width + x` at
         /// `(x0 + x * spacing, y0 + y * spacing, z0 + z * spacing)`.
         pub fn fillGrid3D(state: *const State, out: []Float, width: usize, depth: usize, x0: Float, y0: Float, z0: Float, spacing: Float) void {
             std.debug.assert(width != 0);
@@ -357,14 +358,14 @@ pub fn Noise(comptime Float: type) type {
 
         /// Fills `out` with 3D noise samples at explicit coordinates.
         ///
-        /// `out[i]` is the noise at `(xs[i], ys[i], zs[i])`; the slices must have equal lengths.
+        /// `out[i]` is the noise at `(xs[i], ys[i], zs[i])`. The slices must have equal lengths.
         pub fn fillNoise3DGrid(state: *const State, out: []Float, xs: []const Float, ys: []const Float, zs: []const Float) void {
             std.debug.assert(out.len == xs.len and out.len == ys.len and out.len == zs.len);
             fillGridDispatch(grid_lanes, 3, state, out, .{ .points = .{ xs, ys, zs } });
         }
 
-        /// Generates 3D noise at given position using the currently configured state.
-        /// The return value is mapped to the given range and numeric type.
+        /// Generates 3D noise at the given position with the configured state.
+        /// It maps the result to the given range and numeric type.
         pub fn genNoise3DRange(state: *const State, x: Float, y: Float, z: Float, comptime T: type, min: T, max: T) T {
             std.debug.assert(min < max);
             return mapNoiseToRange(state.genNoise3D(x, y, z), T, min, max);
@@ -390,7 +391,7 @@ pub fn Noise(comptime Float: type) type {
         /// Fills `out_xs`/`out_ys` with the 2D domain warp of the given coordinates.
         ///
         /// `out_xs[i]`/`out_ys[i]` is `xs[i]`/`ys[i]` warped by the configured domain
-        /// warp; the slices must have equal lengths.
+        /// warp. The slices must have equal lengths.
         pub fn fillWarp2DGrid(state: *const State, out_xs: []Float, out_ys: []Float, xs: []const Float, ys: []const Float) void {
             std.debug.assert(out_xs.len == out_ys.len and out_xs.len == xs.len and out_xs.len == ys.len);
             warpGrid2DImpl(grid_lanes, state, out_xs, out_ys, xs, ys);
@@ -418,7 +419,7 @@ pub fn Noise(comptime Float: type) type {
             const n = 0.5 * (1.0 + @max(-1.0, @min(1.0, noise)));
             return switch (@typeInfo(T)) {
                 // Integer ranges (especially i32/i64) exceed the f32 mantissa,
-                // so widen to f64 for the mapping; f64 represents every i32
+                // so widen to f64 for the mapping. f64 represents every i32
                 // exactly and i64 up to 2^53.
                 // The endpoint rounds outward, so a full-range hit would convert out of range.
                 .int => if (n < 1.0)
@@ -438,9 +439,9 @@ pub fn Noise(comptime Float: type) type {
         }
         inline fn lerp(a: anytype, b: @TypeOf(a), t: @TypeOf(a)) @TypeOf(a) {
             @setFloatMode(.optimized);
-            // Explicit FMA guarantees single-instruction lerp on every target;
-            // under .optimized LLVM already contracts this, so the values are
-            // unchanged (bit-exact).
+            // Explicit FMA guarantees a single-instruction lerp on every target.
+            // Under .optimized LLVM already contracts this, so the values stay
+            // bit-exact.
             return @mulAdd(@TypeOf(a), t, b - a, a);
         }
 
@@ -472,8 +473,9 @@ pub fn Noise(comptime Float: type) type {
             @setFloatMode(.optimized);
             // Cubic interpolation in a pure 3-stage FMA chain:
             // ((p*t + q)*t + r)*t + b with p = (d-c)-(a-b), q = (a-b)-p,
-            // r = c-a.  Five fewer operations than the power form; the value
-            // differs from the exact polynomial by <= 1 ULP (reassociation).
+            // r = c-a. This needs five fewer operations than the power form.
+            // The reassociation moves the value at most 1 ULP from the exact
+            // polynomial.
             const T = @TypeOf(a);
             const ab = a - b;
             const p = (d - c) - ab;
@@ -542,7 +544,7 @@ pub fn Noise(comptime Float: type) type {
             return p;
         }
 
-        /// Samples one chunk of frequency-scaled coordinates; 3D coordinates get the configured rotation first.
+        /// Samples one chunk of frequency-scaled coordinates. In 3D, the coordinates take the configured rotation first.
         inline fn sampleChunk(comptime N: usize, comptime dim: usize, comptime noise: NoiseType, comptime fractal: FractalType, state: *const State, bounding: Float, chunk: [dim]@Vector(N, Float)) @Vector(N, Float) {
             var p = chunk;
             if (dim == 3) rotate3DVec(state, N, &p);
@@ -557,7 +559,7 @@ pub fn Noise(comptime Float: type) type {
             @setEvalBranchQuota(200_000);
             const FloatV = @Vector(N, Float);
             const frequency_v: FloatV = @splat(state.frequency);
-            // Grid rows per column; invariant across chunks, so hoist the
+            // Grid rows per column. This is invariant across chunks, so hoist the
             // division out of the loop (LLVM cannot hoist integer division).
             const height: usize = switch (source) {
                 .grid => |g| if (dim == 3) out.len / (g.width * g.depth) else 0,
@@ -575,7 +577,7 @@ pub fn Noise(comptime Float: type) type {
             };
             const x0_freq_v: FloatV = @splat(origin_freq[0]);
 
-            // Fractal bounding is loop-invariant; compute once instead of per
+            // Fractal bounding is loop-invariant, so compute it once instead of per
             // chunk (LLVM cannot hoist it past the stores without alias proof).
             // `fractal` is comptime, so non-fractal fills skip it entirely.
             const bounding: Float = switch (fractal) {
@@ -588,8 +590,8 @@ pub fn Noise(comptime Float: type) type {
             // instead of a per-chunk 64-bit integer division (~25 cycles on Zen2).
             var cell: [dim]usize = @splat(0);
             // Split the loop so full chunks carry no per-chunk bounds checks
-            // and store via a single vector store; the tail (at most one
-            // chunk) is handled separately below.
+            // and store with a single vector store. This function handles the tail
+            // (at most one chunk) separately below.
             const full_len = out.len - (out.len % N);
             while (start < full_len) : (start += N) {
                 var p: [dim]FloatV = undefined;
@@ -621,7 +623,7 @@ pub fn Noise(comptime Float: type) type {
                         coord.* = @as(FloatV, @bitCast(coords[start..][0..N].*)) * frequency_v;
                     },
                 }
-                // Single 32-byte store; the full_len bound makes it provable.
+                // Single 32-byte store. The full_len bound makes it provable.
                 out[start..][0..N].* = @as([N]Float, @bitCast(sampleChunk(N, dim, noise, fractal, state, bounding, p)));
             }
             // Tail chunk (at most one): the guarded paths.
@@ -702,7 +704,7 @@ pub fn Noise(comptime Float: type) type {
                 sx = @as(FloatV, @bitCast(@as(@Vector(N, u32), @bitCast(xd)) ^ (hbits << splat(@Vector(N, u5), 31))));
                 sy = @as(FloatV, @bitCast(@as(@Vector(N, u32), @bitCast(yd)) ^ ((hbits >> splat(@Vector(N, u5), 1)) << splat(@Vector(N, u5), 31))));
             } else {
-                // f64 fallback via selects; bit trick would need u64 63-bit shift.
+                // f64 fallback through selects. The bit trick would need a u64 63-bit shift.
                 const pos_x = (hash & splat(IntV, 1)) == splat(IntV, 0);
                 const pos_y = (hash & splat(IntV, 2)) == splat(IntV, 0);
                 sx = @select(Float, pos_x, xd, -xd);
@@ -764,8 +766,8 @@ pub fn Noise(comptime Float: type) type {
             const IntV = @Vector(N, i32);
             const idx = (hash >> splat(IntV, 1)) & splat(IntV, 0xF);
             if (comptime N == 8 and Float == f32 and builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
-                // Two vpermps per component select the pair; the values are
-                // identical to the select-tree fallback. Only f32 tables exist.
+                // Two vpermps per component select the pair. The values match
+                // the select-tree fallback exactly. Only f32 tables exist.
                 const table_gx_lo: @Vector(8, Float) = @bitCast(warp_gx_lo);
                 const table_gy_lo: @Vector(8, Float) = @bitCast(warp_gy_lo);
                 const table_gx_hi: @Vector(8, Float) = @bitCast(warp_gx_hi);
@@ -800,8 +802,8 @@ pub fn Noise(comptime Float: type) type {
             };
         }
 
-        // Zig has no vector gather, so the 256-entry rand_2d table is replaced by
-        // a unit vector derived from two independent hash values. The result is
+        // Zig has no vector gather, so a unit vector derived from two independent
+        // hash values replaces the 256-entry rand_2d table. The result is
         // statistically equivalent but differs from FastNoise's table output.
         inline fn randomUnit2DFromHashes(comptime N: usize, h1: @Vector(N, i32), h2: @Vector(N, i32)) UnitPair(N) {
             @setFloatMode(.optimized);
@@ -809,8 +811,8 @@ pub fn Noise(comptime Float: type) type {
             const vx = floatFromInt(FloatV, h1) * splat(FloatV, 1.0 / 2147483648.0);
             const vy = floatFromInt(FloatV, h2) * splat(FloatV, 1.0 / 2147483648.0);
             const len = @sqrt(vx * vx + vy * vy);
-            // One division instead of two; vx/len vs vx*(1/len) differ by at
-            // most an ULP, which is within the numerical-equivalence budget.
+            // One division instead of two. vx/len and vx*(1/len) differ by at
+            // most one ULP, which is within the numerical-equivalence budget.
             // |h1| >= 1 for non-zero hashes, so len >= 2^-31 >> 1e-30 always.
             const inv_len = splat(FloatV, 1.0) / len;
             return .{
@@ -822,7 +824,7 @@ pub fn Noise(comptime Float: type) type {
         inline fn gradCoordDual2DVec(comptime N: usize, seed: i32, x_primed: @Vector(N, i32), y_primed: @Vector(N, i32), xd: @Vector(N, Float), yd: @Vector(N, Float)) UnitPair(N) {
             @setFloatMode(.optimized);
             // The gradient table and the random unit vector share the first
-            // hash; computing it once saves a full hash per corner.
+            // hash. Computing it once saves a full hash per corner.
             const h1 = hash2DVecPrimed(N, seed, x_primed, y_primed);
             const h2 = hash2DVecPrimed(N, seed +% 1293373, x_primed, y_primed);
             const grad = gradient2DTableVec(N, h1);
@@ -870,7 +872,8 @@ pub fn Noise(comptime Float: type) type {
 
         // Primes the four cell corners and folds the seed/hash-multiplier into
         // each, returning the four final hashes in [00, 10, 01, 11] order.
-        // Shared by perlin and value noise; the hash sequence is unchanged.
+        // Perlin and value noise share this function, which keeps the same hash
+        // sequence.
         inline fn cellHash2D(comptime N: usize, seed: i32, x0: @Vector(N, i32), y0: @Vector(N, i32)) [4]@Vector(N, i32) {
             const IntV = @Vector(N, i32);
             const x0p: IntV = x0 *% splat(IntV, prime_x);
@@ -1092,7 +1095,7 @@ pub fn Noise(comptime Float: type) type {
             };
 
             // Stream the interpolation one z-plane at a time instead of materializing the full
-            // 4x4x4 grid (64 vector registers would spill at N=8); the evaluation order x -> y -> z is unchanged.
+            // 4x4x4 grid (64 vector registers would spill at N=8). The evaluation order x -> y -> z stays the same.
             var z_rows: [4]FloatV = undefined;
             inline for (0..4) |iz| {
                 var y_rows: [4]FloatV = undefined;
@@ -1109,8 +1112,8 @@ pub fn Noise(comptime Float: type) type {
         }
 
         // Simplex skewing and cell floor, shared by the plain and smooth
-        // variants. Smooth 3D re-adjusts the base/deltas afterward, so the
-        // primed coords are computed by each caller.
+        // variants. Smooth 3D re-adjusts the base/deltas afterward, so each
+        // caller computes the primed coords.
         inline fn simplexSkew2D(comptime N: usize, x: @Vector(N, Float), y: @Vector(N, Float)) struct {
             x_skewed_base: @Vector(N, i32),
             y_skewed_base: @Vector(N, i32),
@@ -1502,7 +1505,7 @@ pub fn Noise(comptime Float: type) type {
             const IntV = @Vector(N, i32);
             const FloatV = @Vector(N, Float);
             // The random offset comes from two 11-bit hash fields normalized to the jitter radius,
-            // avoiding a table gather; the caller hoists the primed coordinates, and integer multiply
+            // avoiding a table gather. The caller hoists the primed coordinates, and integer multiply
             // distributes exactly, so the hash is bit-identical.
             const hash = hash2DVecPrimed(N, seed, xi_primed, yi_primed);
             const hash_u: @Vector(N, u32) = @bitCast(hash);
@@ -1521,7 +1524,7 @@ pub fn Noise(comptime Float: type) type {
             const IntV = @Vector(N, i32);
             const FloatV = @Vector(N, Float);
             // The random offset comes from three 10-bit hash fields normalized to the jitter radius,
-            // avoiding a table gather; the caller hoists the primed coordinates, so the hash is bit-identical.
+            // avoiding a table gather. The caller hoists the primed coordinates, so the hash is bit-identical.
             const hash = hash3DVec(N, seed, xi_primed, yi_primed, zi_primed);
             const hash_u: @Vector(N, u32) = @bitCast(hash);
             const xd: FloatV = floatFromInt(FloatV, @as(IntV, @bitCast(hash_u & splat(@Vector(N, u32), 0x3ff)))) - splat(FloatV, 511.5);
@@ -1581,9 +1584,9 @@ pub fn Noise(comptime Float: type) type {
         }
 
         fn singleCellular(comptime N: usize, comptime dim: usize, state: *const State, seed: i32, p: [dim]@Vector(N, Float)) @Vector(N, Float) {
-            // The update flags depend only on the return type; dispatching
-            // them comptime removes two predicted branches per cell from the
-            // inner loops (9 cells/chunk in 2D, 27 in 3D).
+            // The update flags depend only on the return type. Comptime dispatch
+            // removes two predicted branches per cell from the inner loops
+            // (9 cells/chunk in 2D, 27 in 3D).
             return switch (state.cellular_return) {
                 .cell_value => singleCellularRet(N, dim, state, seed, p, true, false),
                 .distance => singleCellularRet(N, dim, state, seed, p, false, false),
@@ -1701,7 +1704,7 @@ pub fn Noise(comptime Float: type) type {
             var amp1: FloatV = amp0 * gain;
             var i: u32 = 0;
             while (i + 1 < state.octaves) : (i += 2) {
-                // All three coordinate sets for the pair are computed up
+                // The loop computes all three coordinate sets for the pair up
                 // front so the next iteration's floor can start as soon as
                 // these muls retire, overlapping the noise evaluations below.
                 var p1: [dim]FloatV = undefined;
@@ -1768,8 +1771,9 @@ pub fn Noise(comptime Float: type) type {
             return sum;
         }
 
-        // Unweighted/weighted octave chains shared by the fbm/ridged/ping-pong types;
-        // comptime `fractal` folds each instantiation to the former per-type codegen.
+        // Unweighted/weighted octave chains shared by the fbm/ridged/ping-pong
+        // types. Comptime `fractal` folds each instantiation to the former
+        // per-type codegen.
         fn genFractal(comptime N: usize, comptime dim: usize, comptime noise: NoiseType, comptime fractal: FractalType, state: *const State, seed: i32, bounding: Float, p: [dim]@Vector(N, Float)) @Vector(N, Float) {
             @setFloatMode(.optimized);
             if (state.weighted_strength == 0) return fractalEvenOdd(N, dim, noise, fractal, state, seed, bounding, p);
@@ -1894,8 +1898,8 @@ pub fn Noise(comptime Float: type) type {
             const x1p = x0p +% splat(IntV, prime_x);
             const y1p = y0p +% splat(IntV, prime_y);
 
-            // All four corners share the (seed ^ xp) and ((seed+1293373) ^ xp) prefixes; hoisting
-            // them is bit-exact (XOR is associative) and saves four XORs plus two splats per warp.
+            // All four corners share the (seed ^ xp) and ((seed+1293373) ^ xp) prefixes.
+            // Hoisting them is bit-exact (XOR is associative) and saves four XORs plus two splats per warp.
             const seed_v: IntV = @splat(seed);
             const seed2_v: IntV = @splat(seed +% 1293373);
             const mult_v: IntV = splat(IntV, hash_multiplier);
@@ -1938,7 +1942,7 @@ pub fn Noise(comptime Float: type) type {
             const y1 = y0 +% prime_y;
             const z1 = z0 +% prime_z;
 
-            // All 8 corner hashes share the (seed ^ x ^ y) prefix; hoisting it is bit-exact
+            // All 8 corner hashes share the (seed ^ x ^ y) prefix. Hoisting it is bit-exact
             // (XOR is associative) and turns each hash into one XOR plus one multiply.
             const seed_x0 = seed ^ x0;
             const seed_x1 = seed ^ x1;
@@ -2044,9 +2048,10 @@ pub fn Noise(comptime Float: type) type {
             xr.* += vx * splat(FloatV, warp_amp);
             yr.* += vy * splat(FloatV, warp_amp);
         }
-        // Inline so the two callers (which pass literal true/false for
-        // out_grad) each get a specialized copy: the per-corner out_grad
-        // branch folds away instead of being tested four times per warp.
+        // Inline this so each caller (which passes a literal true/false for
+        // out_grad) receives a specialized copy. The compiler then folds the
+        // per-corner out_grad branch away instead of testing it four times per
+        // warp.
         inline fn singleDomainWarpOpenSimplex2Gradient(seed: i32, warp_amp: Float, frequency: Float, x: Float, y: Float, z: Float, xr: *Float, yr: *Float, zr: *Float, out_grad: bool) void {
             @setFloatMode(.optimized);
             const xx = x * frequency;
@@ -2064,7 +2069,7 @@ pub fn Noise(comptime Float: type) type {
             var y_n_sign = @as(i32, @trunc(-y0 - 1.0)) | 1;
             var z_n_sign = @as(i32, @trunc(-z0 - 1.0)) | 1;
 
-            // The ±1 sign is also tracked as a float; negating ±1.0 is exact, so one conversion per
+            // This function also tracks the ±1 sign as a float. Negating ±1.0 is exact, so one conversion per
             // axis serves both the corner-2 offsets and the loop-bottom x0/y0/z0 updates.
             var x_n_sign_f: Float = @floatFromInt(x_n_sign);
             var y_n_sign_f: Float = @floatFromInt(y_n_sign);
@@ -2177,15 +2182,13 @@ pub fn Noise(comptime Float: type) type {
             const FloatV = @Vector(N, Float);
 
             var start: usize = 0;
-            // Full/tail split; see fillGridImpl.
+            // Full/tail split. See fillGridImpl.
             const full_len = out_xs.len - (out_xs.len % N);
             while (start < full_len) : (start += N) {
-                var x: FloatV = undefined;
-                var y: FloatV = undefined;
                 // One 32-byte load per coordinate instead of N scalar loads
-                // plus inserts; unaligned-safe on AVX2.
-                x = @as(FloatV, @bitCast(xs[start..][0..N].*));
-                y = @as(FloatV, @bitCast(ys[start..][0..N].*));
+                // plus inserts. AVX2 permits an unaligned load.
+                var x: FloatV = @bitCast(xs[start..][0..N].*);
+                var y: FloatV = @bitCast(ys[start..][0..N].*);
                 state.warpVector2D(N, &x, &y);
                 out_xs[start..][0..N].* = @as([N]Float, @bitCast(x));
                 out_ys[start..][0..N].* = @as([N]Float, @bitCast(y));
@@ -2254,7 +2257,7 @@ test "range of all 2D cellular return/distance combinations (f64)" {
     inline for (@typeInfo(CellularDistanceFunc).@"enum".field_names) |dist| {
         noise.cellular_distance = comptime std.meta.stringToEnum(CellularDistanceFunc, dist).?;
         inline for (@typeInfo(CellularReturnType).@"enum".field_names) |ret| {
-            noise.cellular_return = std.meta.stringToEnum(CellularReturnType, ret).?;
+            noise.cellular_return = comptime std.meta.stringToEnum(CellularReturnType, ret).?;
             for (0..size * size) |i| {
                 const value = noise.genNoise2D(@floatFromInt(i % size), @floatFromInt(i / size));
                 try std.testing.expect(value >= -1.0001 and value <= 1.0001);
@@ -2273,7 +2276,7 @@ test "range of all 3D cellular return/distance combinations" {
     inline for (@typeInfo(CellularDistanceFunc).@"enum".field_names) |dist| {
         noise.cellular_distance = comptime std.meta.stringToEnum(CellularDistanceFunc, dist).?;
         inline for (@typeInfo(CellularReturnType).@"enum".field_names) |ret| {
-            noise.cellular_return = std.meta.stringToEnum(CellularReturnType, ret).?;
+            noise.cellular_return = comptime std.meta.stringToEnum(CellularReturnType, ret).?;
             for (0..size) |z| for (0..size) |y| for (0..size) |x| {
                 const value = noise.genNoise3D(@floatFromInt(x), @floatFromInt(y), @floatFromInt(z));
                 try std.testing.expect(value >= -1.0 and value <= 1.0);
@@ -2433,7 +2436,7 @@ test "fillWarp2DGrid matches scalar domainWarp2D" {
                 noise.domainWarp2D(&gx, &gy);
                 try std.testing.expectApproxEqAbs(gx, out_xs[i], 1e-5);
                 try std.testing.expectApproxEqAbs(gy, out_ys[i], 1e-5);
-                // The 3D path has no batched twin, so only its finiteness is pinned.
+                // The 3D path has no batched twin, so this test only pins its finiteness.
                 var gz: f32 = @floatFromInt(i % 4);
                 noise.domainWarp3D(&gx, &gy, &gz);
                 try std.testing.expect(std.math.isFinite(gx) and std.math.isFinite(gy) and std.math.isFinite(gz));
@@ -2443,7 +2446,7 @@ test "fillWarp2DGrid matches scalar domainWarp2D" {
 }
 
 test "warp gradient select tree matches the pair table" {
-    // The table holds 16 direction pairs repeated eight times; the low four
+    // The table holds 16 direction pairs repeated eight times. The low four
     // hash bits select the pair, and every higher bit combination must hit it.
     for (0..128) |index1| {
         const hash: i32 = @as(i32, @intCast(index1)) << 1;

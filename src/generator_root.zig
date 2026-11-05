@@ -1,4 +1,4 @@
-//! Build entry point for every generator shared library; one compile per generator via the `generator_select` option.
+//! Build entry point for every generator shared library. The `generator_select` option picks one generator per compile.
 //! The root sits at `src/` so generators can use `..` relative imports for world code.
 const select = @import("generator_select");
 

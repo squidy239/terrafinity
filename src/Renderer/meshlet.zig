@@ -49,7 +49,7 @@ pub const Info = packed struct(u32) {
 };
 
 pub const Header = extern struct {
-    /// First palette word, relative to the mesh start. The faces follow the palette, two u16 per word.
+    /// Word index of the first palette word in the mesh. The faces follow the palette, two u16 per word.
     data_word: u32,
     bounds: Bounds,
     info: Info,

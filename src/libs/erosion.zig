@@ -12,7 +12,7 @@ const std = @import("std");
 const phacelle = @import("phacelle.zig");
 
 pub const ErosionParams = struct {
-    /// Total magnitude applied across all octaves.
+    /// Magnitude of the first octave. All octaves together sum to this over `1 - gain`.
     filter_strength: f32 = 0.22,
     /// Gully magnitude relative to the peak-sharpening effect of the mask.
     gully_weight: f32 = 0.5,
@@ -56,12 +56,10 @@ pub const min_detail: f32 = 1e-6;
 /// deterministic across build modes.
 const gradient_floor: f32 = 1e-4;
 
-/// Returns the erosion height change at position `p` in normalized units.
-/// `height_and_slope` carries the height in normalized units and the downhill slope. `fade_steepness` is the
-/// locally averaged slope magnitude: the pattern fades out on flat ground
-/// (inverted-quadratic mask), so a summit or stream bed is never carved.
-/// Each octave steers off the slope accumulated by the previous one. That
-/// loop order is load-bearing.
+/// Returns the erosion height change at `p` in normalized units. `height_and_slope` is the
+/// height plus downhill slope and `fade_steepness` the averaged slope magnitude. Flat ground
+/// fades the pattern out, so the filter never carves a summit or stream bed. Each octave steers
+/// off the slope the previous one accumulated, which is load-bearing.
 pub fn erosionFilter(p: [2]f32, height_and_slope: [3]f32, fade_steepness: f32, params: ErosionParams) f32 {
     const steepness = if (params.fade_slope > 0.0)
         std.math.clamp(fade_steepness / params.fade_slope, 0.0, 1.0)
@@ -138,9 +136,8 @@ const State = struct {
     }
 };
 
-/// Initial gully slope from the terrain gradient. The assumed slope replaces
-/// the magnitude, so extreme gradients do not over-feed the mask and only the
-/// direction goes into the first octave.
+/// Initial gully slope from the terrain gradient. `assumed_slope_amount` blends the magnitude toward
+/// `assumed_slope`, so an extreme gradient does not over-feed the mask.
 fn seedSlope(height_and_slope: [3]f32, params: ErosionParams) [2]f32 {
     const slope = .{ height_and_slope[1], height_and_slope[2] };
     const mag = @sqrt(slope[0] * slope[0] + slope[1] * slope[1]);
@@ -179,8 +176,9 @@ fn slopeFadeMask(steepness: f32) f32 {
 /// restricting fine octaves to areas the coarse octaves already carved.
 /// At zero the mask latches closed, which is what keeps flat ground uncarved.
 ///
-/// NOTE: rebake — the hoisted `pow` form shifts terrain ~1 ULP per octave.
-/// The smoothstep side stays bit-exact.
+/// NOTE: a hoisted `pow` form shifts the terrain by ~1 ULP per octave, so it
+/// changes the terrain of existing worlds. Keep this call. The smoothstep side
+/// stays bit-exact.
 fn powInv(x: f32, inv_power: f32) f32 {
     if (x <= 0) return 0;
     return std.math.pow(f32, x, inv_power);

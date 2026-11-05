@@ -27,6 +27,7 @@ const BlockMaterialsZon = blk: {
     break :blk @Struct(.auto, null, &names, &types, &attrs);
 };
 
+/// One block's material as the transparent fragment shader reads it.
 pub const MaterialGpu = extern struct {
     density: f32,
     fresnel_power: f32,
@@ -71,11 +72,9 @@ pub const BlockMaterials = struct {
 
         if (pack.is_default) {
             const default_materials_zon = @import("materials").default;
-            if (pack.dir.openFile(io, "materials.zon", .{})) |f| {
-                f.close(io);
-            } else |err| switch (err) {
+            if (pack.dir.openFile(io, "materials.zon", .{})) |f| f.close(io) else |err| switch (err) {
                 error.FileNotFound => try pack.dir.writeFile(io, .{ .data = default_materials_zon, .sub_path = "materials.zon" }),
-                else => |e| return e,
+                else => return err,
             }
         }
 

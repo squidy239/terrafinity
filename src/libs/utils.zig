@@ -1,20 +1,20 @@
 const std = @import("std");
 
-/// Parses a zon file into `T` and ignores unknown fields.
+/// Parses a zon file into `T` and ignores unknown fields. Results come from `allocator`.
+/// Scratch allocations come from `temp_allocator`.
 pub fn loadZon(comptime T: type, io: std.Io, file: std.Io.File, temp_allocator: std.mem.Allocator, allocator: std.mem.Allocator) !T {
-    var buf: [1024]u8 = undefined;
     const stat = try file.stat(io);
+    var buf: [1024]u8 = undefined;
     var reader = file.reader(io, &buf);
-    const slice = try temp_allocator.alloc(u8, stat.size + 1);
-    defer temp_allocator.free(slice);
-    try reader.interface.readSliceAll(slice[0..stat.size]);
-    slice[stat.size] = 0;
+    const source = try temp_allocator.allocSentinel(u8, stat.size, 0);
+    defer temp_allocator.free(source);
+    try reader.interface.readSliceAll(source);
     @setEvalBranchQuota(100000000);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     return std.zon.parse.fromSlice(T, .{
         .gpa = temp_allocator,
         .arena = allocator,
-        .source = slice[0..stat.size :0],
+        .source = source,
         .diagnostics = &diagnostics,
         .ignore_unknown_fields = true,
     }) catch |err| {
@@ -36,6 +36,7 @@ pub fn saveZon(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, value: anytype
 pub const PackDir = struct {
     path: []u8,
     dir: std.Io.Dir,
+    /// True for the built-in pack, whose directory `openPackDir` creates when absent.
     is_default: bool,
 };
 

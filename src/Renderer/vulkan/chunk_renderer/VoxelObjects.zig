@@ -224,8 +224,7 @@ const Placement = struct {
     }
 };
 
-/// What decides the faces an object voxelizes to. It holds values only, so a record never points into the data of an
-/// earlier frame's draw.
+/// What decides the faces an object voxelizes to. It holds values only, so a record never points into an earlier frame.
 const PoseKey = struct {
     /// Entities pass at most one block, so a longer palette voxelizes every frame instead of growing every key.
     const max_palette = 16;
@@ -274,7 +273,7 @@ const Record = struct {
 };
 
 /// A visible object the next frame draws, where its bricks sit, and what its index held in the last frame that wrote
-/// it. A pose unchanged since the last submitted frame is in the other meshlet pool, so a copy reads it from there.
+/// it. A pose unchanged since the last submitted frame lies in the other meshlet pool, so a copy reads it there.
 const Drawn = struct {
     object: VoxelObject,
     placement: Placement,
@@ -306,8 +305,8 @@ used: Capacity = .{},
 posed_bones: std.ArrayList(Rigs.Mat4) = .empty,
 /// Scene slot per brick index, allocated on first use and kept. The first `used.bricks` are active.
 slots: std.ArrayList(u32) = .empty,
-/// Whether `cull` warned about an object past `max_bricks`, so it warns once instead of every frame.
-warned_over_budget: bool = false,
+/// Whether `cull` warned that it cannot place an object, so the renderer warns once instead of every frame.
+warned_skip: bool = false,
 
 /// Loads every model from `models/` in the selected pack and creates the buffers.
 pub fn init(self: *VoxelObjects, io: std.Io, allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, single_time: *core.SingleTime, selected_pack: []const u8) !void {
@@ -467,7 +466,7 @@ fn writeDefaultModel(io: std.Io, dir: std.Io.Dir, model: Model) !void {
 
 /// Appends every triangle primitive of every mesh node with its corner uvs from its first texture coordinate set, and
 /// the model's skeleton and clips to `rigs`. Vertices stay in mesh space, skinned by their joints or their mesh node's
-/// bone; each distinct glTF material is numbered by first use in `material_numbers`.
+/// bone. Each distinct glTF material takes its number from its first use in `material_numbers`.
 fn appendModel(file: gltf_read.File, data: *ModelData, rigs: *Rigs, material_numbers: *std.AutoArrayHashMapUnmanaged(usize, void)) !Rigs.Rig {
     const skeleton = try rigs.appendSkeleton(file);
     defer skeleton.deinit(file.allocator);
@@ -601,10 +600,9 @@ fn voxelSize(object: VoxelObject) f64 {
     return std.math.ldexp(@as(f64, 1), -@as(i32, object.voxel_shift));
 }
 
-/// The bricks covering the posed model's normalized `bounds` plus `brick_margin`, centered on them. Snapped, voxel
-/// corners lie on the block grid subdivided by 1 / voxel, which `faceUv` needs to repeat block textures per voxel;
-/// unsnapped, they lie on `position`, so the voxels move with the object. Null when the object needs more than
-/// `max_bricks` bricks or its bounds are not finite.
+/// The bricks covering the posed model's `bounds` plus `brick_margin`. Snapped, voxel corners lie on the block grid
+/// subdivided by 1 / voxel, which `faceUv` needs. Unsnapped, they move with the object. Null when the object needs
+/// more than `max_bricks` bricks or its bounds are not finite.
 fn place(bounds: [2]Vec3f, object: VoxelObject, first_brick: u32) ?Placement {
     const voxel = voxelSize(object);
     var low: Vec3d = @splat(std.math.inf(f64));
@@ -616,10 +614,7 @@ fn place(bounds: [2]Vec3f, object: VoxelObject, first_brick: u32) ?Placement {
         low = @min(low, world);
         high = @max(high, world);
     }
-    // Voxel centers sit at anchor + n * voxel: snapped, the anchor puts voxel corners on the block grid; unsnapped, it
-    // puts them on the object's position, where a model normalized around its center has its texel borders whole voxels
-    // from there while its size fits the voxel. A center on a border would split every voxel across two texels, so
-    // rounding would pick which one shows.
+    // Voxel centers sit at anchor + n * voxel, so snapping puts corners on the block grid and the unsnapped form keeps texel borders whole.
     const anchor: Vec3d = if (object.snap_to_grid) @splat(voxel / 2 - 0.5) else object.position + @as(Vec3d, @splat(voxel / 2));
     const size: Vec3d = @splat(voxel);
     // Lattice index of the voxel whose center is nearest each bound, widened by the margin.
@@ -654,7 +649,7 @@ fn isVisible(placement: Placement, object: VoxelObject, frustum: Frustum, view_p
 pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelObject, frustum: Frustum, view_pos: Vec3d) !void {
     try self.drawn.ensureTotalCapacity(self.allocator, posed.len);
     var posed_bone_count: usize = 0;
-    for (posed) |object| posed_bone_count += self.models.get(object.model).rig.bone_count;
+    for (posed) |*object| posed_bone_count += self.models.get(object.model).rig.bone_count;
     try self.posed_bones.ensureTotalCapacity(self.allocator, posed_bone_count);
     self.posed_bones.clearRetainingCapacity();
     var need: Capacity = .{};
@@ -663,13 +658,13 @@ pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelO
         var bones: [Rigs.max_bones]Rigs.Mat4 = undefined;
         const object_bones = self.rigs.pose(rig, object.playbacks, &bones);
         const placement = place(self.rigs.bounds(rig, object_bones), object, need.bricks) orelse {
-            self.warnOverBudget(object);
+            self.warnSkip(object);
             continue;
         };
         if (!isVisible(placement, object, frustum, view_pos)) continue;
         // Both counts are within the budget, so neither the subtraction nor the sum below overflows.
         if (placement.brickCount() > max_bricks - need.bricks) {
-            self.warnOverBudget(object);
+            self.warnSkip(object);
             continue;
         }
         self.posed_bones.appendSliceAssumeCapacity(object_bones);
@@ -695,10 +690,10 @@ pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelO
     self.used = need;
 }
 
-fn warnOverBudget(self: *VoxelObjects, object: VoxelObject) void {
-    if (self.warned_over_budget) return;
-    self.warned_over_budget = true;
-    std.log.warn("VoxelObjects: skipping a {t} of size {d} at voxel shift {d}, which passes the {d}-brick frame budget; this warns once", .{ object.model, object.size, object.voxel_shift, max_bricks });
+fn warnSkip(self: *VoxelObjects, object: VoxelObject) void {
+    if (self.warned_skip) return;
+    self.warned_skip = true;
+    std.log.warn("VoxelObjects: skipping a {t} of size {d} at voxel shift {d}: its bounds or the {d}-brick frame budget cannot hold it. This warns once", .{ object.model, object.size, object.voxel_shift, max_bricks });
 }
 
 /// Grows the CPU-sized buffers to hold `need`. Their contents are rewritten every frame, but the results buffer holds
@@ -777,7 +772,7 @@ pub fn writeParams(self: *VoxelObjects, frame_idx: u32, eye_whole: Vec3d) u32 {
     const bone_rows = std.mem.bytesAsSlice(BoneRows, slot.bones.host);
     const indexer = std.enums.EnumIndexer(Block);
     // `cull` posed every drawn object's bones in draw order, as `first_bone` numbers them below.
-    for (bone_rows[0..self.posed_bones.items.len], self.posed_bones.items) |*rows, matrix| {
+    for (bone_rows[0..self.posed_bones.items.len], self.posed_bones.items) |*rows, *matrix| {
         for (rows, 0..) |*row, r| row.* = .{ matrix[0][r], matrix[1][r], matrix[2][r], matrix[3][r] };
     }
 
@@ -821,7 +816,6 @@ fn writeBricks(self: *const VoxelObjects, bricks: []gpu.VoxelBrick, object_index
     for (0..placement.bricks[2]) |z| {
         for (0..placement.bricks[1]) |y| {
             for (0..placement.bricks[0]) |x| {
-                defer local += 1;
                 const position: Vec3d = .{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) };
                 // `eye_whole` is whole blocks, so the small difference keeps the voxel lattice exactly in f32.
                 const origin: Vec3f = @floatCast(placement.origin - eye_whole + position * @as(Vec3d, @splat(voxel * gpu.voxel_brick_size)));
@@ -832,6 +826,7 @@ fn writeBricks(self: *const VoxelObjects, bricks: []gpu.VoxelBrick, object_index
                     .instance = self.slots.items[brick],
                     .previous = if (previous) |first| first + local else gpu.VoxelBrick.no_previous,
                 };
+                local += 1;
             }
         }
     }
@@ -924,8 +919,8 @@ fn objectParams(object: VoxelObject, placement: Placement, at: ParamsPlacement) 
         .first_material = at.info.first_material,
         .first_bone = at.first_bone,
     };
-    const offsets: [3]f64 = offset;
-    for (&params.model_to_grid, object.rotation, offsets) |*row, rotation_row, axis_offset| {
+    const axis_offsets: [3]f64 = offset;
+    for (&params.model_to_grid, object.rotation, axis_offsets) |*row, rotation_row, axis_offset| {
         const scaled = rotation_row * model_to_grid;
         row.* = .{ scaled[0], scaled[1], scaled[2], @floatCast(axis_offset) };
     }
@@ -979,8 +974,7 @@ test "PoseKey compares palettes by content and keys no palette longer than it ho
     const rig: Rigs.Rig = .{};
     const blocks: [2]Block = .{ .stone, .wood };
     // A copy at another address, as a palette built fresh each frame would be.
-    var copy: [2]Block = undefined;
-    copy = blocks;
+    var copy = blocks;
     var object: VoxelObject = .{ .model = .rolling_cube, .position = @splat(1), .palette = &blocks };
     const key = PoseKey.init(rig, object);
     object.palette = &copy;

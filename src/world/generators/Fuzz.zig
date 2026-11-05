@@ -9,8 +9,9 @@ const ChunkPos = World.ChunkPos;
 pub const FuzzGenerator = struct {
     smith: *std.testing.Smith,
 
+    /// Wraps `smith` so `getSource` returns a source that fuzzes every chunk it loads.
     pub fn init(smith: *std.testing.Smith) !FuzzGenerator {
-        return FuzzGenerator{ .smith = smith };
+        return .{ .smith = smith };
     }
 
     pub fn getSource(self: *FuzzGenerator) World.ChunkSource {
@@ -36,3 +37,7 @@ pub const FuzzGenerator = struct {
         _ = .{ self, world, io, allocator };
     }
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}

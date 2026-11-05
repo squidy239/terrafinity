@@ -168,8 +168,8 @@ pub const Encoding = union(enum(u1)) {
 
     const TransparencyCache = [ChunkSize][ChunkSize]?TransparencyRow;
 
-    /// Transparency of one grid row. The cache classifies each row at most once per
-    /// simplifyBlocks call: neighbor rows repeat across cells, so a recompute cost ~5-20x.
+    /// Transparency of one grid row. The cache classifies each row once per `simplifyBlocks`
+    /// call. Each cell reads five rows, so a recompute would classify them about five times.
     fn rowTransparent(grid: *const [ChunkSize][ChunkSize][ChunkSize]Block.Tag, x: usize, y: usize, cache: *TransparencyCache) TransparencyRow {
         if (cache[x][y]) |row| return row;
         const row = Block.isTransparentVector(ChunkSize, grid[x][y]);
@@ -239,7 +239,7 @@ pub const Encoding = union(enum(u1)) {
                 const y = ny * scale_factor;
 
                 var rows: [area_factor]@Vector(ChunkSize, Block.Tag) = undefined;
-                var rows_all_eql: bool = true;
+                var rows_all_eql = true;
                 inline for (0..scale_factor) |dx| {
                     inline for (0..scale_factor) |dy| {
                         const idx = dx * scale_factor + dy;

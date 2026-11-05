@@ -17,6 +17,7 @@ const Vec3d = @Vector(3, f64);
 pub const file = "config/Spawn.zon";
 
 center: Vec3d = .{ 0, 0, 0 },
+/// Radius of the search area, in blocks.
 range: u32 = 0,
 mode: EntityTypes.Player.GameMode = .Spectator,
 /// The canonical spawn, valid once `found`.
@@ -47,14 +48,15 @@ const Resolution = union(enum) { ok: Vec3d, ocean, no_ground, blocked };
 /// Picks the canonical spawn once and saves it into `world_path`, then searches deterministically around it on
 /// later joins.
 pub fn resolve(self: *WorldSpawn, search: Search, world_path: []const u8) !Vec3d {
+    const radius: f64 = @floatFromInt(self.range);
     if (self.found) {
         // Same radius on retry: growing it would abandon the island.
-        if (try tryRounds(search, self.pos, @floatFromInt(self.range), phase2_attempts, 2)) |pos| return pos;
+        if (try tryRounds(search, self.pos, radius, phase2_attempts, 2)) |pos| return pos;
         // No fallback spawn exists, so degrade to the canonical point itself.
         std.log.warn("spawn phase 2 exhausted, degrading to canonical spawn", .{});
         return self.pos;
     }
-    const pos = try tryRounds(search, self.center, @floatFromInt(self.range), phase1_attempts, 1) orelse {
+    const pos = try tryRounds(search, self.center, radius, phase1_attempts, 1) orelse {
         std.log.err("spawn phase 1 failed: all tested spawn locations blocked around {d:.1}, {d:.1}, {d:.1}", .{ self.center[0], self.center[1], self.center[2] });
         return error.GeneratorSpawnFailed;
     };
@@ -78,8 +80,7 @@ fn save(self: WorldSpawn, io: std.Io, world_path: []const u8) !void {
     try utils.saveZon(io, world_folder, file, self);
 }
 
-/// Runs one propose-plus-resolve batch for either phase. Abstention fails hard because no fallback spawn exists
-/// without a radius bound.
+/// Runs one propose-plus-resolve batch for either phase. An abstention fails hard: without a proposed column there is no next candidate.
 fn tryRounds(search: Search, center: [3]f64, radius: f64, attempts: u32, phase: u8) !?Vec3d {
     const generator = search.generator;
     for (0..rounds) |round| {
@@ -105,7 +106,7 @@ fn resolveColumn(search: Search, x: f64, z: f64, y_hint: f64) !Resolution {
     const height: f64 = @floatCast(search.player_height);
     const half_height = height / 2;
     // The clamp keeps the float-to-int cast defined for a config that names a negative height.
-    const required_air: u32 = @max(1, @as(u32, @intFromFloat(@ceil(@max(search.player_height, 1.0)))));
+    const required_air: u32 = @intFromFloat(@ceil(@max(search.player_height, 1.0)));
     const mover = Physics.Mover{ .bounding_box = Physics.Mover.boxFor(@floatCast(search.player_width), height) };
     var reader = World.Reader{ .world = search.world };
     defer reader.clear(io);
@@ -124,6 +125,7 @@ fn resolveColumn(search: Search, x: f64, z: f64, y_hint: f64) !Resolution {
         if (liquid) saw_liquid = true;
         if (!block.isSolid()) {
             air_run += 1;
+            // A liquid among the four cells above the ground marks open water, not a landing.
             air_wet = (air_wet << 1 | @intFromBool(liquid)) & 0xf;
             continue;
         }

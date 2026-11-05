@@ -4,7 +4,7 @@ pub const Frustum = struct {
     planes: [6]@Vector(4, f32),
 
     pub fn extractFrustumPlanes(mat: @Vector(16, f32)) Frustum {
-        // zm is row-major, so row i occupies mat[i * 4 ..][0..4].
+        // zm matrices are row-major: row i runs from mat[i * 4] to mat[i * 4 + 3].
         const row_x: @Vector(4, f32) = .{ mat[0], mat[1], mat[2], mat[3] };
         const row_y: @Vector(4, f32) = .{ mat[4], mat[5], mat[6], mat[7] };
         const row_z: @Vector(4, f32) = .{ mat[8], mat[9], mat[10], mat[11] };
@@ -15,8 +15,8 @@ pub const Frustum = struct {
             row_w - row_x, // Right
             row_w + row_y, // Bottom
             row_w - row_y, // Top
-            row_w + row_z, // z_ndc = -1: outside Vulkan NDC under reversed-Z
-            row_w - row_z, // z_ndc = +1: the near plane under reversed-Z
+            row_w + row_z, // z_ndc >= -1, outside reversed-Z's [0, 1] range, so this plane never culls
+            row_w - row_z, // z_ndc <= 1, the near plane under reversed-Z
         };
 
         for (&planes) |*plane| {
