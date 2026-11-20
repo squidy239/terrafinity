@@ -1082,6 +1082,39 @@ pub const Stats = extern struct {
 };
 
 /// The per-frame root shaders reach via push constants, followed by `max_views` views. Mirrors `GlobalsBuffer` in meshlet.glsl.
+/// The wave layers `WaterParams` holds. Mirrors `max_wave_layers` in meshlet.glsl.
+pub const max_wave_layers = 3;
+
+/// One layer of scrolling gradient noise the waves sum (`waveNormal` in transparent_frag.frag). Mirrors `WaveLayer` in
+/// meshlet.glsl.
+pub const WaveLayer = extern struct {
+    /// The noise lattice position of the camera's whole block this frame: its whole cell and the fraction past it.
+    cell: [2]i32 = @splat(0),
+    offset: [2]f32 = @splat(0),
+    /// Lattice cells per block.
+    frequency: f32 = 0,
+    /// The steepest the layer tilts the surface.
+    strength: f32 = 0,
+    _pad: [2]u32 = @splat(0),
+};
+
+/// This frame's water shading inputs (chunk_renderer/water.zig). Mirrors `WaterParams` in meshlet.glsl.
+pub const WaterParams = extern struct {
+    /// The camera's whole block along world x and z, so the warp and foam patterns stay world-anchored.
+    eye_block: [2]i32 = @splat(0),
+    /// Seconds, wrapped so f32 keeps its precision.
+    time: f32 = 0,
+    layer_count: u32 = 0,
+    /// How steep each finer octave of a layer is next to the last (`WindOptions.choppiness`).
+    octave_gain: f32 = 0,
+    /// The farthest the warp moves a lattice point, in blocks (`WindOptions.turbulence`).
+    warp_reach: f32 = 0,
+    /// Where the warp is in its drift through patterns, wrapped so f32 keeps its precision.
+    warp_phase: f32 = 0,
+    _pad: u32 = 0,
+    layers: [max_wave_layers]WaveLayer = @splat(.{}),
+};
+
 pub const Globals = extern struct {
     instances: u64,
     instance_visibility: u64,
@@ -1096,6 +1129,11 @@ pub const Globals = extern struct {
     dynamic_faces: u64,
     /// This frame's `VoxelFrame`.
     voxel_frame: u64,
+    /// The block materials' device copy (`BlockMaterials`).
+    materials: u64,
+    /// This frame slot's `SkyParams` (`SkyRenderer.paramsAddress`), which reflections read the sky from.
+    sky: u64,
+    water: WaterParams = .{},
 
     /// Debug views the shaders apply. Mirrors the `debug_*` constants in meshlet.glsl.
     pub const DebugFlags = packed struct(u32) {
@@ -1239,7 +1277,9 @@ comptime {
         .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "eye_fraction", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 80, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 } } },
+        .{ Globals, 224, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 } } },
+        .{ WaterParams, 128, .{ .{ "eye_block", 0 }, .{ "time", 8 }, .{ "layer_count", 12 }, .{ "octave_gain", 16 }, .{ "warp_reach", 20 }, .{ "warp_phase", 24 }, .{ "_pad", 28 }, .{ "layers", 32 } } },
+        .{ WaveLayer, 32, .{ .{ "cell", 0 }, .{ "offset", 8 }, .{ "frequency", 16 }, .{ "strength", 20 }, .{ "_pad", 24 } } },
         .{ VoxelParams, 96, .{ .{ "model_to_grid", 0 }, .{ "first_triangle", 48 }, .{ "first_brick", 52 }, .{ "bricks", 56 }, .{ "palette_word", 68 }, .{ "palette_count", 72 }, .{ "work_first", 76 }, .{ "first_material", 80 }, .{ "first_bone", 84 }, .{ "_pad", 88 } } },
         .{ VoxelBrick, 32, .{ .{ "origin_scale", 0 }, .{ "object", 16 }, .{ "instance", 20 }, .{ "previous", 24 }, .{ "_pad", 28 } } },
         .{ VoxelFrame, 208, .{ .{ "objects", 0 }, .{ "demand", 96 }, .{ "materials", 104 }, .{ "textures", 112 }, .{ "texels", 120 }, .{ "uvs", 128 }, .{ "scratch", 136 }, .{ "skins", 144 }, .{ "bones", 152 }, .{ "object_count", 160 }, .{ "brick_count", 164 }, .{ "work_count", 168 }, .{ "pool", 172 }, .{ "bin_capacity", 176 }, .{ "page_capacity", 180 }, .{ "meshlet_capacity", 184 }, .{ "brick_capacity", 188 }, .{ "scratch_capacity", 192 }, .{ "_pad", 196 } } },
@@ -1614,7 +1654,18 @@ pub const MeshletScene = struct {
     }
 
     /// Writes this frame's globals. `faces_address` is the face buffer's device address.
-    pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, faces_address: u64, voxel: VoxelAddresses, debug_flags: Globals.DebugFlags) void {
+    /// What `writeGlobals` takes from outside the scene.
+    pub const GlobalsInputs = struct {
+        /// The face buffer's device address.
+        faces: u64,
+        voxel: VoxelAddresses,
+        debug_flags: Globals.DebugFlags,
+        materials: u64,
+        sky: u64,
+        water: WaterParams,
+    };
+
+    pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, inputs: GlobalsInputs) void {
         const frame = &self.frames[frame_idx];
         // Both addresses come from the buffer handles, so no stored copy can go stale.
         const device_address = bufferAddress(self.dev, self.batch_buffer) + self.batch_offset;
@@ -1623,14 +1674,17 @@ pub const MeshletScene = struct {
             .instances = self.memory.deviceAddress(self.dev, .gpu_only, self.device_instances.ptr),
             .instance_visibility = visibility_address + self.instance_visibility_offset,
             .shadow_history = visibility_address + self.shadowHistoryRange().offset,
-            .faces = faces_address,
+            .faces = inputs.faces,
             .batches = device_address + @sizeOf(FrameCounters),
             .lists = device_address + @offsetOf(FrameCounters, "lists"),
             .stats = device_address + @offsetOf(FrameCounters, "stats"),
             .instance_count = self.max_allocated_index,
-            .debug_flags = debug_flags,
-            .dynamic_faces = voxel.faces,
-            .voxel_frame = voxel.frame,
+            .debug_flags = inputs.debug_flags,
+            .dynamic_faces = inputs.voxel.faces,
+            .voxel_frame = inputs.voxel.frame,
+            .materials = inputs.materials,
+            .sky = inputs.sky,
+            .water = inputs.water,
         };
         @memcpy(frame.globals.host[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }

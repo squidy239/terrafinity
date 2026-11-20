@@ -138,7 +138,6 @@ pub const OitCompositor = struct {
     /// Inputs for one fullscreen composition into the swapchain image.
     pub const CompositionContext = struct {
         cmd_buffer: vk.CommandBuffer,
-        color_image: vk.Image,
         output_image: vk.Image,
         output_view: vk.ImageView,
         frame_idx: u32,
@@ -156,14 +155,15 @@ pub const OitCompositor = struct {
         const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "oit_composition" });
         defer gpu_zone.end();
 
-        var pre_comp_barriers: [5]vk.ImageMemoryBarrier2 = undefined;
-        const read_images: [4]vk.Image = .{ ctx.color_image, self.accum.image, self.reveal.image, self.volume_weight.image };
-        for (pre_comp_barriers[0..4], read_images) |*barrier, image| {
+        // The opaque color is already shader-readable: the transparent pass, which reflects it, moved it there.
+        var pre_comp_barriers: [4]vk.ImageMemoryBarrier2 = undefined;
+        const read_images: [3]vk.Image = .{ self.accum.image, self.reveal.image, self.volume_weight.image };
+        for (pre_comp_barriers[0..3], read_images) |*barrier, image| {
             barrier.* = core.makeImageBarrier2(image, .color_attachment_optimal, .shader_read_only_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true }, color_aspect);
         }
         // The pass overwrites every pixel, so the swapchain image starts from UNDEFINED whatever its last use.
         // The acquire semaphore waits at every stage, so this barrier only has to come after it.
-        pre_comp_barriers[4] = core.makeImageBarrier2(
+        pre_comp_barriers[3] = core.makeImageBarrier2(
             ctx.output_image,
             .undefined,
             .color_attachment_optimal,

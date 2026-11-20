@@ -230,59 +230,34 @@ comptime {
 /// as one fullscreen pass into the scene's color target, without a depth attachment or allocations.
 pub const SkyRenderer = @This();
 
-allocator: std.mem.Allocator,
 vk_ctx: *VulkanContext,
 dev: DeviceProxy,
 memory: *gpu.GpuMemory,
 
 pipeline: vk.Pipeline = .null_handle,
 pipeline_layout: vk.PipelineLayout = .null_handle,
-descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-descriptor_pool: vk.DescriptorPool = .null_handle,
-descriptor_sets_per_frame: []vk.DescriptorSet = &.{},
-/// Per-frame `SkyParams`. Every sky pixel reads them, so the descriptors bind the device copy.
+/// Per-frame `SkyParams`. Every sky pixel reads them, so shaders reach the device copy (`paramsAddress`).
 params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
 
-pub fn init(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !SkyRenderer {
+pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !SkyRenderer {
     var self: SkyRenderer = .{
-        .allocator = allocator,
         .vk_ctx = vk_ctx,
         .dev = vk_ctx.dev,
         .memory = memory,
     };
     errdefer self.deinit();
 
-    const binding = vk.DescriptorSetLayoutBinding{
-        .binding = 0,
-        .descriptor_type = .storage_buffer,
-        .descriptor_count = 1,
-        .stage_flags = .{ .fragment = true },
-        .p_immutable_samplers = null,
-    };
-    self.descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &self.vk_ctx.vkalloc, .{}, (&binding)[0..1]);
-
+    // The push constant is the frame's params address (sky.frag `SkyPush`).
+    const pc_range: vk.PushConstantRange = .{ .stage_flags = .{ .fragment = true }, .offset = 0, .size = @sizeOf(u64) };
     self.pipeline_layout = try self.dev.createPipelineLayout(&.{
         .flags = .{},
-        .set_layout_count = 1,
-        .p_set_layouts = (&self.descriptor_set_layout)[0..1],
-        .push_constant_range_count = 0,
-        .p_push_constant_ranges = null,
+        .set_layout_count = 0,
+        .p_set_layouts = null,
+        .push_constant_range_count = 1,
+        .p_push_constant_ranges = (&pc_range)[0..1],
     }, &self.vk_ctx.vkalloc);
 
-    const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = @intCast(VulkanContext.max_frames_in_flight) };
-    try core.createFrameDescriptorPool(
-        self.dev,
-        allocator,
-        &self.vk_ctx.vkalloc,
-        &self.descriptor_pool,
-        self.descriptor_set_layout,
-        &self.descriptor_sets_per_frame,
-        (&pool_size)[0..1],
-    );
-
     for (&self.params) |*params| params.* = try .init(memory, @sizeOf(SkyParams));
-
-    self.updateParamDescriptors();
     return self;
 }
 
@@ -291,18 +266,14 @@ pub fn deinit(self: *SkyRenderer) void {
         params.deinit(self.memory);
         params.* = .{};
     }
-    core.destroyFrameDescriptorResources(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.descriptor_pool, &self.descriptor_sets_per_frame);
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
     core.destroyIfValid(self.dev, &self.pipeline_layout, &self.vk_ctx.vkalloc);
-    core.destroyIfValid(self.dev, &self.descriptor_set_layout, &self.vk_ctx.vkalloc);
 }
 
-fn updateParamDescriptors(self: *SkyRenderer) void {
-    for (self.params, self.descriptor_sets_per_frame) |params, set| {
-        const buffer_info = params.deviceInfo(self.memory);
-        const write = core.bufferWriteDescriptorSet(set, 0, .storage_buffer, &buffer_info);
-        self.dev.updateDescriptorSets((&write)[0..1], null);
-    }
+/// The device address of frame slot `frame_idx`'s params, which `record` uploads before any fragment stage reads
+/// them; reflections read the sky through it (`Globals.sky`).
+pub fn paramsAddress(self: *const SkyRenderer, frame_idx: u32) u64 {
+    return self.params[frame_idx].deviceAddress(self.memory, self.dev);
 }
 
 /// Recreates the pipeline for the given sample count. The sky pass has no depth attachment:
@@ -365,8 +336,8 @@ pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, 
     self.dev.cmdBindPipeline(cmd_buffer, .graphics, self.pipeline);
     core.setDynamicState(self.dev, cmd_buffer, extent, .{}, null);
 
-    const desc_set: vk.DescriptorSet = self.descriptor_sets_per_frame[frame_idx];
-    self.dev.cmdBindDescriptorSets(cmd_buffer, .graphics, self.pipeline_layout, 0, (&desc_set)[0..1], null);
+    const address = self.paramsAddress(frame_idx);
+    self.dev.cmdPushConstants(cmd_buffer, self.pipeline_layout, .{ .fragment = true }, 0, @sizeOf(u64), &address);
     self.dev.cmdDraw(cmd_buffer, core.fullscreen_triangle_vertices, 1, 0, 0);
 
     self.dev.cmdEndRendering(cmd_buffer);
@@ -374,11 +345,6 @@ pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, 
 
 test {
     std.testing.refAllDecls(@This());
-}
-
-fn initTest(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !void {
-    var sky = try SkyRenderer.init(allocator, vk_ctx, memory);
-    sky.deinit();
 }
 
 test "assembleParams ray matches the inverse view-projection" {
@@ -438,23 +404,4 @@ test "assembleParams ray matches the inverse view-projection" {
             }
         }
     }
-}
-
-test "SkyRenderer init/deinit allocation failures" {
-    // The test creates the window and context once outside the failing-allocator runs. wio's
-    // global state does not survive OOM injection, so each run only exercises SkyRenderer.init.
-    const wio_mod = @import("wio");
-    try wio_mod.init(.{ .allocator = std.testing.allocator, .io = std.testing.io, .eventFn = wio_mod.EventQueue.eventFn });
-    defer wio_mod.deinit();
-    var events: wio_mod.EventQueue = .empty;
-    defer events.deinit();
-    var window = try wio_mod.Window.create(.{ .title = "test", .event_fn_data = &events });
-    defer window.destroy();
-    const vk_ctx = try VulkanContext.init(std.testing.allocator, &window);
-    defer vk_ctx.deinit(std.testing.io);
-    var memory: gpu.GpuMemory = undefined;
-    try memory.init(std.testing.io, std.testing.allocator, vk_ctx);
-    defer memory.deinit();
-
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, initTest, .{ vk_ctx, &memory });
 }

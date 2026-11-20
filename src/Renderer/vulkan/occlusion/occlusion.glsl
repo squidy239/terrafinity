@@ -1,6 +1,6 @@
 // Hi-Z occlusion test shared by the culling shaders. Include after meshlet.glsl.
 
-layout(set = 2, binding = 3) uniform sampler2D hiz_pyramid;
+layout(set = 1, binding = 3) uniform sampler2D hiz_pyramid;
 
 // True when the camera-relative box is provably hidden. Any doubt returns false (visible).
 bool hizOccluded(View view, vec3 box_min, vec3 box_max) {

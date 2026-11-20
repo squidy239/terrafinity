@@ -18,6 +18,7 @@ const DepthPyramid = @import("occlusion/DepthPyramid.zig").DepthPyramid;
 const OitCompositor = @import("OitCompositor.zig").OitCompositor;
 const ShadowRenderer = @import("shadow/ShadowRenderer.zig").ShadowRenderer;
 const SkyRenderer = @import("sky/SkyRenderer.zig").SkyRenderer;
+const water = @import("chunk_renderer/water.zig");
 
 /// Starting sizes of the scene's instance slots and batch lists. Both grow on demand.
 const initial_scene_instances: u32 = 32768;
@@ -127,7 +128,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     self.oit = try .init(vk_ctx);
     errdefer self.oit.deinit();
 
-    self.sky = try .init(allocator, vk_ctx, &self.memory);
+    self.sky = try .init(vk_ctx, &self.memory);
     errdefer self.sky.deinit();
 
     try self.chunk.init(io, allocator, vk_ctx, &self.memory, &self.single_time, &self.uploader, &self.scene, &self.oit, &self.shadow, &self.pyramid, options.selected_pack);
@@ -339,6 +340,11 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
         .inside_transparent = options.inside_transparent,
         .occlusion_culling = options.occlusion_culling,
         .debug_overlay = scene.debug_overlay,
+        .sky_params = self.sky.paramsAddress(current_frame),
+        .water = water.params(options.wind, .{
+            .time_s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds)) / std.time.ns_per_s,
+            .eye = eye,
+        }),
         .output_image = frame_ctx.output_image,
         .output_view = frame_ctx.output_view,
         .targets = &self.targets,

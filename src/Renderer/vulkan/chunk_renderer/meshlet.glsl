@@ -98,6 +98,48 @@ struct MeshletPayload {
     uint meshlets[batch_meshlets];
 };
 
+// Mirrors BlockMaterials.BlockMaterial: one block's material, indexed by its texture.
+struct Material {
+    float density;
+    float reflectance;
+    float waves;
+    float surface_drop;
+    vec3 volume_color;
+    float foam;
+    float caustics;
+    float pad0, pad1, pad2;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer MaterialBuffer {
+    Material items[];
+};
+
+// Mirrors gpu.max_wave_layers.
+const uint max_wave_layers = 3u;
+
+// Mirrors gpu.WaveLayer: one layer of scrolling gradient noise. The camera's whole block sits at lattice cell `cell`
+// plus `offset`; the lattice has `frequency` cells per block, and the layer tilts the surface up to `strength`.
+struct WaveLayer {
+    ivec2 cell;
+    vec2 offset;
+    float frequency;
+    float strength;
+    uint pad0, pad1;
+};
+
+// Mirrors gpu.WaterParams: the camera's whole block along world x and z, the pattern clock in seconds, the wind's
+// octave gain, warp reach in blocks, and warp drift phase, and the wave layers.
+struct WaterParams {
+    ivec2 eye_block;
+    float time;
+    uint layer_count;
+    float octave_gain;
+    float warp_reach;
+    float warp_phase;
+    uint pad0;
+    WaveLayer layers[max_wave_layers];
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer InstanceBuffer {
     Instance items[];
 };
@@ -134,6 +176,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     WordBuffer dynamic_faces;
     // voxelize.comp's VoxelFrame: every voxel buffer and the frame's counts.
     WordBuffer voxel_frame;
+    // The block materials (BlockMaterials.zig).
+    MaterialBuffer materials;
+    // This frame slot's sky params (sky.glsl `SkyParams`), as an address: shaders construct it into a local.
+    uvec2 sky;
+    WaterParams water;
     View views[];
 };
 

@@ -15,6 +15,7 @@ const utils = @import("libs/utils.zig");
 const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
 const RenderOptions = @import("Renderer.zig").RenderOptions;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
+const WindOptions = @import("Renderer.zig").WindOptions;
 const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const WorldSpawn = @import("WorldSpawn.zig");
@@ -562,6 +563,7 @@ const SettingsGroup = enum {
     entities,
     rendering,
     sky,
+    wind,
     shadows,
     screenshots,
     world_streaming,
@@ -571,6 +573,7 @@ const SettingsGroup = enum {
 
     fn title(group: SettingsGroup) []const u8 {
         return switch (group) {
+            .wind => "Wind and Waves",
             inline else => |tag| comptime itemName(@tagName(tag)),
         };
     }
@@ -579,7 +582,7 @@ const SettingsGroup = enum {
 /// The group list's headings and their buttons, in page order.
 const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
     .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player, .entities } },
-    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .shadows, .screenshots } },
+    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .shadows, .screenshots } },
     .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
 };
 
@@ -1090,6 +1093,7 @@ fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, option
         .entities => drawEntitySettings(options),
         .rendering => drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
         .sky => self.drawSkySettings(render_options),
+        .wind => drawWindSettings(&render_options.wind),
         .shadows => self.drawShadowSettings(&render_options.shadow),
         .screenshots => {
             settingsEnums(render_options, settings_root_id, "screenshots.", .{.{ "Screenshot Resolution", "screenshot_resolution" }});
@@ -1232,6 +1236,18 @@ fn drawSkySettings(self: *Ui, render_options: *RenderOptions) void {
         defer advanced.deinit();
         drawAdvancedSkySettings(sky, settingsId("sky.advanced"));
     }
+}
+
+fn drawWindSettings(wind: *WindOptions) void {
+    settingsNumbers(wind, settings_root_id, "wind.", .{
+        .{ "Wind Speed (m/s: 3 calm, 7 breeze, 12 strong, 20 gale)", "speed", 0, 40 },
+        .{ "Wave Size (blocks, longest waves)", "wave_size", 0.5, 40 },
+    });
+    settingsSliders(wind, settings_root_id, "wind.", .{
+        .{ "Choppiness (smooth swell to fine chop)", "choppiness", 0.2, 0.9 },
+        .{ "Wave Speed", "wave_speed", 0, 4 },
+        .{ "Turbulence (blocks the waves bend)", "turbulence", 0, 6 },
+    });
 }
 
 fn drawShadowSettings(self: *Ui, shadow: *Csm.ShadowConfig) void {

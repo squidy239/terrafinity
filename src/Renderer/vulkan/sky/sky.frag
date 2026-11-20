@@ -3,46 +3,14 @@
 layout(location = 0) out vec4 out_color;
 layout(location = 0) in vec2 out_ndc;
 
-// std430 layout, mirrored exactly by SkyParams in SkyRenderer.zig. All vector members are
-// vec4, because Zig would round a vec3-sized field to 16 bytes and GLSL std430 vec3 is 12.
-// The camera block replaces an inverse view-projection, since the view is a pure rotation
-// about the origin; the host sends unit-length directions and the frame constants.
-layout(set = 0, binding = 0) readonly buffer SkyParamsBlock {
-    vec4 camera_front;
-    vec4 camera_side;
-    vec4 camera_up;
-    float tan_factor;
-    float tan_half;
-    vec4 sun_dir;
-    vec4 sun_color;
-    vec4 sun_glow_color;
-    float sun_angular_radius;
-    float sun_glow_power;
-    float sun_intensity;
-    vec4 moon_dir;
-    vec4 moon_color;
-    float moon_angular_radius;
-    float moon_phase;
-    vec4 planet_dirs[4];
-    vec4 planet_colors[4];
-    float planet_radii[4];
-    float planet_count;
-    float star_density;
-    float star_seed;
-    float star_brightness_min;
-    float star_brightness_max;
-    vec4 zenith_color;
-    vec4 horizon_color;
-    vec4 ground_color;
-    vec4 sun_scatter;
-    float transition_power;
-    float exposure;
-    float sun_above_horizon;
-    float moon_above_horizon;
-    float day_factor;
-    float moon_lit_bias;
-    vec4 moon_sun_side;
-} sky;
+#include "sky.glsl"
+
+layout(push_constant) uniform SkyPush {
+    SkyParams params;
+} push;
+
+// Every function below reads the frame's params straight from the push constant.
+#define sky push.params
 
 float hash11(float p) {
     p = fract(p * 0.1031);
@@ -124,37 +92,11 @@ vec3 drawPlanets(vec3 dir) {
     return col;
 }
 
-vec3 gradient(vec3 dir) {
-    float h = dir.y;
-    float h_up = clamp(h, 0.0, 1.0);
-    vec3 day_col = mix(sky.horizon_color.xyz, sky.zenith_color.xyz, pow(h_up, 1.0 / max(sky.transition_power, 0.001)));
-    day_col = mix(day_col, sky.ground_color.xyz, 1.0 - smoothstep(-0.2, 0.0, h));
-
-    float sun_elev = sky.sun_dir.y;
-    float twilight = 1.0 - smoothstep(0.02, 0.4, abs(sun_elev));
-
-    // h_up^1.5 and the sun terms below are integer/half exponents: multiply them out
-    // instead of paying for `pow`.
-    vec3 night_col = mix(vec3(0.012, 0.016, 0.03), vec3(0.05, 0.08, 0.17), h_up * sqrt(h_up));
-    night_col = mix(night_col, vec3(0.008, 0.008, 0.012), 1.0 - smoothstep(-0.1, 0.0, h));
-
-    vec3 col = mix(night_col, day_col, sky.day_factor);
-
-    // Scatter tint hugs the horizon when the sun is low (dusk/dawn).
-    float sun_down = max(0.0, 1.0 - sun_elev);
-    float sun_horizon = sun_down * sun_down;
-    float sun_dot = max(dot(dir, sky.sun_dir.xyz), 0.0);
-    float sun_dot2 = sun_dot * sun_dot;
-    float halo = sun_dot2 * sun_dot2 * sun_dot2 * sun_dot2;
-    col += sky.sun_scatter.xyz * sun_horizon * twilight * 0.45;
-    col += sky.sun_glow_color.xyz * halo * sun_horizon * twilight * 0.35;
-    return col;
-}
 
 void main() {
     vec3 dir = normalize(sky.camera_front.xyz + sky.camera_side.xyz * (out_ndc.x * sky.tan_factor) - sky.camera_up.xyz * (out_ndc.y * sky.tan_half));
 
-    vec3 col = gradient(dir);
+    vec3 col = skyGradient(sky, dir);
     if (sky.day_factor < 1.0) col += drawStars(dir) * (1.0 - sky.day_factor);
     col += drawSun(dir);
     col += drawMoon(dir);

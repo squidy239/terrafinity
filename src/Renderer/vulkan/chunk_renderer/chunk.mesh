@@ -49,6 +49,16 @@ void main() {
         face_min[face_axes.x] = float((face >> 10u) & 31u);
         face_size[face_axes.y] = float(((face >> 15u) & 31u) + 1u);
         face_size[face_axes.z] = float(((face >> 20u) & 31u) + 1u);
+        // A material's surface sits `surface_drop` below its block's top: a top face moves down whole, and a side face's
+        // top edge comes down to meet it. Every exposed face borders another block, and greedy merging runs a side face
+        // up to its column's top, so its top edge is the surface.
+        if (!header.colored && direction != 3u) {
+            uint palette_index = (face >> 25u) & 31u;
+            uint material = (words.words[data_word + palette_index / 2u] >> (16u * (palette_index & 1u))) & 0xFFFFu;
+            float drop = pc.globals.materials.items[material].surface_drop;
+            if (direction == 2u) face_min.y -= drop;
+            else face_size.y -= drop;
+        }
         s_face_min[i] = face_min;
         s_face_size[i] = face_size;
     }

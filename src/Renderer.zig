@@ -100,6 +100,25 @@ pub const RenderOptions = struct {
     shadow: Csm.ShadowConfig = .{},
     screenshot_resolution: VulkanContext.ScreenshotResolution = .native,
     anti_aliasing: AntiAliasing = .msaa4x,
+    wind: WindOptions = .{},
+};
+
+/// The wind over open water. Water surfaces stay flat; these set the waves their shading draws (chunk_renderer
+/// water.zig). They run every way, so the wind has no direction.
+pub const WindOptions = struct {
+    /// Blocks (meters) per second: about 3 gives a calm lake, 7 a fresh breeze, 12 a strong one, and 20 a gale. It
+    /// sets how steep the waves are and which wave layers it can raise: a light wind raises only the short ripples,
+    /// a strong one the full swell.
+    speed: f32 = 7,
+    /// The length in blocks of the longest wave layer; each next layer is shorter by a fixed ratio.
+    wave_size: f32 = 4,
+    /// How steep each finer octave of a layer is next to the last one: low gives smooth rolling waves, high a choppy,
+    /// detailed surface.
+    choppiness: f32 = 0.6,
+    /// Scales how fast the waves travel and the pattern churns; 1 is a deep-water wave's speed for its length.
+    wave_speed: f32 = 1,
+    /// How far, in blocks, the waves bend and churn as they travel; 0 slides the pattern rigidly.
+    turbulence: f32 = 1.5,
 };
 
 test {

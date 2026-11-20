@@ -3,18 +3,34 @@ const vk = @import("vulkan");
 
 const DeviceProxy = vk.DeviceProxy;
 
-const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
 const utils = @import("../../../libs/utils.zig");
 const World = @import("../../../world/World.zig");
 const core = @import("../core.zig");
 const gpu = @import("../gpu.zig");
 const textures = @import("textures.zig");
 
+/// One block's material, as materials.zon sets it and as the shaders read it. Mirrors `Material` in meshlet.glsl.
 const BlockMaterial = extern struct {
-    volume_color: [3]f32 align(4) = .{ 1.0, 1.0, 1.0 },
     density: f32 = 0.0,
-    fresnel_power: f32 = 5.0,
-    min_opacity: f32 = 0.15,
+    /// Reflectance looking straight at a transparent face (Schlick's F0; real water is 0.02), rising toward 1 at
+    /// grazing angles. Above zero, the face's surface is only that Fresnel reflection of what the reflected ray meets on
+    /// screen, or of the sky, and the volume term gives the block's color. At zero the face shows its texture at the
+    /// texture's own alpha.
+    reflectance: f32 = 0.0,
+    /// How strongly the frame's wind waves tilt the block's top faces, from 0 (flat) up.
+    waves: f32 = 0.0,
+    /// How far below the top of its block the block's top surface sits, in blocks: exposed top faces move down by it
+    /// and exposed side faces end there.
+    surface_drop: f32 = 0.0,
+    // align(16) matches GLSL std430 vec3 slots. Without it, every block's material reads garbage.
+    volume_color: [3]f32 align(16) = .{ 1.0, 1.0, 1.0 },
+    /// How much foam gathers where the scene behind a transparent face lies close behind it: along walls, shores, and
+    /// anything poking through. Zero turns it off.
+    foam: f32 = 0.0,
+    /// How strongly the waves on the block's top faces focus sunlight into caustics on whatever lies below them.
+    /// Zero turns them off.
+    caustics: f32 = 0.0,
+    _pad: [3]f32 = @splat(0),
 };
 
 const BlockMaterialsZon = blk: {
@@ -27,42 +43,19 @@ const BlockMaterialsZon = blk: {
     break :blk @Struct(.auto, null, &names, &types, &attrs);
 };
 
-/// One block's material as the transparent fragment shader reads it.
-pub const MaterialGpu = extern struct {
-    density: f32,
-    fresnel_power: f32,
-    min_opacity: f32,
-    // align(16) matches GLSL std430 vec3 slots. Without it, every block's material reads garbage.
-    volume_color: [3]f32 align(16),
-};
-
-fn materialGpu(material: BlockMaterial) MaterialGpu {
-    return .{
-        .density = material.density,
-        .fresnel_power = material.fresnel_power,
-        .min_opacity = material.min_opacity,
-        .volume_color = material.volume_color,
-    };
-}
-
 comptime {
     // GLSL std430 layout of the material array.
-    std.debug.assert(@sizeOf(MaterialGpu) == 32);
+    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "surface_drop") == 12 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "foam") == 28 and @offsetOf(BlockMaterial, "caustics") == 32);
 }
 
-/// GPU-side block material constants loaded from the selected resource pack,
-/// exposed to the transparent fragment shader as a storage buffer descriptor.
+/// GPU-side block material constants loaded from the selected resource pack, which shaders reach through
+/// `Globals.materials`.
 pub const BlockMaterials = struct {
     dev: DeviceProxy,
-    vk_ctx: *VulkanContext,
     memory: *gpu.GpuMemory,
 
-    /// The materials, indexed by block. Every transparent fragment reads them, so the descriptor
-    /// binds the device copy, which `load` fills once.
+    /// The materials, indexed by block texture. Shaders read the device copy, which `load` fills once.
     materials: gpu.HostMirror = .{},
-    descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-    descriptor_pool: vk.DescriptorPool = .null_handle,
-    descriptor_set: vk.DescriptorSet = .null_handle,
 
     /// Loads the selected pack's block materials, uploads them, and creates the descriptor that binds them.
     pub fn load(self: *BlockMaterials, io: std.Io, allocator: std.mem.Allocator, single_time: *core.SingleTime, selected_pack: []const u8) !void {
@@ -80,10 +73,10 @@ pub const BlockMaterials = struct {
 
         const indexer = std.enums.EnumIndexer(World.Block);
         const count = indexer.count;
-        var materials: gpu.HostMirror = try .init(self.memory, count * @sizeOf(MaterialGpu));
+        var materials: gpu.HostMirror = try .init(self.memory, count * @sizeOf(BlockMaterial));
         errdefer materials.deinit(self.memory);
-        const slice = std.mem.bytesAsSlice(MaterialGpu, materials.host);
-        @memset(slice, materialGpu(.{}));
+        const slice = std.mem.bytesAsSlice(BlockMaterial, materials.host);
+        @memset(slice, .{});
 
         const zon_file: ?std.Io.File = pack.dir.openFile(io, "materials.zon", .{}) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -98,7 +91,7 @@ pub const BlockMaterials = struct {
 
             inline for (@typeInfo(World.Block).@"enum".field_names) |name| {
                 if (!@field(World.Block, name).isVisible()) continue;
-                slice[indexer.indexOf(@field(World.Block, name))] = materialGpu(@field(parsed, name));
+                slice[indexer.indexOf(@field(World.Block, name))] = @field(parsed, name);
             }
         } else {
             std.log.warn("No materials.zon found in pack, using defaults for all blocks", .{});
@@ -110,43 +103,15 @@ pub const BlockMaterials = struct {
         try single_time.end(io, cmd);
 
         self.materials = materials;
-        errdefer self.materials = .{};
-        try self.createDescriptorResources();
     }
 
     pub fn deinit(self: *BlockMaterials) void {
-        core.destroyIfValid(self.dev, &self.descriptor_pool, &self.vk_ctx.vkalloc);
         self.materials.deinit(self.memory);
-        core.destroyIfValid(self.dev, &self.descriptor_set_layout, &self.vk_ctx.vkalloc);
     }
 
-    fn createDescriptorResources(self: *BlockMaterials) !void {
-        if (self.descriptor_set_layout == .null_handle) {
-            const binding = vk.DescriptorSetLayoutBinding{
-                .binding = 0,
-                .descriptor_type = .storage_buffer,
-                .descriptor_count = 1,
-                .stage_flags = .{ .fragment = true },
-                .p_immutable_samplers = null,
-            };
-            self.descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &self.vk_ctx.vkalloc, .{}, (&binding)[0..1]);
-        }
-
-        if (self.descriptor_pool == .null_handle) {
-            const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = 1 };
-            self.descriptor_pool = try self.dev.createDescriptorPool(&.{ .flags = .{}, .max_sets = 1, .pool_size_count = 1, .p_pool_sizes = (&pool_size)[0..1] }, &self.vk_ctx.vkalloc);
-        }
-
-        if (self.descriptor_set == .null_handle) {
-            try self.dev.allocateDescriptorSets(&.{
-                .descriptor_pool = self.descriptor_pool,
-                .descriptor_set_count = 1,
-                .p_set_layouts = (&self.descriptor_set_layout)[0..1],
-            }, (&self.descriptor_set)[0..1]);
-        }
-
-        const buf_info = self.materials.deviceInfo(self.memory);
-        self.dev.updateDescriptorSets((&core.bufferWriteDescriptorSet(self.descriptor_set, 0, .storage_buffer, &buf_info))[0..1], null);
+    /// The device copy's address, for `Globals.materials`.
+    pub fn deviceAddress(self: *const BlockMaterials) u64 {
+        return self.materials.deviceAddress(self.memory, self.dev);
     }
 };
 
