@@ -32,7 +32,6 @@ void main()
     if (meshletColorsOn()) frag_color.rgb = meshletDebugColor(faceDebugHash(face_info));
     // directionInwardNormal gives inward normals, so Lambert is dot(normal, -sun_dir).
     float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
-    // The ambient term stays unshadowed so shadowed areas keep a floor; only direct sun darkens.
     float ambient = mix(ambient_min, ambient_max, sun_day);
     float direct = mix(1.0, ndl, normal_effect) * sun_day;
 
@@ -42,7 +41,11 @@ void main()
             frag_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
         } else if (direct > 0.0) {
             // direct is 0 at night, where no shadow tile is valid, so it needs no taps.
-            direct *= sampleShadow(frag_pos, normal, ndl);
+            float shadow = sampleShadow(frag_pos, normal, ndl);
+            direct *= shadow;
+            // A cast shadow also takes the daylight's share of the sky light, so shadow opacity 1 is black. A face
+            // turned from the sun keeps it: the map cannot tell that face's own block from a caster.
+            if (ndl > 0.0) ambient *= mix(1.0, shadow, sun_day);
         }
     }
     frag_color = vec4((ambient + direct) * frag_color.rgb, frag_color.a);

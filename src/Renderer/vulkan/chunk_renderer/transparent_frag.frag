@@ -5,6 +5,7 @@
 #include "meshlet.glsl"
 #include "shadow.glsl"
 #include "sky.glsl"
+#include "water.glsl"
 
 // The pass depth-tests against the opaque depth with no depth write and never discards,
 // so the early test only skips the body for fragments opaque geometry already hides.
@@ -24,22 +25,7 @@ layout(set = 1, binding = 4) uniform sampler2D scene_color_texture;
 // WBOIT bounds: max_weight scales the z^3 falloff, min_weight floors far fragments above zero.
 const float max_weight = 3000.0;
 const float min_weight = 1e-2;
-// Clamps the volume integral to f16 range so sky-referenced pairs cancel cleanly.
-const float max_optical_depth = 64000.0;
-// Must match core.zig's projection near (0.01), assumed by the reverse-Z near/depth linearization.
-const float near_plane = 0.01;
-// Minimum per-channel absorption so near-white volumes still extinguish slightly.
-const float absorption_floor = 0.01;
-// Surface ambient endpoints mixed by sun_day; the 0.3 night floor matches scatter_ambient in OitCompositor.zig.
-const float ambient_min = 0.3;
-const float ambient_max = 0.5;
-// Sky pixels hold cleared depth 0.0 (infinite linearized); an entry/exit pair shares this reference.
-const float sky_dist = 256.0;
-// Clamp sky-referenced distances symmetrically so distant pairs cancel to zero; real backgrounds integrate their true distance.
-const float sky_dist_max = 2048.0;
 
-// The direction whose faces waves tilt: +y.
-const uint up_direction = 2u;
 // The reflection march: its first step in blocks, each step's growth, its step count (so it reaches about 300
 // blocks), the bisection steps that refine a hit, how far past a surface, in steps, a ray still counts as hitting it,
 // and the share of the screen at its edges over which reflections fade out.
@@ -49,169 +35,25 @@ const uint reflection_steps = 32u;
 const uint reflection_refine_steps = 4u;
 const float reflection_thickness = 2.0;
 const float reflection_edge_fade = 0.08;
-// A wave shorter than this many pixel footprints only aliases: it fades out, and its tilt turns into the glint's
-// roughness instead, so the far sea goes soft instead of shimmering.
-const float water_wave_min_pixels = 3.0;
+// The widest a blurred reflection hit spreads its taps, in pixels.
+const float reflection_max_blur_pixels = 24.0;
 // The glint's roughness (Beckmann slope variance) where every wave resolves, its strength cap, and a floor on the view
 // cosine that keeps grazing glints finite.
 const float glint_base_roughness = 0.004;
 const float glint_max = 0.8;
-// The steepest a wave facet tilts, as a slope (about 25 degrees).
-const float max_wave_slope = 0.45;
 const float glint_min_view = 0.05;
-const float wave_pi = 3.14159265;
-const float wave_tau = 6.28318531;
-// Each wave layer sums this many octaves, each twice as fine and `WaterParams.octave_gain` as steep as the last.
-const uint wave_octaves = 3u;
-// The layers read their lattice through a warp of up to `WaterParams.warp_reach` blocks over cells of 2^warp_shift
-// blocks, which drifts through its patterns by `WaterParams.warp_phase`, so the scrolling layers bend and churn instead
-// of sliding rigidly.
-const int warp_shift = 3;
-// Foam gathers where the scene lies within `foam_reach` blocks behind the face, in patches of noise with
-// `foam_frequency` cells per block that drift at `foam_drift` blocks per second.
-const float foam_reach = 0.9;
-const float foam_frequency = 2.0;
-const float foam_drift = 0.15;
-const vec3 foam_albedo = vec3(0.9, 0.93, 0.95);
-// Caustics: sunlight refracts into water by its index (1.33), and the surface's crests focus it into bright ripples on
-// the bed while its troughs spread it into dimmer bands. The focusing is the waves' curvature, measured over
-// `caustic_step` blocks, over a fixed `caustic_focal_depth`: voxel water is too shallow for the true depth to focus
-// anything. It rolls off smoothly to at most `caustic_gain` brighter, and dims `caustic_dark_share` as much. The waves
-// it reads blur by `caustic_blur` plus `caustic_blur_per_depth` blocks per block of depth, so deep beds show only soft,
-// broad ripples; they fade over `caustic_fade_depth` blocks and are skipped past `caustic_reach` from the camera.
-const float caustic_index = 1.33;
-const float caustic_step = 0.15;
-const float caustic_focal_depth = 1.5;
-const float caustic_gain = 1.2;
-const float caustic_dark_share = 0.4;
-const float caustic_blur = 0.1;
-const float caustic_blur_per_depth = 0.06;
-const float caustic_fade_depth = 6.0;
-const float caustic_reach = 96.0;
-
-uint waveHash(ivec2 cell, uint layer, uint seed) {
-    uint h = uint(cell.x) * 0x8DA6B343u ^ uint(cell.y) * 0xD8163841u ^ layer * 0xCB1AB31Fu ^ seed * 0x165667B1u;
-    h ^= h >> 15u;
-    h *= 0x2C1B3C6Du;
-    h ^= h >> 12u;
-    return h;
-}
-
-// Smooth value noise in [0, 1] over world x and z with cells of 2^shift blocks, blending between patterns by the warp
-// phase. `p` is world x and z from the camera's whole block; the cell math runs in integers from that block, so it
-// stays exact at any distance.
-float waveNoise(vec2 p, int shift, uint seed) {
-    ivec2 base = pc.globals.water.eye_block;
-    ivec2 origin = base >> shift;
-    vec2 local = (vec2(base - (origin << shift)) + p) / float(1 << shift);
-    ivec2 cell = origin + ivec2(floor(local));
-    vec2 f = fract(local);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float time = pc.globals.water.warp_phase;
-    uint layer = uint(int(floor(time)));
-    float layers[2];
-    for (uint index = 0u; index < 2u; index++) {
-        float corners[4];
-        for (int corner = 0; corner < 4; corner++) corners[corner] = float(waveHash(cell + ivec2(corner & 1, corner >> 1), layer + index, seed) >> 8u) / 16777216.0;
-        layers[index] = mix(mix(corners[0], corners[1], u.x), mix(corners[2], corners[3], u.x), u.y);
-    }
-    return mix(layers[0], layers[1], smoothstep(0.0, 1.0, fract(time)));
-}
-
-// Gradient noise at lattice cell `cell` and fraction `f` past it: x its value, about -0.7 to 0.7, and yz its slope per
-// lattice cell (Inigo Quilez's analytic derivative of quintic-faded Perlin noise).
-vec3 gradientNoise(ivec2 cell, vec2 f, uint seed) {
-    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-    vec2 gradients[4];
-    float values[4];
-    for (int corner = 0; corner < 4; corner++) {
-        vec2 offset = vec2(corner & 1, corner >> 1);
-        float angle = wave_tau * float(waveHash(cell + ivec2(offset), 0u, seed) >> 8u) / 16777216.0;
-        gradients[corner] = vec2(cos(angle), sin(angle));
-        values[corner] = dot(gradients[corner], f - offset);
-    }
-    float k = values[0] - values[1] - values[2] + values[3];
-    float value = values[0] + u.x * (values[1] - values[0]) + u.y * (values[2] - values[0]) + u.x * u.y * k;
-    vec2 slope = gradients[0] + u.x * (gradients[1] - gradients[0]) + u.y * (gradients[2] - gradients[0])
-        + u.x * u.y * (gradients[0] - gradients[1] - gradients[2] + gradients[3]) + du * (u.yx * k + vec2(values[1] - values[0], values[2] - values[0]));
-    return vec3(value, slope);
-}
-
-// The surface's outward normal at `p`, world x and z from the camera's whole block: the slope of the frame's scrolling
-// noise layers (water.zig), read through a drifting warp, times `strength` (the material's `waves`). An octave too
-// fine for `footprint` (blocks per pixel) fades out and adds its slope variance to `variance`.
-vec3 waveNormal(vec2 p, float footprint, float strength, out float variance) {
-    vec2 warped = p + pc.globals.water.warp_reach * (vec2(waveNoise(p, warp_shift, 1u), waveNoise(p, warp_shift, 2u)) * 2.0 - 1.0);
-    vec2 slope = vec2(0.0);
-    variance = 0.0;
-    for (uint index = 0u; index < pc.globals.water.layer_count; index++) {
-        WaveLayer layer = pc.globals.water.layers[index];
-        // Octave o's lattice is the layer's scaled by 2^o; the whole cells scale in integers, so it stays exact.
-        float scale = 1.0;
-        float layer_slope = strength * layer.strength;
-        for (uint octave = 0u; octave < wave_octaves; octave++) {
-            float frequency = layer.frequency * scale;
-            float keep = clamp(1.0 / (frequency * footprint * water_wave_min_pixels) - 1.0, 0.0, 1.0);
-            variance += (1.0 - keep) * 0.5 * layer_slope * layer_slope;
-            if (keep > 0.0) {
-                vec2 lattice = layer.offset * scale + warped * frequency;
-                vec2 whole = floor(lattice);
-                vec3 noise = gradientNoise(layer.cell * int(scale) + ivec2(whole), lattice - whole, index * wave_octaves + octave);
-                slope += keep * layer_slope * noise.yz;
-            }
-            scale *= 2.0;
-            layer_slope *= pc.globals.water.octave_gain;
-        }
-    }
-    // The summed layers can tilt a facet past 45 degrees, which catches the sun's glint anywhere on the water instead
-    // of only on its path. Real seas rarely tilt past about `max_wave_slope`, so the slope eases toward it.
-    slope /= 1.0 + length(slope) / max_wave_slope;
-    return normalize(vec3(-slope.x, 1.0, -slope.y));
-}
-
-vec2 waveSlope(vec2 p, float footprint, float strength) {
-    float variance;
-    vec3 normal = waveNormal(p, footprint, strength, variance);
-    return -normal.xz / normal.y;
-}
-
-// How much brighter, relative to its plain lit color, caustics make the bed at camera-relative `bed` below a surface at
-// camera-relative height `surface_y` with wave strength `strength`: positive under the crests that focus the sunlight,
-// negative under the troughs that spread it. The light reaching the bed entered the surface up its refracted path. A
-// surface of slope s bends it sideways by about (1 - 1/n) times the focal depth times s, so its density changes by
-// minus that times the slope's divergence, the surface's curvature.
-float causticLight(vec3 bed, float surface_y, float strength) {
-    float depth = surface_y - bed.y;
-    if (depth <= 0.0 || pc.sun.y <= 0.0) return 0.0;
-    vec3 refracted = refract(-pc.sun.xyz, vec3(0.0, 1.0, 0.0), 1.0 / caustic_index);
-    vec3 entry = bed - refracted * (depth / -refracted.y);
-    vec2 p = entry.xz + eyeFraction(pc.globals.views[pc.view]).xz;
-    float footprint = caustic_blur + caustic_blur_per_depth * depth;
-    vec2 here = waveSlope(p, footprint, strength);
-    float divergence = (waveSlope(p + vec2(caustic_step, 0.0), footprint, strength).x - here.x
-        + waveSlope(p + vec2(0.0, caustic_step), footprint, strength).y - here.y) / caustic_step;
-    float focus = -(1.0 - 1.0 / caustic_index) * caustic_focal_depth * divergence;
-    // A smooth roll-off keeps the ripples soft and connected; clamping or picking out folds drew blotches and rings.
-    float light = focus / (1.0 + abs(focus));
-    if (light < 0.0) light *= caustic_dark_share;
-    return caustic_gain * light * exp(-depth / caustic_fade_depth);
-}
-
-// Foam's density at `p`, world x and z from the camera's whole block, where the scene lies `behind` blocks behind the
-// face: thick right at whatever pokes through, breaking into drifting patches farther out, gone past `foam_reach`.
-float foamDensity(vec2 p, float behind, float amount) {
-    vec2 lattice = p * foam_frequency + pc.globals.water.time * foam_drift * foam_frequency;
-    vec2 whole = floor(lattice);
-    float noise = 0.5 + gradientNoise(pc.globals.water.eye_block * int(foam_frequency) + ivec2(whole), lattice - whole, 99u).x;
-    float near = 1.0 - smoothstep(0.0, foam_reach, behind);
-    return amount * clamp((near * 1.6 - (1.0 - noise)) * 3.0, 0.0, 1.0);
-}
+// The peak of the sun seen through a surface from inside its medium, before it rolls off toward `glint_max`.
+const float window_sun_gain = 4.0;
+// Seen from inside a medium, a surface reflecting less than this skips the march for what it mirrors and shows the
+// medium's own scattered light instead.
+const float inside_reflection_min = 0.05;
 
 // The opaque scene's color where a ray from camera-relative `origin` along unit `direction` first passes behind it,
 // in rgb, with how much to trust it in a: none for a ray that leaves the screen, reaches the sky, or runs out of steps,
-// fading near the screen's edge and toward the march's end, so the sky reflection takes over smoothly.
-vec4 sceneReflection(vec3 origin, vec3 direction) {
+// fading near the screen's edge and toward the march's end, so the sky reflection takes over smoothly. `distance` is
+// how far the ray ran to the hit. A hit blurs over the width `spread` radians of rays would cover there.
+vec4 sceneReflection(vec3 origin, vec3 direction, float spread, out float distance) {
+    distance = 0.0;
     View view = pc.globals.views[pc.view];
     vec2 size = vec2(textureSize(scene_color_texture, 0));
     float step_length = reflection_first_step;
@@ -239,14 +81,78 @@ vec4 sceneReflection(vec3 origin, vec3 direction) {
                 else low = middle;
                 uv = past ? middle_uv : uv;
             }
+            distance = length(high - origin);
             vec2 edge = min(uv, 1.0 - uv) / reflection_edge_fade;
             float trust = clamp(min(edge.x, edge.y), 0.0, 1.0) * (1.0 - float(step) / float(reflection_steps));
-            return vec4(texelFetch(scene_color_texture, ivec2(clamp(uv, 0.0, 1.0) * size), 0).rgb, trust);
+            // ray_x holds blocks per pixel per unit clip w, so this turns the blur's width at the hit into pixels.
+            float hit_w = (view.projview * vec4(high, 1.0)).w;
+            float radius = min(spread * distance / (length(view.ray_x.xyz) * hit_w), reflection_max_blur_pixels);
+            vec2 center = clamp(uv, 0.0, 1.0) * size;
+            vec3 color = 0.5 * texelFetch(scene_color_texture, ivec2(center), 0).rgb;
+            for (int tap = 0; tap < 4; tap++) {
+                vec2 offset = radius * vec2(tap == 0 ? 1.0 : tap == 1 ? -1.0 : 0.0, tap == 2 ? 1.0 : tap == 3 ? -1.0 : 0.0);
+                color += 0.125 * texelFetch(scene_color_texture, ivec2(clamp(center + offset, vec2(0.0), size - 1.0)), 0).rgb;
+            }
+            return vec4(color, trust);
         }
         previous = point;
         step_length *= reflection_step_growth;
     }
     return vec4(0.0);
+}
+
+// The sun's light, shadowed by `sun_shadow`.
+vec3 sunLight(SkyParams sky_params, float sun_shadow) {
+    return sky_params.sun_color.rgb * (sky_params.sun_intensity * sky_params.sun_above_horizon * sky_params.exposure * sun_shadow);
+}
+
+// `variance`, the slope variance of the waves too fine to draw, capped: those waves are no steeper than the drawn ones
+// (waveNormal's `max_wave_slope`), or the far glint spreads into a sheet.
+float fineWaveVariance(float variance) {
+    return min(variance, 0.5 * max_wave_slope * max_wave_slope);
+}
+
+// The roughness a glint takes from the waves too fine to draw.
+float glintRoughness(float variance) {
+    return glint_base_roughness + fineWaveVariance(variance);
+}
+
+// How far, in radians, the waves too fine to draw scatter a reflection: twice their slope spread, since a reflection
+// turns twice as far as the surface tilts. It blurs the far sea's reflection instead of leaving a perfect mirror.
+float reflectionSpread(float variance) {
+    return 2.0 * sqrt(fineWaveVariance(variance));
+}
+
+// The sky seen along `direction`, blurred vertically by `spread` radians: its gradient runs up and down, so three
+// samples along that axis cover the blur.
+vec3 blurredSky(SkyParams sky_params, vec3 direction, float spread) {
+    vec3 color = vec3(0.0);
+    for (int tap = -1; tap <= 1; tap++) {
+        vec3 tilted = normalize(direction + vec3(0.0, float(tap) * spread, 0.0));
+        color += (tap == 0 ? 0.5 : 0.25) * skyGradient(sky_params, vec3(tilted.x, max(tilted.y, 0.0), tilted.z));
+    }
+    return color * sky_params.exposure;
+}
+
+// The frame is not tone mapped, so a hard cap clips every glinting pixel to flat white; a glint rolls off toward
+// `glint_max` instead, keeping its falloff.
+float rollOffGlint(float raw_glint) {
+    return raw_glint / (1.0 + raw_glint / glint_max);
+}
+
+// Schlick's Fresnel reflectance from `f0`, at `cosine` between the ray on the thinner side and the normal.
+float schlick(float f0, float cosine) {
+    return f0 + (1.0 - f0) * pow(1.0 - max(cosine, 0.0), 5.0);
+}
+
+// What a ray from camera-relative `origin` along unit `direction` meets, blurred over `spread` radians: the opaque
+// scene where the march hits it, and elsewhere the sky (sky.frag's gradient, so it matches the sky pass). A ray inside
+// the camera's medium sees that medium's glow instead of the sky, which also fogs a hit over the distance to it.
+vec3 rayColor(vec3 origin, vec3 direction, float spread, bool in_eye_medium) {
+    float distance;
+    vec4 scene = sceneReflection(origin, direction, spread, distance);
+    if (in_eye_medium) return mix(eyeMediumGlow(direction), throughEyeMedium(scene.rgb, distance, direction), scene.a);
+    return mix(blurredSky(SkyParams(pc.globals.sky), direction, spread), scene.rgb, scene.a);
 }
 
 // A reflective surface's premultiplied color and its coverage at camera-relative `frag_pos` with outward `normal`:
@@ -255,32 +161,44 @@ vec4 sceneReflection(vec3 origin, vec3 direction) {
 vec4 reflectiveColor(vec3 frag_pos, float frag_len, vec3 normal, float variance, float f0, float sun_shadow) {
     vec3 to_eye = -frag_pos / frag_len;
     float n_dot_v = max(dot(normal, to_eye), glint_min_view);
-    float fresnel = f0 + (1.0 - f0) * pow(1.0 - n_dot_v, 5.0);
+    float fresnel = schlick(f0, n_dot_v);
     // A reflection off a steep back slope points below the horizon; it sees the horizon's color.
-    vec3 reflected = reflect(-to_eye, normal);
-    // What the ray meets on screen, or the sky where it meets nothing: sky.frag's gradient, so it matches the sky pass.
-    vec4 scene = sceneReflection(frag_pos, reflected);
+    vec3 reflection = rayColor(frag_pos, reflect(-to_eye, normal), reflectionSpread(variance), false);
     SkyParams sky_params = SkyParams(pc.globals.sky);
-    vec3 sky = skyGradient(sky_params, vec3(reflected.x, max(reflected.y, 0.0), reflected.z)) * sky_params.exposure;
-    vec3 reflection = mix(sky, scene.rgb, scene.a);
 
     vec3 to_sun = pc.sun.xyz;
-    vec3 sun = sky_params.sun_color.rgb * (sky_params.sun_intensity * sky_params.sun_above_horizon * sky_params.exposure * sun_shadow);
     vec3 half_vector = normalize(to_sun + to_eye);
     float n_dot_h = max(dot(normal, half_vector), 1e-3);
     float n_dot_h2 = n_dot_h * n_dot_h;
-    // The waves too fine to draw are no steeper than the drawn ones (waveNormal's `max_wave_slope`), or the far glint
-    // spreads into a sheet.
-    float roughness = glint_base_roughness + min(variance, 0.5 * max_wave_slope * max_wave_slope);
+    float roughness = glintRoughness(variance);
     float beckmann = exp((n_dot_h2 - 1.0) / (n_dot_h2 * roughness)) / (wave_pi * roughness * n_dot_h2 * n_dot_h2);
-    // The frame is not tone mapped, so a hard cap clips every glinting pixel to flat white; the glint rolls off toward
-    // `glint_max` instead, keeping its falloff.
-    float raw_glint = beckmann * fresnel / (4.0 * n_dot_v);
-    float glint = raw_glint / (1.0 + raw_glint / glint_max) * step(0.0, dot(normal, to_sun));
+    float glint = rollOffGlint(beckmann * fresnel / (4.0 * n_dot_v)) * step(0.0, dot(normal, to_sun));
 
     // The surface is only a reflection: the light it does not reflect goes into the block, whose color the volume
     // term gives what shows through.
-    return vec4(reflection * fresnel + sun * glint, fresnel);
+    return vec4(reflection * fresnel + sunLight(sky_params, sun_shadow) * glint, fresnel);
+}
+
+// What the surface of the camera's medium shows from inside it at camera-relative `frag_pos`, with `normal` facing the
+// camera. The scene beyond comes through bent by the medium's refraction index, so the whole sky above squeezes into a
+// circle (Snell's window). Past the critical angle the surface mirrors the inside, where a ray that meets nothing sees
+// the medium's own scattered light. `variance` is the slope variance of the waves too fine to draw.
+vec3 insideSurfaceColor(vec3 frag_pos, float frag_len, vec3 normal, float variance, float sun_shadow) {
+    Material mat = eyeMedium();
+    vec3 view_dir = frag_pos / frag_len;
+    vec3 inside_ray = reflect(view_dir, normal);
+    float spread = reflectionSpread(variance);
+    // refract returns zero past the critical angle, where the surface mirrors everything.
+    vec3 outside_ray = refract(view_dir, normal, max(mat.refraction_index, 1.0));
+    bool crosses = dot(outside_ray, outside_ray) > 0.0;
+    // From the denser side, Schlick's approximation takes the angle on the thinner side.
+    float fresnel = crosses ? schlick(mat.reflectance, -dot(outside_ray, normal)) : 1.0;
+    vec3 inside = fresnel > inside_reflection_min ? rayColor(frag_pos, inside_ray, spread, true) : eyeMediumGlow(inside_ray);
+    if (!crosses) return inside;
+    // The sun seen through the surface: a lobe around it, widened by the waves too fine to draw.
+    float sun = rollOffGlint(window_sun_gain * exp((dot(outside_ray, pc.sun.xyz) - 1.0) / glintRoughness(variance)));
+    vec3 outside = rayColor(frag_pos, outside_ray, spread, false) + sunLight(SkyParams(pc.globals.sky), sun_shadow) * sun;
+    return mix(outside, inside, fresnel);
 }
 
 void main() {
@@ -296,53 +214,44 @@ void main() {
     float bg_depth_raw = texelFetch(opaque_depth_texture, ivec2(gl_FragCoord.xy), 0).r;
     float bg_depth_linear_raw = near_plane / bg_depth_raw;
     bool bg_is_sky = bg_depth_raw == 0.0;
-    float bg_depth_linear = bg_is_sky ? sky_dist : bg_depth_linear_raw;
+    vec3 bed = opaquePoint(frag_pos * gl_FragCoord.w, bg_depth_raw);
 
     // Eye-Z depths scaled by the ray slant; 1 / fragment_depth is the already-bound gl_FragCoord.w.
     float frag_len = length(frag_pos);
-    float slant = frag_len * gl_FragCoord.w;
-    float dist_to_bg = (bg_depth_linear - fragment_depth) * slant;
-    if (bg_is_sky) dist_to_bg = clamp(dist_to_bg, -sky_dist_max, sky_dist_max);
-    // +1 on entry (front) faces, -1 on exit (back) faces.
-    float face_sign = gl_FrontFacing ? 1.0 : -1.0;
-
     Material mat = pc.globals.materials.items[block_array_layer];
+    bool top_entry = gl_FrontFacing && side == up_direction && !bg_is_sky;
+    float optical_depth = faceOpticalDepth(mat, bg_depth_raw, fragment_depth, frag_len * gl_FragCoord.w, gl_FrontFacing, side == up_direction, bed, frag_pos.y);
     // Absorption is position-independent so entry/exit cancel; the composite applies day/night to scatter.
-    vec3 absorption = max(vec3(1.0) - mat.volume_color, vec3(absorption_floor));
-    float optical_depth = clamp(dist_to_bg * mat.density * face_sign, -max_optical_depth, max_optical_depth);
-    vec3 channel_optical_depth = optical_depth * absorption;
-
-    float surface_revealage = 0.0;
-    vec4 surface_accum = vec4(0.0);
+    vec3 channel_optical_depth = optical_depth * mediumAbsorption(mat);
 
     // World x and z from the camera's whole block, and how many blocks one pixel spans there: the waves read both. The
-    // derivatives are taken here, in uniform control flow.
+    // derivatives are taken here, in uniform control flow. The footprint is the geometric mean of the pixel's two
+    // sides: at a shallow angle one side stretches by 1 / sin of the angle, and taking it alone faded the waves within
+    // a few dozen blocks of a camera standing at the shore.
     vec2 wave_point = frag_pos.xz + eyeFraction(pc.globals.views[pc.view]).xz;
-    float wave_footprint = max(length(dFdx(wave_point)), length(dFdy(wave_point)));
+    float wave_footprint = sqrt(length(dFdx(wave_point)) * length(dFdy(wave_point)));
 
+    // directionInwardNormal gives inward normals (see fragshader.frag), so Lambert uses -sun_dir.
+    vec3 normal = directionInwardNormal(side);
+    float sun_day = pc.sun.w;
+    float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
+    // Shadowing applies to the surface terms only; the volume absorption stays position-independent. At night or on a
+    // face turned from the sun the shadow needs no taps, and the cascade debug view tints instead of shadowing.
+    bool sunlit = sun_day > 0.0 && ndl > 0.0;
+    float sun_shadow = sunlit && shadow_params.debug_colors == 0u ? sampleShadow(frag_pos, normal, ndl) : float(sunlit);
+    if (shadow_params.cascade_count != 0u && shadow_params.debug_colors != 0u) unlit_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
+    vec4 color = vec4(0.0);
+    float view_alpha = 0.0;
     // The unclamped reference keeps the surface term past sky_dist; the clamp serves only the volume integral.
-    if (bg_depth_linear_raw >= fragment_depth && gl_FrontFacing) {
-        // directionInwardNormal gives inward normals (see fragshader.frag), so Lambert uses -sun_dir.
-        vec3 normal = directionInwardNormal(side);
-        float sun_day = pc.sun.w;
-        float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
-        float ambient = mix(ambient_min, ambient_max, sun_day);
-        float direct = ndl * sun_day;
-        float sun_shadow = 1.0;
-        if (shadow_params.cascade_count != 0u) {
-            // Shadowing applies to the surface term only; the volume absorption stays position-independent.
-            if (shadow_params.debug_colors != 0u) {
-                unlit_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
-            } else if (direct > 0.0) {
-                // direct is 0 at night or on an unlit face, so the shadow needs no taps.
-                sun_shadow = sampleShadow(frag_pos, normal, ndl);
-                direct *= sun_shadow;
-            }
-        }
-        vec4 color = vec4((ambient + direct) * unlit_color.rgb, unlit_color.a);
+    bool visible = bg_depth_linear_raw >= fragment_depth;
+    if (visible && gl_FrontFacing) {
+        // A cast shadow also takes the daylight's share of the sky light, as in fragshader.frag.
+        float ambient = ambientLight() * (sunlit ? mix(1.0, sun_shadow, sun_day) : 1.0);
+        float direct = ndl * sun_day * sun_shadow;
+        color = vec4((ambient + direct) * unlit_color.rgb, unlit_color.a);
         // A face without reflectance shows its texture at the texture's own alpha. A reflective material's surface is
         // only its Fresnel reflection instead, with the waves tilting its top faces.
-        float view_alpha = color.a;
+        view_alpha = color.a;
         if (mat.reflectance > 0.0 && debug_hash == 0u) {
             float variance = 0.0;
             vec3 surface_normal = side == up_direction && mat.waves > 0.0 ? waveNormal(wave_point, wave_footprint, mat.waves, variance) : -normal;
@@ -350,24 +259,30 @@ void main() {
             view_alpha = reflective.a;
             color = vec4(reflective.rgb / reflective.a, 1.0);
         }
-        // Foam covers the surface where the scene lies close behind it, lit like a rough white face.
-        if (mat.foam > 0.0 && !bg_is_sky && debug_hash == 0u) {
-            float foam = foamDensity(wave_point, dist_to_bg, mat.foam);
-            vec3 foam_color = foam_albedo * (ambient + direct);
-            color.rgb = mix(color.rgb * view_alpha, foam_color, foam) / mix(view_alpha, 1.0, foam);
-            view_alpha = mix(view_alpha, 1.0, foam);
-        }
         // Caustics relight the bed below a waving top face: the surface adds the change to the bed's color as it
         // reaches the eye through the water.
-        bool lit = sun_day > 0.0 && sun_shadow > 0.0;
-        if (mat.caustics > 0.0 && mat.waves > 0.0 && side == up_direction && lit && !bg_is_sky && frag_len < caustic_reach && debug_hash == 0u) {
-            vec3 bed = frag_pos * (bg_depth_linear_raw / fragment_depth);
-            float light = mat.caustics * sun_shadow * causticLight(bed, frag_pos.y, mat.waves);
+        if (top_entry && sun_shadow > 0.0 && causticsReach(mat, bed, frag_pos.y)) {
+            float light = sun_shadow * causticLight(bed, frag_pos.y, mat);
             vec3 bed_color = texelFetch(scene_color_texture, ivec2(gl_FragCoord.xy), 0).rgb * exp(-max(channel_optical_depth, 0.0));
             float alpha = max(view_alpha, 1e-3);
             color.rgb = max(color.rgb * alpha + bed_color * light, 0.0) / alpha;
         }
+    } else if (visible && pc.globals.water.eye.material == block_array_layer && mat.reflectance > 0.0 && debug_hash == 0u) {
+        // The camera's medium seen from inside: an exit face. Its surface hides what lies behind it, since it shows
+        // the scene beyond bent and what it mirrors, so the volume term behind it never shows.
+        float variance = 0.0;
+        // The inward normal faces the camera inside the block; a wave normal points out of the top face.
+        vec3 surface_normal = side == up_direction && mat.waves > 0.0 ? -waveNormal(wave_point, wave_footprint, mat.waves, variance) : normal;
+        color = vec4(insideSurfaceColor(frag_pos, frag_len, surface_normal, variance, sun_shadow), 1.0);
+        view_alpha = 1.0;
+    }
 
+    float surface_revealage = 0.0;
+    vec4 surface_accum = vec4(0.0);
+    if (view_alpha > 0.0) {
+        // The camera's medium between the camera and the surface absorbs and scatters its light. The composite does the
+        // same for the background, which it lays the surfaces over.
+        if (eyeInMedium()) color.rgb = throughEyeMedium(color.rgb, frag_len, frag_pos / frag_len);
         float weight = view_alpha * max(min_weight, max_weight * gl_FragCoord.z * gl_FragCoord.z * gl_FragCoord.z);
         surface_accum = vec4(color.rgb * view_alpha, view_alpha) * weight;
         surface_revealage = view_alpha;

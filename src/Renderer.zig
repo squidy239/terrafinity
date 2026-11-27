@@ -1,6 +1,7 @@
 const std = @import("std");
 const vk = @import("vulkan");
 
+const Block = @import("world/Block.zig").Block;
 const Chunk = @import("world/Chunk.zig");
 pub const Vulkan = @import("Renderer/vulkan/VulkanRenderer.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
@@ -69,7 +70,15 @@ pub const DrawScene = struct {
     /// Posed at this frame's time.
     voxel_objects: []const VoxelObject,
     debug_overlay: DebugOverlay,
+    /// The camera's column, which tells the renderer what medium the camera sits in.
+    camera_column: CameraColumn,
 };
+
+/// Blocks a `CameraColumn` holds.
+pub const camera_column_len = 64;
+
+/// The blocks of the camera's column, starting one block below the camera's block.
+pub const CameraColumn = [camera_column_len]Block;
 
 /// Notifies the renderer that the swapchain size or configuration changed and resources must be recreated.
 pub fn recreateSwapchain(self: *@This(), io: std.Io) !void {

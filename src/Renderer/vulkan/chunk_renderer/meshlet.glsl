@@ -21,7 +21,7 @@ const uint view_occlusion = 1u, view_shadow = 2u;
 // in the main early pass, and it keeps no occlusion history, since its meshlets change every frame.
 const uint instance_transparent = 1u, instance_dynamic = 2u;
 
-const uint debug_meshlet_colors = 1u;
+const uint debug_meshlet_colors = 1u, debug_no_volume_scatter = 2u;
 
 // Batch word 1: first meshlet (16 bits), count - 1 (5 bits), drawn-early flag.
 const uint batch_count_shift = 16u;
@@ -105,8 +105,8 @@ struct Material {
     float waves;
     float surface_drop;
     vec3 volume_color;
-    float foam;
     float caustics;
+    float refraction_index;
     float pad0, pad1, pad2;
 };
 
@@ -127,8 +127,20 @@ struct WaveLayer {
     uint pad0, pad1;
 };
 
+// Mirrors gpu.EyeMedium: the material of the medium the camera sits in, the material of the nearest open surface in
+// the camera's column (each eye_material_none when there is none), and the height above the camera where that medium
+// ends (negative when the camera is above it).
+struct EyeMedium {
+    uint material;
+    uint surface_material;
+    float height;
+    uint pad0;
+};
+
+const uint eye_material_none = 0xFFFFFFFFu;
+
 // Mirrors gpu.WaterParams: the camera's whole block along world x and z, the pattern clock in seconds, the wind's
-// octave gain, warp reach in blocks, and warp drift phase, and the wave layers.
+// octave gain, warp reach in blocks, and warp drift phase, the wave layers, and the camera's medium.
 struct WaterParams {
     ivec2 eye_block;
     float time;
@@ -138,6 +150,7 @@ struct WaterParams {
     float warp_phase;
     uint pad0;
     WaveLayer layers[max_wave_layers];
+    EyeMedium eye;
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer InstanceBuffer {

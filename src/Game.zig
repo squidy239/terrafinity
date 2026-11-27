@@ -466,8 +466,12 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     self.publishPlayerBlock(io);
     asyncs.end();
 
-    const scene: Renderer.DrawScene = .{ .voxel_objects = try self.poseVoxelObjects(io, options.entity_style), .debug_overlay = self.debug_overlay };
     const view = try self.camera(io, options.entity_style);
+    const scene: Renderer.DrawScene = .{
+        .voxel_objects = try self.poseVoxelObjects(io, options.entity_style),
+        .debug_overlay = self.debug_overlay,
+        .camera_column = try self.cameraColumn(io, allocator, view.eye),
+    };
     try self.vulkan_renderer.interface.draw(io, frame_ctx, scene, view.eye, view.front);
 
     try self.handleErrors();
@@ -705,6 +709,22 @@ fn camera(self: *@This(), io: std.Io, style: EntityTypes.Appearance.Style) !Came
     const front = self.cameraFront();
     if (avatar.firstPerson()) return .{ .eye = eye, .front = front };
     return .{ .eye = try self.clearPoint(io, eye, @floatCast(-front), avatar.camera_distance, camera_wall_gap), .front = front };
+}
+
+/// The blocks of the column holding `eye`, from one below its block upward, which tell the renderer what medium the
+/// camera sits in. It loads them like the player's physics step, never reading only the cache: a spectator's step
+/// reads no blocks, so its chunks could leave the cache while their meshes still drew, and the water read as air.
+fn cameraColumn(self: *@This(), io: std.Io, allocator: std.mem.Allocator, eye: Vec3d) !Renderer.CameraColumn {
+    var reader: World.Reader = .{ .world = &self.world };
+    defer reader.clear(io);
+    // Block centers sit on whole coordinates.
+    const base: World.BlockPos = @intFromFloat(@round(eye));
+    var column: Renderer.CameraColumn = undefined;
+    for (&column, 0..) |*block, index| {
+        const position = base + World.BlockPos{ 0, @as(i64, @intCast(index)) - 1, 0 };
+        block.* = try reader.getBlock(io, allocator, position, World.standard_level);
+    }
+    return column;
 }
 
 /// The farthest point from `origin` along the unit `direction` where the camera can sit, up to `max_distance`,

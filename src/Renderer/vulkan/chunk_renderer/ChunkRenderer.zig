@@ -36,6 +36,8 @@ const transparent_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @
 const instance_cull_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("instance_cull_spv")));
 const list_finalize_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("list_finalize_spv")));
 const voxelize_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("voxelize_spv")));
+const composite_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("comp_vert_spv")));
+const composite_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("comp_frag_spv")));
 
 const RenderBufferKey = union(enum) {
     @"opaque": ChunkPos,
@@ -121,6 +123,8 @@ const Pipelines = struct {
     voxelize: vk.Pipeline = .null_handle,
     @"opaque": vk.Pipeline = .null_handle,
     transparent: vk.Pipeline = .null_handle,
+    /// Composes the opaque scene, the OIT targets, and the camera's medium into the swapchain image.
+    composite: vk.Pipeline = .null_handle,
     /// The depth-only shadow pipeline, tagged with the ShadowRenderer.pipeline_version that built it.
     shadow: ?struct {
         pipeline: vk.Pipeline,
@@ -139,6 +143,7 @@ pub const PassContext = struct {
     projview: @Vector(16, f32),
     /// The unit sun direction, and its day factor in w: the push constants' `sun`.
     sun: [4]f32,
+    /// The volumes only absorb (`RenderOptions.inside_transparent`).
     inside_transparent: bool,
     occlusion_culling: bool,
     debug_overlay: Renderer.DebugOverlay,
@@ -312,7 +317,7 @@ fn destroyPipelines(self: *ChunkRenderer) void {
     const vkalloc = &self.vk_ctx.vkalloc;
     if (self.pipelines.shadow) |*shadow| core.destroyIfValid(self.dev, &shadow.pipeline, vkalloc);
     self.pipelines.shadow = null;
-    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
+    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.composite, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.layout, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.frame_set_layout, vkalloc);
 }
@@ -904,12 +909,13 @@ fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
     errdefer self.destroyPipelines();
     const vkalloc = &self.vk_ctx.vkalloc;
 
-    const frame_bindings: [5]vk.DescriptorSetLayoutBinding = .{
-        .{ .binding = 0, .descriptor_type = .combined_image_sampler, .descriptor_count = 1, .stage_flags = .{ .fragment = true }, .p_immutable_samplers = null },
-        .{ .binding = 1, .descriptor_type = .combined_image_sampler, .descriptor_count = 1, .stage_flags = .{ .fragment = true }, .p_immutable_samplers = null },
-        .{ .binding = 2, .descriptor_type = .uniform_buffer, .descriptor_count = 1, .stage_flags = .{ .fragment = true }, .p_immutable_samplers = null },
-        .{ .binding = 3, .descriptor_type = .combined_image_sampler, .descriptor_count = 1, .stage_flags = .{ .compute = true, .task_ext = true }, .p_immutable_samplers = null },
-        .{ .binding = 4, .descriptor_type = .combined_image_sampler, .descriptor_count = 1, .stage_flags = .{ .fragment = true }, .p_immutable_samplers = null },
+    var frame_bindings: [frame_set_bindings]vk.DescriptorSetLayoutBinding = undefined;
+    for (&frame_bindings, 0..) |*binding, index| binding.* = .{
+        .binding = @intCast(index),
+        .descriptor_type = if (index == 2) .uniform_buffer else .combined_image_sampler,
+        .descriptor_count = 1,
+        .stage_flags = if (index == 3) .{ .compute = true, .task_ext = true } else .{ .fragment = true },
+        .p_immutable_samplers = null,
     };
     self.pipelines.frame_set_layout = try core.createDescriptorSetLayout(self.dev, vkalloc, .{ .push_descriptor = true }, &frame_bindings);
 
@@ -998,22 +1004,45 @@ fn pushConstantsRaw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, ph
     self.dev.cmdPushConstants(ctx.cmd_buffer, self.pipelines.layout, push_stages, 0, @sizeOf(gpu.PushConstants), &constants);
 }
 
-/// Pushes the frame set: 1-2 the shadow array and params, 3 the occlusion pyramid, and, when `reads_opaque_scene`
-/// (transparent pass only), 0 the opaque depth and 4 the opaque color the water reflects; both are null otherwise
-/// via robustness2.
-fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.PipelineBindPoint, pyramid: DepthPyramid.Mips, reads_opaque_scene: bool) void {
+/// Bindings in the frame set: the opaque depth, the shadow array and params, the occlusion pyramid, the opaque
+/// color, and the OIT accumulate, reveal, and volume targets.
+const frame_set_bindings = 8;
+
+/// What a pass reads from the frame set beyond the shadows and the occlusion pyramid.
+const FrameSetReads = enum {
+    none,
+    /// The opaque depth and color, which the transparent pass reflects and integrates against.
+    opaque_scene,
+    /// The opaque scene and the OIT targets, which the composite combines.
+    composite,
+};
+
+/// Pushes the frame set: 1-2 the shadow array and params and 3 the occlusion pyramid always, 0 the opaque depth and 4
+/// the opaque color for `opaque_scene` and `composite`, and 5-7 the OIT targets for `composite`. Robustness2 nulls
+/// whatever a pass does not read.
+fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.PipelineBindPoint, pyramid: DepthPyramid.Mips, reads: FrameSetReads) void {
     const null_info = self.shadow.nullImageInfo();
-    const depth_info: vk.DescriptorImageInfo = if (reads_opaque_scene) .{ .image_layout = .depth_stencil_read_only_optimal, .image_view = ctx.targets.depth_sampled_view, .sampler = self.texture_manager.sampler } else null_info;
-    const color_info: vk.DescriptorImageInfo = if (reads_opaque_scene) .{ .image_layout = .shader_read_only_optimal, .image_view = ctx.targets.color.view, .sampler = self.texture_manager.sampler } else null_info;
+    const sampler = self.texture_manager.sampler;
+    const scene = reads != .none;
+    const depth_info: vk.DescriptorImageInfo = if (scene) .{ .image_layout = .depth_stencil_read_only_optimal, .image_view = ctx.targets.depth_sampled_view, .sampler = sampler } else null_info;
+    const color_info: vk.DescriptorImageInfo = if (scene) .{ .image_layout = .shader_read_only_optimal, .image_view = ctx.targets.color.view, .sampler = sampler } else null_info;
     const shadow_info = self.shadow.shadowImageInfo();
     const params_info = self.shadow.paramsBufferInfo(ctx.frame_idx);
     const pyramid_info = self.pyramid.imageInfo(pyramid);
-    const writes: [5]vk.WriteDescriptorSet = .{
+    var oit_infos: [3]vk.DescriptorImageInfo = @splat(null_info);
+    if (reads == .composite) {
+        const views: [3]vk.ImageView = .{ self.oit.accum.view, self.oit.reveal.view, self.oit.volume_weight.view };
+        for (&oit_infos, views) |*info, view| info.* = .{ .image_layout = .shader_read_only_optimal, .image_view = view, .sampler = sampler };
+    }
+    const writes: [frame_set_bindings]vk.WriteDescriptorSet = .{
         core.imageWriteDescriptorSet(.null_handle, 0, &depth_info),
         core.imageWriteDescriptorSet(.null_handle, 1, &shadow_info),
         core.bufferWriteDescriptorSet(.null_handle, 2, .uniform_buffer, &params_info),
         core.imageWriteDescriptorSet(.null_handle, 3, &pyramid_info),
         core.imageWriteDescriptorSet(.null_handle, 4, &color_info),
+        core.imageWriteDescriptorSet(.null_handle, 5, &oit_infos[0]),
+        core.imageWriteDescriptorSet(.null_handle, 6, &oit_infos[1]),
+        core.imageWriteDescriptorSet(.null_handle, 7, &oit_infos[2]),
     };
     self.dev.cmdPushDescriptorSetKHR(ctx.cmd_buffer, bind_point, self.pipelines.layout, frame_set, &writes);
 }
@@ -1044,7 +1073,7 @@ fn recordCull(self: *ChunkRenderer, ctx: *const PassContext, first_view: u32, vi
         const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "instance_cull" });
         defer gpu_zone.end();
         self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.instance_cull);
-        self.pushFrameSet(ctx, .compute, pyramid, false);
+        self.pushFrameSet(ctx, .compute, pyramid, .none);
         self.pushConstants(ctx, first_view, phase);
         if (instance_count > 0) self.dev.cmdDispatch(cmd, std.math.divCeil(u32, instance_count, cull_workgroup_size) catch unreachable, view_count, 1);
     }
@@ -1185,6 +1214,20 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
         .layout = self.pipelines.layout,
     });
 
+    // The composite shares the chunk layout, so it reads the globals, the frame set, and the shadows.
+    core.destroyIfValid(self.dev, &self.pipelines.composite, &self.vk_ctx.vkalloc);
+    const composite_vert = try core.createShaderModule(self.vk_ctx, composite_vert_spv);
+    defer self.dev.destroyShaderModule(composite_vert, &self.vk_ctx.vkalloc);
+    const composite_frag = try core.createShaderModule(self.vk_ctx, composite_frag_spv);
+    defer self.dev.destroyShaderModule(composite_frag, &self.vk_ctx.vkalloc);
+    self.pipelines.composite = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = .{ .vertex = composite_vert },
+        .frag_module = composite_frag,
+        .color_formats = &.{self.vk_ctx.swapchain_format},
+        .blend_attachments = &.{core.opaque_blend_attachment},
+        .layout = self.pipelines.layout,
+    });
+
     // Build the depth-only shadow pipeline now that the shadow image exists. Otherwise the first frame to
     // schedule a shadow tile pays the full pipeline compile, a visible hitch. A no-op once the version matches.
     _ = self.ensureShadowPipeline();
@@ -1267,14 +1310,11 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         self.recordTransparentPass(ctx, main_lists[2]);
     }
 
-    self.oit.recordCompositionPass(.{
-        .cmd_buffer = ctx.cmd_buffer,
-        .output_image = ctx.output_image,
-        .output_view = ctx.output_view,
-        .frame_idx = ctx.frame_idx,
-        .scatter_enabled = @intFromBool(!ctx.inside_transparent),
-        .scatter_light = OitCompositor.volumeScatterLight(ctx.sun[0..3].*),
-    });
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "oit_composition" });
+        defer gpu_zone.end();
+        self.recordComposition(ctx);
+    }
 
     // Shadow tiles fill the frame tail, overlapping the next frame's culls. The next frame samples them.
     if (self.shadow.frameTiles().len > 0 and self.ensureShadowPipeline()) {
@@ -1325,7 +1365,7 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
     self.scene.writeGlobals(ctx.frame_idx, .{
         .faces = gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset,
         .voxel = self.voxel_objects.globalsAddresses(ctx.frame_idx),
-        .debug_flags = .{ .meshlet_colors = ctx.debug_overlay.meshlet_colors },
+        .debug_flags = .{ .meshlet_colors = ctx.debug_overlay.meshlet_colors, .no_volume_scatter = ctx.inside_transparent },
         .materials = self.block_materials.deviceAddress(),
         .sky = ctx.sky_params,
         .water = ctx.water,
@@ -1454,7 +1494,7 @@ fn recordShadowTiles(self: *ChunkRenderer, ctx: *const PassContext) void {
 fn recordShadowDraw(self: *ChunkRenderer, ctx: *const PassContext, tile_slot: u32, phase: gpu.Phase, list: u32, clear: bool) void {
     self.shadow.recordTileRenderingBegin(ctx.cmd_buffer, tile_slot, clear);
     self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.shadow.?.pipeline);
-    self.pushFrameSet(ctx, .graphics, self.shadow.tile_pyramid, false);
+    self.pushFrameSet(ctx, .graphics, self.shadow.tile_pyramid, .none);
     self.recordDraw(ctx, shadowViewIndex(tile_slot), phase, list);
     self.dev.cmdEndRendering(ctx.cmd_buffer);
 }
@@ -1516,7 +1556,7 @@ fn recordOpaquePass(self: *ChunkRenderer, ctx: *const PassContext, phase: gpu.Ph
     self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.@"opaque");
     core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{ .back = true }, .{ .compare_op = .greater, .write = true });
     self.dev.cmdBindDescriptorSets(ctx.cmd_buffer, .graphics, self.pipelines.layout, texture_set, (&self.texture_manager.descriptor_set)[0..1], null);
-    self.pushFrameSet(ctx, .graphics, self.pyramid.main, false);
+    self.pushFrameSet(ctx, .graphics, self.pyramid.main, .none);
     self.recordDraw(ctx, gpu.main_view, phase, list);
 
     self.dev.cmdEndRendering(ctx.cmd_buffer);
@@ -1545,10 +1585,22 @@ fn recordTransparentPass(self: *ChunkRenderer, ctx: *const PassContext, list: u3
     core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, .{ .compare_op = .greater_or_equal, .write = false });
     self.dev.cmdBindDescriptorSets(ctx.cmd_buffer, .graphics, self.pipelines.layout, texture_set, (&self.texture_manager.descriptor_set)[0..1], null);
 
-    self.pushFrameSet(ctx, .graphics, self.pyramid.main, true);
+    self.pushFrameSet(ctx, .graphics, self.pyramid.main, .opaque_scene);
     self.recordDraw(ctx, gpu.main_view, .transparent, list);
 
     self.dev.cmdEndRendering(ctx.cmd_buffer);
+}
+
+/// Composes the opaque scene, the OIT targets, and the volume of the medium the camera sits in into the swapchain
+/// image, leaving it ready to present.
+fn recordComposition(self: *ChunkRenderer, ctx: *const PassContext) void {
+    self.oit.beginComposition(ctx.cmd_buffer, ctx.output_image, ctx.output_view);
+    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.composite);
+    core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, null);
+    self.pushFrameSet(ctx, .graphics, self.pyramid.main, .composite);
+    self.pushConstants(ctx, gpu.main_view, .transparent);
+    self.dev.cmdDraw(ctx.cmd_buffer, core.fullscreen_triangle_vertices, 1, 0, 0);
+    self.oit.endComposition(ctx.cmd_buffer, ctx.output_image);
 }
 
 fn testRetire(key: RenderBufferKey) Publication {

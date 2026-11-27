@@ -1113,6 +1113,22 @@ pub const WaterParams = extern struct {
     warp_phase: f32 = 0,
     _pad: u32 = 0,
     layers: [max_wave_layers]WaveLayer = @splat(.{}),
+    eye: EyeMedium = .{},
+};
+
+/// The medium in the camera's column (chunk_renderer/water.zig `eyeMedium`). Mirrors `EyeMedium` in meshlet.glsl.
+pub const EyeMedium = extern struct {
+    /// `BlockMaterials.materialIndex` of the medium the camera sits in, or `none` outside every medium.
+    material: u32 = none,
+    /// The material of the column's open surface nearest the camera, or `none` where the medium ends at a ceiling or
+    /// the column holds none.
+    surface_material: u32 = none,
+    /// How far above the camera that medium ends: the open surface, or the ceiling, negative when the camera is above
+    /// it. It dims the light reaching a camera inside.
+    height: f32 = 0,
+    _pad: u32 = 0,
+
+    pub const none = std.math.maxInt(u32);
 };
 
 pub const Globals = extern struct {
@@ -1139,7 +1155,9 @@ pub const Globals = extern struct {
     pub const DebugFlags = packed struct(u32) {
         /// The mesh stage tags every face with a hash of its meshlet, and the fragment stages paint that color.
         meshlet_colors: bool = false,
-        _: u31 = 0,
+        /// The volumes only absorb, scattering no light toward the camera (`RenderOptions.inside_transparent`).
+        no_volume_scatter: bool = false,
+        _: u30 = 0,
     };
 };
 
@@ -1277,8 +1295,9 @@ comptime {
         .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "eye_fraction", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 224, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 } } },
-        .{ WaterParams, 128, .{ .{ "eye_block", 0 }, .{ "time", 8 }, .{ "layer_count", 12 }, .{ "octave_gain", 16 }, .{ "warp_reach", 20 }, .{ "warp_phase", 24 }, .{ "_pad", 28 }, .{ "layers", 32 } } },
+        .{ Globals, 240, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 } } },
+        .{ WaterParams, 144, .{ .{ "eye_block", 0 }, .{ "time", 8 }, .{ "layer_count", 12 }, .{ "octave_gain", 16 }, .{ "warp_reach", 20 }, .{ "warp_phase", 24 }, .{ "_pad", 28 }, .{ "layers", 32 }, .{ "eye", 128 } } },
+        .{ EyeMedium, 16, .{ .{ "material", 0 }, .{ "surface_material", 4 }, .{ "height", 8 }, .{ "_pad", 12 } } },
         .{ WaveLayer, 32, .{ .{ "cell", 0 }, .{ "offset", 8 }, .{ "frequency", 16 }, .{ "strength", 20 }, .{ "_pad", 24 } } },
         .{ VoxelParams, 96, .{ .{ "model_to_grid", 0 }, .{ "first_triangle", 48 }, .{ "first_brick", 52 }, .{ "bricks", 56 }, .{ "palette_word", 68 }, .{ "palette_count", 72 }, .{ "work_first", 76 }, .{ "first_material", 80 }, .{ "first_bone", 84 }, .{ "_pad", 88 } } },
         .{ VoxelBrick, 32, .{ .{ "origin_scale", 0 }, .{ "object", 16 }, .{ "instance", 20 }, .{ "previous", 24 }, .{ "_pad", 28 } } },

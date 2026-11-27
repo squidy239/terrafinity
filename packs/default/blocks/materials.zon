@@ -20,13 +20,13 @@
         .volume_color = .{ 1.0, 1.0, 1.0 },
     },
     .water = .{
-        .density = 0.25,
+        .density = 0.1,
         .volume_color = .{ 0.12, 0.32, 0.26 },
         .reflectance = 0.02,
         .waves = 1.0,
         .surface_drop = 0.25,
-        .foam = 0.8,
         .caustics = 0.3,
+        .refraction_index = 1.33,
     },
     .leaves = .{
         .density = 0.0,

@@ -10,7 +10,7 @@ const gpu = @import("../gpu.zig");
 const textures = @import("textures.zig");
 
 /// One block's material, as materials.zon sets it and as the shaders read it. Mirrors `Material` in meshlet.glsl.
-const BlockMaterial = extern struct {
+pub const BlockMaterial = extern struct {
     density: f32 = 0.0,
     /// Reflectance looking straight at a transparent face (Schlick's F0; real water is 0.02), rising toward 1 at
     /// grazing angles. Above zero, the face's surface is only that Fresnel reflection of what the reflected ray meets on
@@ -24,12 +24,12 @@ const BlockMaterial = extern struct {
     surface_drop: f32 = 0.0,
     // align(16) matches GLSL std430 vec3 slots. Without it, every block's material reads garbage.
     volume_color: [3]f32 align(16) = .{ 1.0, 1.0, 1.0 },
-    /// How much foam gathers where the scene behind a transparent face lies close behind it: along walls, shores, and
-    /// anything poking through. Zero turns it off.
-    foam: f32 = 0.0,
     /// How strongly the waves on the block's top faces focus sunlight into caustics on whatever lies below them.
     /// Zero turns them off.
     caustics: f32 = 0.0,
+    /// The block's index of refraction relative to air (water is 1.33). Seen from inside the block, its surface bends
+    /// the view by it, and past the critical angle it mirrors the inside.
+    refraction_index: f32 = 1.0,
     _pad: [3]f32 = @splat(0),
 };
 
@@ -45,7 +45,7 @@ const BlockMaterialsZon = blk: {
 
 comptime {
     // GLSL std430 layout of the material array.
-    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "surface_drop") == 12 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "foam") == 28 and @offsetOf(BlockMaterial, "caustics") == 32);
+    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "surface_drop") == 12 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "caustics") == 28 and @offsetOf(BlockMaterial, "refraction_index") == 32);
 }
 
 /// GPU-side block material constants loaded from the selected resource pack, which shaders reach through
@@ -113,7 +113,17 @@ pub const BlockMaterials = struct {
     pub fn deviceAddress(self: *const BlockMaterials) u64 {
         return self.materials.deviceAddress(self.memory, self.dev);
     }
+
+    /// The materials as loaded, indexed by `materialIndex`. Empty before `load`.
+    pub fn hostMaterials(self: *const BlockMaterials) []const BlockMaterial {
+        return std.mem.bytesAsSlice(BlockMaterial, self.materials.host);
+    }
 };
+
+/// The index of `block`'s material, which is also its block texture's.
+pub fn materialIndex(block: World.Block) u32 {
+    return @intCast(std.enums.EnumIndexer(World.Block).indexOf(block));
+}
 
 test {
     std.testing.refAllDecls(@This());

@@ -125,7 +125,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     const options = self.snapshotOptions(io);
     try self.shadow.recreate(io, options.shadow);
 
-    self.oit = try .init(vk_ctx);
+    self.oit = .init(vk_ctx);
     errdefer self.oit.deinit();
 
     self.sky = try .init(vk_ctx, &self.memory);
@@ -254,7 +254,7 @@ fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, a
 
     try self.pyramid.recreate(io, extent);
 
-    try self.oit.recreate(extent, targets.color.view);
+    try self.oit.recreate(extent);
 
     std.log.info("VulkanRenderer.createRenderTargets: SUCCESS - Created render targets: color {any}, depth {any}, msaa {any}, accum {any}, reveal {any}\n", .{ targets.color.image, targets.depth.image, targets.msaa, self.oit.accum.image, self.oit.reveal.image });
     return msaa_samples;
@@ -295,6 +295,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     // first holds `retire_mutex` while the publish waits for it.
     self.chunk.publishPending(io);
     try self.chunk.restartDrain(io);
+    const medium = water.eyeMedium(&scene.camera_column, view_pos[1], self.chunk.block_materials.hostMaterials());
     // This frame's camera-relative positions start at `eye.position`, which the GPU reproduces exactly.
     const eye = self.chunk.rebase(io, view_pos);
 
@@ -344,6 +345,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
         .water = water.params(options.wind, .{
             .time_s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds)) / std.time.ns_per_s,
             .eye = eye,
+            .medium = medium,
         }),
         .output_image = frame_ctx.output_image,
         .output_view = frame_ctx.output_view,
