@@ -10,17 +10,18 @@ const gpu = @import("../gpu.zig");
 const utils = @import("../../../libs/utils.zig");
 const Block = @import("../../../world/Block.zig").Block;
 
-const visible_block_count = Block.visible_count;
+const visible_block_count = Block.textured_count;
 
 /// Every pack texture loads as unorm.
 const texture_format: vk.Format = .r8g8b8a8_unorm;
 
-/// Visible block names in Block declaration order (filtered by isVisible). The order is a contract for BlockMaterialsZon's materials.zon schema.
+/// Textured block names in Block declaration order (filtered by isTextured). The order is a contract for
+/// BlockMaterialsZon's materials.zon schema.
 pub const visible_block_names: [visible_block_count][]const u8 = blk: {
     var names: [visible_block_count][]const u8 = undefined;
     var count: usize = 0;
     for (@typeInfo(Block).@"enum".field_names) |name| {
-        if (!@field(Block, name).isVisible()) continue;
+        if (!@field(Block, name).isTextured()) continue;
         names[count] = name;
         count += 1;
     }
@@ -128,7 +129,7 @@ pub const TextureManager = struct {
             // Only `<block>.png` names a texture, so each block gets at most one file.
             if (dir_entry.kind != .file or !std.mem.endsWith(u8, dir_entry.name, ".png")) continue;
             const block_type = std.meta.stringToEnum(Block, dir_entry.name[0 .. dir_entry.name.len - ".png".len]) orelse continue;
-            if (!block_type.isVisible()) continue;
+            if (!block_type.isTextured()) continue;
 
             try entries.append(allocator, .{ .name = try allocator.dupe(u8, dir_entry.name), .block = block_type });
         }

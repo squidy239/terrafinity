@@ -103,7 +103,7 @@ struct Material {
     float density;
     float reflectance;
     float waves;
-    float surface_drop;
+    float pad3;
     vec3 volume_color;
     float caustics;
     float refraction_index;
@@ -344,6 +344,24 @@ struct HeaderInfo {
 };
 
 const uint header_colored_bit = 1u << 13u;
+
+// Mirrors meshlet.PaletteEntry: a block texture in bits 0..4, the coat flag in bit 5, then in sixteenths of a block how
+// far a fluid face's top edge sits below its block's top (6..10) and its bottom edge above its block's bottom (11..15).
+const uint palette_texture_mask = 31u;
+// How far a riser's film of pouring water stands in front of the wall, in blocks.
+const float coating_thickness = 0.125;
+
+bool paletteCoat(uint entry) {
+    return (entry & 32u) != 0u;
+}
+
+float paletteDrop(uint entry) {
+    return float((entry >> 6u) & 31u) / 16.0;
+}
+
+float paletteRise(uint entry) {
+    return float((entry >> 11u) & 31u) / 16.0;
+}
 
 HeaderInfo headerInfo(uint info) {
     return HeaderInfo(info & 7u, ((info >> 3u) & 31u) + 1u, ((info >> 8u) & 31u) + 1u, (info & header_colored_bit) != 0u);

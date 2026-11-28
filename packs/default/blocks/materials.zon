@@ -19,12 +19,11 @@
         .density = 0.0,
         .volume_color = .{ 1.0, 1.0, 1.0 },
     },
-    .water = .{
+    .water_16 = .{
         .density = 0.1,
         .volume_color = .{ 0.12, 0.32, 0.26 },
         .reflectance = 0.02,
         .waves = 1.0,
-        .surface_drop = 0.25,
         .caustics = 0.3,
         .refraction_index = 1.33,
     },

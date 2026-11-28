@@ -1,26 +1,32 @@
 const std = @import("std");
 
-/// Parses a zon file into `T` and ignores unknown fields. Results come from `allocator`.
-/// Scratch allocations come from `temp_allocator`.
-pub fn loadZon(comptime T: type, io: std.Io, file: std.Io.File, temp_allocator: std.mem.Allocator, allocator: std.mem.Allocator) !T {
+/// Parses a zon file into `T` and ignores unknown fields. Results, partial results and parse
+/// diagnostics live in `arena`, which the caller discards whole, also when the parse fails.
+/// Scratch allocations come from `gpa`.
+pub fn loadZon(comptime T: type, io: std.Io, file: std.Io.File, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator) !T {
     const stat = try file.stat(io);
     var buf: [1024]u8 = undefined;
     var reader = file.reader(io, &buf);
-    const source = try temp_allocator.allocSentinel(u8, stat.size, 0);
-    defer temp_allocator.free(source);
+    const source = try gpa.allocSentinel(u8, stat.size, 0);
+    defer gpa.free(source);
     try reader.interface.readSliceAll(source);
-    @setEvalBranchQuota(100000000);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    return std.zon.parse.fromSlice(T, .{
-        .gpa = temp_allocator,
-        .arena = allocator,
-        .source = source,
-        .diagnostics = &diagnostics,
-        .ignore_unknown_fields = true,
-    }) catch |err| {
+    return parseZon(T, gpa, arena, source, &diagnostics) catch |err| {
         if (err == error.ParseZon) diagnostics.log(@typeName(T));
         return err;
     };
+}
+
+/// `loadZon` for a source already in memory. `diagnostics` lives in `arena`.
+fn parseZon(comptime T: type, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics) !T {
+    @setEvalBranchQuota(100000000);
+    return std.zon.parse.fromSlice(T, .{
+        .gpa = gpa,
+        .arena = arena.allocator(),
+        .source = source,
+        .diagnostics = diagnostics,
+        .ignore_unknown_fields = true,
+    });
 }
 
 /// Serializes `value` as zon into `sub_path`, replacing the file under an exclusive lock.
@@ -74,6 +80,31 @@ pub fn joinEnums(comptime Tag: type, comptime enums: []const type) type {
         }
         break :blk @Enum(Tag, .exhaustive, &names, &values);
     };
+}
+
+const TestZon = struct {
+    mode: enum { fast, slow } = .fast,
+    name: []const u8 = "",
+};
+
+test "parseZon frees diagnostics of a failed parse with its arena" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    try std.testing.expectError(error.ParseZon, parseZon(TestZon, std.testing.allocator, &arena, ".{ .mode = .medium, .name = \"x\" }", &diagnostics));
+    try std.testing.expect(diagnostics.errors.len > 0);
+}
+
+fn parseZonAllocFree(gpa: std.mem.Allocator) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const parsed = try parseZon(TestZon, gpa, &arena, ".{ .mode = .slow, .name = \"x\" }", &diagnostics);
+    try std.testing.expectEqualStrings("x", parsed.name);
+}
+
+test "parseZon checkAllAllocationFailures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseZonAllocFree, .{});
 }
 
 test "refAllDecls" {

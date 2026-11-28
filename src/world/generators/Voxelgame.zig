@@ -113,9 +113,11 @@ pub const Generator = struct {
         const pos = chunk_pos.position;
         const chunk_offset: @Vector(3, f32) = @floatFromInt(pos * @as(@Vector(3, i32), @splat(ChunkSize)));
 
-        // If the entire chunk rests below world zero, it starts as water.
+        // Everything below world zero starts as sea, its top block just below zero.
         var has_terrain = pos[1] < 0;
-        @memset(&block_grid, @splat(@splat(if (has_terrain) .water else .air)));
+        for (&block_grid) |*plane| for (plane, 0..) |*row, y| {
+            row.* = @splat(Block.sea(@intCast(y), -1 - pos[1] * ChunkSize));
+        };
 
         const terrain_heights = self.getTerrainHeight(io, .{ pos[0], pos[2] }, chunk_pos.level) catch return error.Unrecoverable;
 

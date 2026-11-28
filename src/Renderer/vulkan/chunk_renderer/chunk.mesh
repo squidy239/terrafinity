@@ -49,15 +49,36 @@ void main() {
         face_min[face_axes.x] = float((face >> 10u) & 31u);
         face_size[face_axes.y] = float(((face >> 15u) & 31u) + 1u);
         face_size[face_axes.z] = float(((face >> 20u) & 31u) + 1u);
-        // A material's surface sits `surface_drop` below its block's top: a top face moves down whole, and a side face's
-        // top edge comes down to meet it. Every exposed face borders another block, and greedy merging runs a side face
-        // up to its column's top, so its top edge is the surface.
+        // A fluid level sits below its block's top (meshlet.PaletteEntry): a top face moves down whole, and a side
+        // face's top edge comes down to meet it. Every exposed face borders another block, and greedy merging runs a
+        // side face up to its column's top, so its top edge is the surface. A step wall's bottom edge also rises to the lower
+        // level beside it.
         if (!header.colored && direction != 3u) {
             uint palette_index = (face >> 25u) & 31u;
-            uint material = (words.words[data_word + palette_index / 2u] >> (16u * (palette_index & 1u))) & 0xFFFFu;
-            float drop = pc.globals.materials.items[material].surface_drop;
-            if (direction == 2u) face_min.y -= drop;
-            else face_size.y -= drop;
+            uint entry = words.words[data_word + palette_index / 2u] >> (16u * (palette_index & 1u));
+            float drop = paletteDrop(entry);
+            float rise = paletteRise(entry);
+            if (paletteCoat(entry)) {
+                // A riser's film is a sheet `coating_thickness` thick against its wall, from the water's surface to the
+                // block's top. Its `drop` bits name the face: 0 the front, which moves from the block's far side to
+                // the sheet's, else 1 plus the wall that a top or end squeezes against.
+                uint kind = (entry >> 6u) & 31u;
+                if (direction != 2u) {
+                    face_min.y += rise;
+                    face_size.y -= rise;
+                }
+                if (kind == 0u) face_min[face_axes.x] += directionPositive(direction) ? coating_thickness - 1.0 : 1.0 - coating_thickness;
+                else {
+                    uint wall = kind - 1u;
+                    uint axis = wall >> 1u;
+                    if (directionPositive(wall)) face_min[axis] += 1.0 - coating_thickness;
+                    face_size[axis] = coating_thickness;
+                }
+            } else if (direction == 2u) face_min.y -= drop;
+            else {
+                face_min.y += rise;
+                face_size.y -= drop + rise;
+            }
         }
         s_face_min[i] = face_min;
         s_face_size[i] = face_size;
@@ -97,7 +118,7 @@ void main() {
             uint palette_index = (s_faces[face_index] >> 25u) & 31u;
             // A colored meshlet's palette index picks a whole word: one RGBA8 color. The color view overrides it, and
             // its face then names texture 0, since a color's low half is no valid texture index.
-            uint block_material = header.colored ? 0u : (s_palette[palette_index / 2u] >> (16u * (palette_index & 1u))) & 0xFFFFu;
+            uint block_material = header.colored ? 0u : (s_palette[palette_index / 2u] >> (16u * (palette_index & 1u))) & palette_texture_mask;
             uint face_info = header.colored && debug_hash == 0u
                 ? packColoredFaceInfo(s_palette[palette_index], direction, scale_shift)
                 : packFaceInfo(block_material, direction, scale_shift, debug_hash);

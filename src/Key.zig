@@ -78,8 +78,10 @@ pub const Keymap = struct {
             else => return err,
         };
         defer file.close(io);
-        // A keymap holds no pointers, so parsing allocates nothing that outlives the call.
-        return utils.loadZon(Keymap, io, file, gpa, gpa);
+        // A keymap holds no pointers, so its value outlives the parse arena.
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        return utils.loadZon(Keymap, io, file, gpa, &arena);
     }
 
     /// Writes the keymap to `path`.

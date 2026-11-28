@@ -73,7 +73,7 @@ pub const InfiniteMengerGenerator = struct {
                     const pos: @Vector(3, i64) = .{ bx, by, blockCoord(chunk_start[2], block_step, z) };
                     block.* = if (!isMengerSolid(pos, fractal_scale))
                         // Voids below sea level hold water.
-                        if (by <= sea_level) .water else .air
+                        Block.sea(by, sea_level)
                     else if (by == max_height)
                         .grass
                     else if (!isMengerSolid(pos + @Vector(3, i64){ 0, 1, 0 }, fractal_scale))

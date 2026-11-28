@@ -5,7 +5,7 @@
 
 #include "meshlet.glsl"
 
-// The direction whose faces waves tilt and whose surfaces lower: +y.
+// The up face direction, whose surfaces lower and whose waves focus caustics: +y.
 const uint up_direction = 2u;
 // Must match core.zig's projection near (0.01), assumed by the reverse-Z near/depth linearization.
 const float near_plane = 0.01;
@@ -132,6 +132,18 @@ vec3 waveNormal(vec2 p, float footprint, float strength, out float variance) {
     // of only on its path. Real seas rarely tilt past about `max_wave_slope`, so the slope eases toward it.
     slope /= 1.0 + length(slope) / max_wave_slope;
     return normalize(vec3(-slope.x, 1.0, -slope.y));
+}
+
+// The outward normal of a waving face of direction `side` at `p` (world position from the camera's whole block): the
+// waves of `waveNormal` laid on the face's plane, so top and side faces all ripple.
+vec3 faceWaveNormal(uint side, vec3 p, float footprint, float strength, out float variance) {
+    uvec3 axes = directionAxes(side);
+    vec3 wave = waveNormal(vec2(p[axes.y], p[axes.z]), footprint, strength, variance);
+    vec3 normal;
+    normal[axes.x] = directionPositive(side) ? wave.y : -wave.y;
+    normal[axes.y] = wave.x;
+    normal[axes.z] = wave.z;
+    return normal;
 }
 
 vec2 waveSlope(vec2 p, float footprint, float strength) {

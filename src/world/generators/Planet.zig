@@ -137,7 +137,7 @@ pub const Generator = struct {
                 for (0..ChunkSize) |z| {
                     for (0..ChunkSize) |x| {
                         const diff = sampler.blockCenter(x, y, z) - planet.center;
-                        block_grid[x][y][z] = if (@reduce(.Add, diff * diff) <= planet.sea_sq) .water else .air;
+                        block_grid[x][y][z] = if (@reduce(.Add, diff * diff) <= planet.sea_sq) .water_16 else .air;
                     }
                 }
             }
@@ -257,7 +257,7 @@ pub const Generator = struct {
         const d2 = @reduce(.Add, diff * diff);
         if (d2 <= planet.stone_floor_sq) return .stone;
         // Outside the bump range no block can be solid, so only water or space remains.
-        if (d2 > planet.solid_ceiling_sq) return if (d2 <= planet.sea_sq) .water else .air;
+        if (d2 > planet.solid_ceiling_sq) return if (d2 <= planet.sea_sq) .water_16 else .air;
         const terrain_radius = planet.radius + surface_noise * planet.bump_amp;
         if (d2 <= terrain_radius * terrain_radius) {
             const stone_r = terrain_radius - stone_depth;
@@ -267,7 +267,7 @@ pub const Generator = struct {
             if (@abs(diff[1]) > terrain_radius * 0.8) return .snow;
             return .grass;
         }
-        return if (d2 <= planet.sea_sq) .water else .air;
+        return if (d2 <= planet.sea_sq) .water_16 else .air;
     }
 
     fn spaceBlock(self: *const Generator, center: @Vector(3, f32)) Block {
@@ -361,7 +361,7 @@ fn planetColumnTop(self: *const Generator, planet: Planet, x: f32, z: f32) ?stru
     // in `planetBlock`, and the host enforces player-box clearance itself.
     while (y >= bottom) : (y -= 1.0) {
         const block = Generator.planetBlock(.{ x, y, z }, planet, self.params.surface_noise.genNoise3D(x, y, z));
-        if (block == .water) wet = true;
+        if (block.isFluid()) wet = true;
         if (block.isSolid()) return .{ .top = y, .wet = wet };
     }
     return null;

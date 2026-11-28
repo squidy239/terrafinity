@@ -440,30 +440,12 @@ pub const DefaultGenerator = struct {
             }
         }
         generateCavesInterpolate(&block_grid, chunk_pos, chunk_scale_factor, &self.params);
-        if (chunk_pos.level == World.standard_level) try stampFineGrass(io, allocator, world, chunk_pos, &block_grid);
         if (Chunk.getUniform(&block_grid)) |block| {
             blocks.merge(.{ .uniform = block }, grid_buffer);
         } else blocks.merge(.{ .grid = &block_grid }, grid_buffer);
     }
 
-    /// Stamps air above grass/dirt with invisible fine_grass markers. The bottom row reads through the world so it also covers surfaces that straddle the chunk boundary.
-    fn stampFineGrass(io: std.Io, allocator: std.mem.Allocator, world: *World, chunk_pos: ChunkPos, block_grid: *[ChunkSize][ChunkSize][ChunkSize]Block) !void {
-        var reader = World.Reader{ .world = world };
-        defer reader.clear(io);
-        const base: World.BlockPos = chunk_pos.toLocalBlockPos();
-        for (block_grid, 0..) |*plane, x| {
-            for (plane, 0..) |*column, y| {
-                for (column, 0..) |*cell, z| {
-                    if (cell.* != .air) continue;
-                    const below = if (y > 0) block_grid[x][y - 1][z] else try reader.getBlock(io, allocator, .{ base[0] + @as(i64, @intCast(x)), base[1] - 1, base[2] + @as(i64, @intCast(z)) }, World.standard_level);
-                    if (below != .grass and below != .dirt) continue;
-                    cell.* = .fine_grass;
-                }
-            }
-        }
-    }
-
-    /// Grows alternating blades where level 0 stamped fine_grass. Every detail
+    /// Grows alternating blades in level-0 air over grass or dirt. Every detail
     /// level reads level 0 directly so all LODs align, and it reads each parent
     /// column once and fans it out.
     fn genDetailTest(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
@@ -529,16 +511,17 @@ pub const DefaultGenerator = struct {
         return grassSlopes(&heights, interp);
     }
 
-    /// Collects stamped level-0 block heights in one column, reading level 0 directly.
+    /// Collects the level-0 heights in one column where air sits on grass or dirt, reading level 0 directly.
     fn surfaceLayers(reader: *World.Reader, io: std.Io, allocator: std.mem.Allocator, block_x: i64, block_min_y: i64, block_max_y: i64, block_z: i64, layers: *[ChunkSize + 1]i64) !usize {
         var layer_count: usize = 0;
+        var below = try reader.getBlock(io, allocator, .{ block_x, block_min_y - 1, block_z }, World.standard_level);
         var block_y = block_min_y;
         while (block_y <= block_max_y) : (block_y += 1) {
             const current = try reader.getBlock(io, allocator, .{ block_x, block_y, block_z }, World.standard_level);
-            if (current == .fine_grass) {
-                layers[layer_count] = block_y;
-                layer_count += 1;
-            }
+            defer below = current;
+            if (current != .air or (below != .grass and below != .dirt)) continue;
+            layers[layer_count] = block_y;
+            layer_count += 1;
         }
         return layer_count;
     }
@@ -782,11 +765,11 @@ pub const DefaultGenerator = struct {
                     continue;
                 }
                 if (!@reduce(.Or, below_or)) {
-                    row.* = @splat(if (bh <= sea_level) Block.water else Block.air);
+                    row.* = @splat(Block.sea(bh, sea_level));
                     continue;
                 }
 
-                const base_tag: TagV = @splat(@backingInt(if (bh <= sea_level) Block.water else Block.air));
+                const base_tag: TagV = @splat(@backingInt(Block.sea(bh, sea_level)));
                 const land_tag: TagV = @splat(@backingInt(if (bh <= sea_level) Block.sand else Block.dirt));
                 const stone_tag: TagV = @splat(@backingInt(Block.stone));
                 row.* = @bitCast(@select(Block.Tag, below_or, @select(Block.Tag, below_depth, stone_tag, land_tag), base_tag));

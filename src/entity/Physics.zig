@@ -269,9 +269,16 @@ pub const Mover = struct {
         var sums: Block.FluidProperties = Medium.zeroed();
         var cells = self.overlappingCells(pos);
         while (cells.next()) |block_pos| {
-            const overlap = self.blockOverlap(block_pos, pos) orelse continue;
+            var overlap = self.blockOverlap(block_pos, pos) orelse continue;
             const block = try reader.getBlock(io, allocator, block_pos, World.standard_level);
             const props = block.fluidProperties() orelse continue;
+            // A partial fluid level fills only the bottom of its cell.
+            if (block.fluidLevel()) |level| if (level < Block.max_fluid_level) {
+                const bottom = @as(f64, @floatFromInt(block_pos[1])) - 0.5;
+                const top = bottom + @as(f64, @floatFromInt(level)) / Block.max_fluid_level;
+                overlap[1] = @min(self.highCorner(pos)[1], top) - @max(self.lowCorner(pos)[1], bottom);
+                if (overlap[1] <= 0) continue;
+            };
             const volume = @reduce(.Mul, overlap);
             fluid_volume += volume;
             inline for (field_names) |name| @field(sums, name) += @field(props, name) * volume;
@@ -534,7 +541,7 @@ test "Mover medium measures fluid and leaf overlap" {
     defer world.deinit(io, allocator);
 
     // Water below the chunk boundary, a leaf band in the y = 0 chunk's lowest layers.
-    setTestSource(&world, BandSource(.water, .leaves, 4).getBlocks);
+    setTestSource(&world, BandSource(.water_16, .leaves, 4).getBlocks);
 
     const mover = testMover(1, 2);
     var reader = World.Reader{ .world = &world };

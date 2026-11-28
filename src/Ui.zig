@@ -511,6 +511,7 @@ fn debugInfo(self: *Ui) void {
         \\grids cached: {d}
         \\entities cached: {d}
         \\chunk hit ratio: {d:.2}
+        \\fluid chunks queued: {d}
         \\meshlet colors: {s}
     ,
         .{
@@ -537,6 +538,7 @@ fn debugInfo(self: *Ui) void {
             self.game.world.grids.count(),
             self.game.entity_registry.count(),
             chunk_hit_ratio,
+            self.game.debug_menu.fluid_chunks,
             if (self.game.debug_overlay.meshlet_colors) "on" else "off",
         },
     ) catch unreachable;
@@ -573,7 +575,7 @@ const SettingsGroup = enum {
 
     fn title(group: SettingsGroup) []const u8 {
         return switch (group) {
-            .wind => "Wind and Waves",
+            .wind => "Air and Water",
             inline else => |tag| comptime itemName(@tagName(tag)),
         };
     }
@@ -1188,6 +1190,13 @@ fn drawStreamingSettings(options: *Game.Options) void {
         .{ "Mesh Unload Interval (ms)", "mesh_unload_frequency_ms", 1, null },
         .{ "Autosave Interval (ms)", "save_frequency_ms", 1, null },
     });
+
+    settingsSubheading("Water Flow", settingsId("streaming.water_flow"));
+    settingsNumbers(options, settings_root_id, "streaming.", .{
+        .{ "Water Updates Per Second (Hz, 0 pauses)", "water_update_hz", 0, null },
+        .{ "Water Levels Moved Per Update", "water_max_levels_moved", Game.Options.water_levels_moved_range.min, Game.Options.water_levels_moved_range.max },
+    });
+    settingsToggles(options, settings_root_id, "streaming.", .{.{ "Infinite Fluid", "infinite_fluid" }});
 }
 
 fn drawRenderingSettings(io: std.Io, allocator: std.mem.Allocator, render_options: *RenderOptions, pack_entry: *?[256]u8) void {
@@ -1395,7 +1404,7 @@ fn itemTooltip(slot: *const dvui.WidgetData, item_type: Item.ItemType) void {
 }
 
 /// Name shown for an item or settings group tag. Each snake_case or PascalCase word starts
-/// uppercase, and a space goes between words ("fine_grass" -> "Fine Grass", "PlaceRod" -> "Place Rod").
+/// uppercase, and a space goes between words ("water_source" -> "Water Source", "PlaceRod" -> "Place Rod").
 fn itemName(comptime tag: []const u8) []const u8 {
     var name: []const u8 = "";
     for (tag, 0..) |character, i| {
@@ -1409,7 +1418,7 @@ fn itemName(comptime tag: []const u8) []const u8 {
 
 test itemName {
     try std.testing.expectEqualStrings("Place Rod", comptime itemName("PlaceRod"));
-    try std.testing.expectEqualStrings("Fine Grass", comptime itemName("fine_grass"));
+    try std.testing.expectEqualStrings("Water Source", comptime itemName("water_source"));
 }
 
 /// Picks up `slot` when the cursor holds nothing, otherwise moves the held item onto it.

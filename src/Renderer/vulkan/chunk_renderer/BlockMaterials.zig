@@ -19,9 +19,7 @@ pub const BlockMaterial = extern struct {
     reflectance: f32 = 0.0,
     /// How strongly the frame's wind waves tilt the block's top faces, from 0 (flat) up.
     waves: f32 = 0.0,
-    /// How far below the top of its block the block's top surface sits, in blocks: exposed top faces move down by it
-    /// and exposed side faces end there.
-    surface_drop: f32 = 0.0,
+    _pad_waves: f32 = 0,
     // align(16) matches GLSL std430 vec3 slots. Without it, every block's material reads garbage.
     volume_color: [3]f32 align(16) = .{ 1.0, 1.0, 1.0 },
     /// How strongly the waves on the block's top faces focus sunlight into caustics on whatever lies below them.
@@ -34,7 +32,7 @@ pub const BlockMaterial = extern struct {
 };
 
 const BlockMaterialsZon = blk: {
-    const vis_count = World.Block.visible_count;
+    const vis_count = World.Block.textured_count;
     const names = textures.visible_block_names;
     const types: [vis_count]type = @splat(BlockMaterial);
     const default_mat: BlockMaterial = .{};
@@ -45,7 +43,7 @@ const BlockMaterialsZon = blk: {
 
 comptime {
     // GLSL std430 layout of the material array.
-    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "surface_drop") == 12 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "caustics") == 28 and @offsetOf(BlockMaterial, "refraction_index") == 32);
+    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "caustics") == 28 and @offsetOf(BlockMaterial, "refraction_index") == 32);
 }
 
 /// GPU-side block material constants loaded from the selected resource pack, which shaders reach through
@@ -87,10 +85,10 @@ pub const BlockMaterials = struct {
         if (zon_file) |f| {
             var temp_arena = std.heap.ArenaAllocator.init(allocator);
             defer temp_arena.deinit();
-            const parsed = try utils.loadZon(BlockMaterialsZon, io, f, temp_arena.allocator(), allocator);
+            const parsed = try utils.loadZon(BlockMaterialsZon, io, f, allocator, &temp_arena);
 
             inline for (@typeInfo(World.Block).@"enum".field_names) |name| {
-                if (!@field(World.Block, name).isVisible()) continue;
+                if (!@field(World.Block, name).isTextured()) continue;
                 slice[indexer.indexOf(@field(World.Block, name))] = @field(parsed, name);
             }
         } else {
@@ -120,9 +118,9 @@ pub const BlockMaterials = struct {
     }
 };
 
-/// The index of `block`'s material, which is also its block texture's.
+/// The index of `block`'s material, which is also its block texture's. Finite fluid levels share their source's.
 pub fn materialIndex(block: World.Block) u32 {
-    return @intCast(std.enums.EnumIndexer(World.Block).indexOf(block));
+    return @intCast(std.enums.EnumIndexer(World.Block).indexOf(block.base()));
 }
 
 test {

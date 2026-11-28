@@ -1100,7 +1100,7 @@ pub const WaveLayer = extern struct {
 
 /// This frame's water shading inputs (chunk_renderer/water.zig). Mirrors `WaterParams` in meshlet.glsl.
 pub const WaterParams = extern struct {
-    /// The camera's whole block along world x and z, so the warp and foam patterns stay world-anchored.
+    /// The camera's whole block along world x and z, so the warp pattern stays world-anchored.
     eye_block: [2]i32 = @splat(0),
     /// Seconds, wrapped so f32 keeps its precision.
     time: f32 = 0,

@@ -147,11 +147,20 @@ pub const ChunkSource = struct {
     ) void,
 };
 
+/// Who wrote the blocks an edit callback reports, so a system that seeds itself from edits can skip its own writes.
+pub const EditSource = enum {
+    /// Something outside the editor's caller: a player, a generator, or another system.
+    external,
+    /// The editor's own caller, which already knows the blocks it wrote.
+    own,
+};
+
 pub const EditCallback = struct {
     function: *const fn (
         io: std.Io,
         allocator: std.mem.Allocator,
         chunk_pos: ChunkPos,
+        source: EditSource,
         args: *anyopaque,
     ) error{ Canceled, OnEditFailed }!void,
     on_neighbor_face_change: bool,
@@ -385,6 +394,8 @@ pub const Editor = struct {
     world: *World,
     temp_allocator: std.mem.Allocator,
     propagate_changes: bool = true,
+    /// The `EditSource` the flush reports to the edit callback.
+    source: EditSource = .external,
 
     last_chunk_cache: ?struct {
         chunk_pos: ChunkPos,
@@ -520,9 +531,9 @@ pub const Editor = struct {
             defer callbacks.end();
             if (self.world.edit_callback) |callback| {
                 var it = self.edit_buffer.keyIterator();
-                while (it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, &err_store });
+                while (it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, self.source, &err_store });
                 var neighbor_it = remesh_neighbors.keyIterator();
-                while (neighbor_it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, &err_store });
+                while (neighbor_it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, self.source, &err_store });
             }
             try awaitTasks(&group, io, &err_store);
         }
@@ -626,9 +637,10 @@ pub const Editor = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         chunk_pos: ChunkPos,
+        source: EditSource,
         err_store: *ErrorStore,
     ) std.Io.Cancelable!void {
-        callback.function(io, allocator, chunk_pos, callback.context) catch |err| return storeTaskError(err_store, err);
+        callback.function(io, allocator, chunk_pos, source, callback.context) catch |err| return storeTaskError(err_store, err);
     }
 
     fn editChunk(
@@ -717,7 +729,9 @@ pub const Editor = struct {
     }
 };
 
-fn fetchChunk(self: *World, io: std.Io, chunk_pos: ChunkPos) !?*Chunk {
+/// The cached chunk at `chunk_pos` with a reference added for the caller to release, or null when it is not cached.
+/// Never loads or generates.
+pub fn fetchChunk(self: *World, io: std.Io, chunk_pos: ChunkPos) !?*Chunk {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 

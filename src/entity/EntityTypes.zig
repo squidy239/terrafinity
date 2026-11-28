@@ -171,6 +171,8 @@ pub const Player = struct {
     const jump_cut_factor: f64 = 0.5;
     /// Caps the fly speed at 2^31 blocks per second.
     const max_fly_speed_log2: f32 = 31;
+    /// Keeps the fly speed above 1/256 block per second.
+    const min_fly_speed_log2: f32 = -8;
     /// Caps the rise one step climbs, so a tall wall does not read as a step.
     const max_step_height: f64 = 4.0;
 
@@ -229,8 +231,15 @@ pub const Player = struct {
         if (actions.contains(.hotbar_down)) self.selectSlot((row + 1) % hotbar_height, col);
     }
 
+    /// Changes the fly speed by `steps` doublings, within its range. Clamping the stored value, not only its use, keeps
+    /// scrolling back from the cap working at once instead of first undoing every step scrolled past it.
+    pub fn changeFlySpeed(self: *@This(), steps: f32) void {
+        self.fly_speed_log2 = std.math.clamp(self.fly_speed_log2 + steps, min_fly_speed_log2, max_fly_speed_log2);
+    }
+
     /// Sets the velocity straight from the wish, so fly input is frame-independent.
     pub fn fly(self: *@This(), wish: Vec3d) void {
+        // A player saved before the stored value was clamped can still hold one past the cap.
         const speed: f64 = @exp2(@min(self.fly_speed_log2, max_fly_speed_log2));
         self.body.velocity = wish * @as(Vec3d, @splat(speed));
         self.faceDirection(.{ wish[0], wish[2] });

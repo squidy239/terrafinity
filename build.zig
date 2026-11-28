@@ -103,7 +103,7 @@ pub fn build(b: *std.Build) void {
     const default_textures = comptime blk: {
         var textures: []const [:0]const u8 = &.{};
         for (@typeInfo(Block).@"enum".field_names) |field_name| {
-            if (!@field(Block, field_name).isVisible()) continue;
+            if (!@field(Block, field_name).isTextured()) continue;
             textures = textures ++ .{@embedFile("packs/default/blocks/" ++ field_name ++ ".png")};
         }
         break :blk textures;

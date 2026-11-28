@@ -68,7 +68,7 @@ pub const FractalTerrainGenerator = struct {
         if (y > self.params.terrainmax) return .air;
         if (y < self.params.terrainmin) return .stone;
         // Gaps at or below sea level hold water.
-        if (!isSolid(pos, cell_size)) return if (y <= self.params.SeaLevel) .water else .air;
+        if (!isSolid(pos, cell_size)) return .sea(y, self.params.SeaLevel);
         if (y < self.params.SeaLevel) return .stone;
         return if (isSolid(pos + @Vector(3, i64){ 0, block_scale, 0 }, cell_size)) .dirt else .grass;
     }

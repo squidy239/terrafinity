@@ -64,10 +64,10 @@ const CellMasks = struct {
     same_y_by_z: Slab,
 };
 
-/// A merged quad before packing. The material resolves to a palette index later.
+/// A merged quad before packing. The entry resolves to a palette index later.
 const FaceRecord = struct {
     face: meshlet.Face,
-    material: Block.Tag,
+    entry: meshlet.PaletteEntry,
 };
 
 /// Meshes the chunk into `output`, which must be empty. On error, `output` stays empty.
@@ -88,10 +88,11 @@ pub fn mesh(allocator: std.mem.Allocator, encoding: Chunk.Encoding, noalias neig
 }
 
 /// Builds the exposure planes of a grid chunk, merges each layer, and packs both passes.
-fn meshGrid(allocator: std.mem.Allocator, grid: *const BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, output: *Output) !void {
+fn meshGrid(allocator: std.mem.Allocator, grid: *align(Chunk.Encoding.GridAlignment) BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, output: *Output) !void {
     var records: std.ArrayList(FaceRecord) = .empty;
     defer records.deinit(allocator);
     const cells = std.mem.bytesAsValue(Grid, std.mem.asBytes(grid));
+    const has_fluid = Chunk.Encoding.containsFluid(.{ .grid = grid });
     var masks: CellMasks = undefined;
     computeCellMasks(cells, neighbor_faces, &masks);
     var exposure: Exposure = undefined;
@@ -105,6 +106,10 @@ fn meshGrid(allocator: std.mem.Allocator, grid: *const BlockGrid, neighbor_faces
         inline for (directions, exposure.planes.getPtr(pass), &record_ends) |direction, *layers, *record_end| {
             for (layers, 0..) |*rows, layer| {
                 mergeLayer(GridLayer(direction){ .cells = cells, .masks = &masks, .layer = layer }, @intCast(layer), rows, &records);
+            }
+            if (pass == .transparent and has_fluid) {
+                try appendStepFaces(allocator, direction, .{ .grid = grid }, neighbor_faces, &records, exposure.cell_counts.get(pass));
+                try appendCoatingFaces(allocator, direction, grid, neighbor_faces, &records, exposure.cell_counts.get(pass));
             }
             record_end.* = records.items.len;
         }
@@ -127,10 +132,11 @@ fn meshUniform(allocator: std.mem.Allocator, block: Block, neighbor_faces: *cons
     }
     try records.ensureUnusedCapacity(allocator, cell_count);
     var record_ends: [meshlet.direction_count]usize = undefined;
-    for (directions, &boundaries, &record_ends) |direction, *rows, *record_end| {
+    inline for (directions, &boundaries, &record_ends) |direction, *rows, *record_end| {
         // Plus directions sit at even values.
         const layer: Coord = if (@backingInt(direction) % 2 == 0) ChunkSize - 1 else 0;
         mergeLayer(UniformLayer{ .material = material }, layer, rows, &records);
+        if (block.isFluid()) try appendStepFaces(allocator, direction, .{ .uniform = block }, neighbor_faces, &records, cell_count);
         record_end.* = records.items.len;
     }
     const pass: Pass = if (block.isTransparent()) .transparent else .@"opaque";
@@ -146,15 +152,11 @@ inline fn getNeighborVec(comptime direction: Direction, neighbor_faces: *const [
 }
 
 /// Bit set where `center` differs from `neighbor` and `neighbor` is transparent, so the face between them may show.
+/// Levels of one fluid count as one block, so no face shows between them; `appendStepFaces` fills their steps.
 inline fn openMask(center: @Vector(ChunkSize, Block.Tag), neighbor: @Vector(ChunkSize, Block.Tag)) Row {
-    const differs: Row = @bitCast(center != neighbor);
+    const differs: Row = @bitCast(Block.baseVector(ChunkSize, center) != Block.baseVector(ChunkSize, neighbor));
     const see_through: Row = @bitCast(Block.isTransparentVector(ChunkSize, neighbor));
     return differs & see_through;
-}
-
-/// Lane 0 set when `tag` is transparent.
-inline fn transparentBit(tag: Block.Tag) Row {
-    return @intFromBool(tag < Block.transparent_end);
 }
 
 /// The row of cells at (x, y) as a vector.
@@ -185,19 +187,16 @@ fn computeCellMasks(cells: *const Grid, noalias neighbor_faces: *const [6]Chunk.
 /// The opaque and transparent exposure of the visible row at (x, y), per direction.
 inline fn exposedRow(cells: *const Grid, noalias neighbor_faces: *const [6]Chunk.Encoding.Face, noalias masks: *const CellMasks, x: usize, y: usize) ExposedMasks {
     const transparent = masks.transparent[x][y];
-    const same_z = masks.same_z[x][y];
     const center = cellRow(cells, x, y);
     const zplus_neighbors: [ChunkSize]Block.Tag = getNeighborVec(.zplus, neighbor_faces, x, undefined);
     const zminus_neighbors: [ChunkSize]Block.Tag = getNeighborVec(.zminus, neighbor_faces, x, undefined);
-    const zplus_neighbor = zplus_neighbors[y];
-    const zminus_neighbor = zminus_neighbors[y];
     const open: [meshlet.direction_count]Row = .{
-        if (x == ChunkSize - 1) openMask(center, getNeighborVec(.xplus, neighbor_faces, x, y)) else ~masks.same_x[x][y] & masks.transparent[x + 1][y],
-        if (x == 0) openMask(center, getNeighborVec(.xminus, neighbor_faces, x, y)) else ~masks.same_x[x - 1][y] & masks.transparent[x - 1][y],
-        if (y == ChunkSize - 1) openMask(center, getNeighborVec(.yplus, neighbor_faces, x, y)) else ~masks.same_y[x][y] & masks.transparent[x][y + 1],
-        if (y == 0) openMask(center, getNeighborVec(.yminus, neighbor_faces, x, y)) else ~masks.same_y[x][y - 1] & masks.transparent[x][y - 1],
-        ~same_z & (transparent >> 1 | transparentBit(zplus_neighbor) << (ChunkSize - 1)),
-        ~(same_z << 1 | @intFromBool(center[0] == zminus_neighbor)) & (transparent << 1 | transparentBit(zminus_neighbor)),
+        openMask(center, if (x == ChunkSize - 1) getNeighborVec(.xplus, neighbor_faces, x, y) else cellRow(cells, x + 1, y)),
+        openMask(center, if (x == 0) getNeighborVec(.xminus, neighbor_faces, x, y) else cellRow(cells, x - 1, y)),
+        openMask(center, if (y == ChunkSize - 1) getNeighborVec(.yplus, neighbor_faces, x, y) else cellRow(cells, x, y + 1)),
+        openMask(center, if (y == 0) getNeighborVec(.yminus, neighbor_faces, x, y) else cellRow(cells, x, y - 1)),
+        openMask(center, std.simd.shiftElementsLeft(center, 1, zplus_neighbors[y])),
+        openMask(center, std.simd.shiftElementsRight(center, 1, zminus_neighbors[y])),
     };
     const visible = masks.visible[x][y];
     var exposed: ExposedMasks = undefined;
@@ -339,7 +338,7 @@ fn mergeLayer(reader: anytype, layer: Coord, noalias rows: *[ChunkSize]Row, noal
             while (u_end < ChunkSize and rows[u_end] & run == run and reader.sameU(u_end - 1) & run == run) u_end += 1;
             for (rows[u..u_end]) |*row| row.* &= ~run;
 
-            records.appendAssumeCapacity(.{ .material = reader.materialAt(u, v_start), .face = .{
+            records.appendAssumeCapacity(.{ .entry = paletteEntry(@fromBackingInt(reader.materialAt(u, v_start)), 0), .face = .{
                 .u = @intCast(u),
                 .v = @intCast(v_start),
                 .layer = layer,
@@ -385,12 +384,13 @@ fn appendMeshlet(comptime direction: Direction, chunk: []const FaceRecord, words
     std.debug.assert(chunk.len > 0 and chunk.len <= meshlet.max_faces);
     var low: @Vector(3, Coord) = @splat(ChunkSize - 1);
     var high: @Vector(3, Coord) = @splat(0);
-    var palette: [meshlet.max_faces]Block.Tag = undefined;
+    var palette: [meshlet.max_faces]u16 = undefined;
     var palette_count: usize = 0;
     var faces: [meshlet.max_faces]meshlet.Face = undefined;
     for (chunk, faces[0..chunk.len]) |record, *face| {
-        const index = std.mem.findScalar(Block.Tag, palette[0..palette_count], record.material) orelse blk: {
-            palette[palette_count] = record.material;
+        const entry: u16 = @bitCast(record.entry);
+        const index = std.mem.findScalar(u16, palette[0..palette_count], entry) orelse blk: {
+            palette[palette_count] = entry;
             palette_count += 1;
             break :blk palette_count - 1;
         };
@@ -403,8 +403,8 @@ fn appendMeshlet(comptime direction: Direction, chunk: []const FaceRecord, words
     const data_word: u32 = @intCast(words.items.len);
     var palette_index: usize = 0;
     while (palette_index < palette_count) : (palette_index += 2) {
-        const low_word: u32 = @intCast(block_indexer.indexOf(@fromBackingInt(palette[palette_index])));
-        const high_word: u32 = if (palette_index + 1 < palette_count) @intCast(block_indexer.indexOf(@fromBackingInt(palette[palette_index + 1]))) else 0;
+        const low_word: u32 = palette[palette_index];
+        const high_word: u32 = if (palette_index + 1 < palette_count) palette[palette_index + 1] else 0;
         words.appendAssumeCapacity(low_word | high_word << 16);
     }
     words.appendSliceAssumeCapacity(std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(faces[0..chunk.len])));
@@ -420,8 +420,116 @@ fn appendMeshlet(comptime direction: Direction, chunk: []const FaceRecord, words
     };
 }
 
+/// `block`'s palette entry: its texture and material, which every fluid level shares with its source, how far a fluid
+/// level's surface sits below the block top, and `rise`, where a step wall's bottom edge starts.
+fn paletteEntry(block: Block, rise: u5) meshlet.PaletteEntry {
+    const level = block.fluidLevel() orelse Block.max_fluid_level;
+    return .{ .texture = @intCast(block_indexer.indexOf(block.base())), .drop = @intCast(Block.max_fluid_level - level), .rise = rise };
+}
+
+/// The block at chunk-local `position`, which may lie one block outside the chunk on at most one axis, where its
+/// neighbor face holds it; null past an edge or corner, where no face reaches.
+fn blockNear(grid: *const BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, position: @Vector(3, i32)) ?Block {
+    const outside = (position < @as(@Vector(3, i32), @splat(0))) != (position >= @as(@Vector(3, i32), @splat(ChunkSize)));
+    const out_count = std.simd.countTrues(outside);
+    if (out_count == 0) return grid[@intCast(position[0])][@intCast(position[1])][@intCast(position[2])];
+    if (out_count > 1) return null;
+    const axis = std.simd.firstTrue(outside).?;
+    const coords: [3]i32 = position;
+    const direction: Direction = @fromBackingInt(@as(u3, axis) * 2 + @intFromBool(coords[axis] < 0));
+    var inside: [3]usize = undefined;
+    for (&inside, coords) |*coord, value| coord.* = @intCast(std.math.clamp(value, 0, ChunkSize - 1));
+    return neighborBlock(.{ .grid = @alignCast(@constCast(grid)) }, neighbor_faces, inside, direction);
+}
+
+const side_walls = [4]Direction{ .xplus, .xminus, .zplus, .zminus };
+
+/// Whether the fluid cell at `position` carries the film of water pouring down the riser toward `wall`: the cell is a
+/// partial level with air above it, the riser is solid, and the same fluid lies on top of the riser, which is exactly
+/// where `FluidSim` pours over an edge into the lower block. A full cell's water already covers its riser. Cells whose
+/// neighbors no face reaches read as having no film.
+fn hasFilm(grid: *const BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, position: @Vector(3, i32), wall: Direction) bool {
+    const up: @Vector(3, i32) = .{ 0, 1, 0 };
+    const cell = blockNear(grid, neighbor_faces, position) orelse return false;
+    const level = cell.fluidLevel() orelse return false;
+    if (level == Block.max_fluid_level or blockNear(grid, neighbor_faces, position + up) != .air) return false;
+    const toward: @Vector(3, i32) = wall.direction();
+    const riser = blockNear(grid, neighbor_faces, position + toward) orelse return false;
+    if (riser == .null or !riser.isSolid()) return false;
+    const poured = blockNear(grid, neighbor_faces, position + toward + up) orelse return false;
+    return poured.isSameFluid(cell);
+}
+
+/// Appends the faces of every riser film (`hasFilm`) that face `direction`, as a thin closed sheet of water from the
+/// cell's own surface up to its top, where the water above begins (`meshlet.PaletteEntry.coat`): its front, facing
+/// away from the riser; its top; and its ends, where the next cell along the riser has no film of its own.
+/// `records` keeps `reserve` free slots afterwards, which the later directions' `mergeLayer` calls fill.
+fn appendCoatingFaces(allocator: std.mem.Allocator, comptime direction: Direction, grid: *const BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, records: *std.ArrayList(FaceRecord), reserve: usize) !void {
+    if (direction == .yminus) return;
+    const axes = comptime meshlet.axes(direction);
+    const facing: @Vector(3, i32) = direction.direction();
+    for (grid, 0..) |*plane, x| for (plane, 0..) |*row, y| for (row, 0..) |cell, z| {
+        const level = cell.fluidLevel() orelse continue;
+        if (level == Block.max_fluid_level) continue;
+        const position: @Vector(3, i32) = @intCast(@Vector(3, usize){ x, y, z });
+        inline for (side_walls) |wall| {
+            // Opposite directions differ in their lowest bit.
+            const front = comptime @backingInt(wall) == @backingInt(direction) ^ 1;
+            const across = comptime meshlet.axes(wall).normal == axes.normal;
+            // A top or an end is squeezed against its wall; the front shows unless the riser hides it.
+            const shows = if (front) true else if (across) false else direction == .yplus or
+                !hasFilm(grid, neighbor_faces, position + facing, wall) and !(blockNear(grid, neighbor_faces, position + facing) orelse Block.stone).isSolid();
+            if (shows and hasFilm(grid, neighbor_faces, position, wall)) {
+                var entry = paletteEntry(cell, if (direction == .yplus) 0 else @intCast(level));
+                entry.coat = true;
+                // The film reaches its block's top, where the water above begins, so `drop` instead says what this
+                // face is: 0 the front, else 1 plus the wall the top or end lies against.
+                entry.drop = if (front) 0 else @as(u5, @backingInt(wall)) + 1;
+                const coords: [3]usize = .{ x, y, z };
+                try records.ensureUnusedCapacity(allocator, reserve + 1);
+                records.appendAssumeCapacity(.{ .entry = entry, .face = .{
+                    .u = @intCast(coords[axes.u]),
+                    .v = @intCast(coords[axes.v]),
+                    .layer = @intCast(coords[axes.normal]),
+                    .u_extent_minus_one = 0,
+                    .v_extent_minus_one = 0,
+                    .palette_index = 0,
+                } });
+            }
+        }
+    };
+}
+
+/// Appends a one-cell wall at every fluid cell of `encoding` whose `direction` neighbor is a lower level of the same
+/// fluid, from that level up to its own. Faces between levels of one fluid never show, so only this wall fills the step,
+/// and only the higher cell's chunk emits it, even across a border.
+/// `records` keeps `reserve` free slots afterwards, which the later directions' `mergeLayer` calls fill.
+fn appendStepFaces(allocator: std.mem.Allocator, comptime direction: Direction, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face, records: *std.ArrayList(FaceRecord), reserve: usize) !void {
+    if (direction == .yplus or direction == .yminus) return;
+    // Inside a uniform chunk every neighbor is the same block, so only a face that differs can hold a step.
+    if (encoding == .uniform and neighbor_faces[@backingInt(direction)] == .uniform and neighbor_faces[@backingInt(direction)].uniform == encoding.uniform) return;
+    const axes = meshlet.axes(direction);
+    for (0..ChunkSize) |x| for (0..ChunkSize) |y| for (0..ChunkSize) |z| {
+        const position: [3]usize = .{ x, y, z };
+        const level = cellAt(encoding, position).fluidLevel() orelse continue;
+        const neighbor = neighborBlock(encoding, neighbor_faces, position, direction);
+        if (!neighbor.isSameFluid(cellAt(encoding, position))) continue;
+        const lower = neighbor.fluidLevel().?;
+        if (lower >= level) continue;
+        try records.ensureUnusedCapacity(allocator, reserve + 1);
+        records.appendAssumeCapacity(.{ .entry = paletteEntry(cellAt(encoding, position), @intCast(lower)), .face = .{
+            .u = @intCast(position[axes.u]),
+            .v = @intCast(position[axes.v]),
+            .layer = @intCast(position[axes.normal]),
+            .u_extent_minus_one = 0,
+            .v_extent_minus_one = 0,
+            .palette_index = 0,
+        } });
+    };
+}
+
 fn meshOne(one: Block, two: Block) ?Pass {
-    if (one == two or !one.isVisible() or !two.isTransparent()) return null;
+    if (one.base() == two.base() or !one.isVisible() or !two.isTransparent()) return null;
     return if (one.isTransparent()) .transparent else .@"opaque";
 }
 
@@ -431,7 +539,6 @@ test "Compare openMask vs meshOne" {
         const open = openMask(@splat(@backingInt(one)), @splat(@backingInt(two)));
         const actual: ?Pass = if (open == 0 or !one.isVisible()) null else if (one.isTransparent()) .transparent else .@"opaque";
         try std.testing.expectEqual(meshOne(one, two), actual);
-        try std.testing.expectEqual(transparentBit(@backingInt(two)) != 0, two.isTransparent());
     };
 }
 
@@ -478,7 +585,10 @@ fn checkCoverage(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encod
                 std.debug.assert(header.info.direction == direction);
                 for (mesh_value.faces(header)) |face| {
                     std.debug.assert(face.palette_index <= header.info.palette_count_minus_one);
-                    const material = mesh_value.paletteEntry(header, face.palette_index);
+                    const entry: meshlet.PaletteEntry = @bitCast(mesh_value.paletteEntry(header, face.palette_index));
+                    // A step wall fills the gap above a lower level beside it, and a riser film covers a riser, not an
+                    // exposed cell.
+                    if (entry.rise != 0 or entry.coat) continue;
                     const bounds = header.bounds;
                     for (0..@as(usize, face.u_extent_minus_one) + 1) |du| for (0..@as(usize, face.v_extent_minus_one) + 1) |dv| {
                         const position = cellPosition(direction, face.layer, @intCast(@as(usize, face.u) + du), @intCast(@as(usize, face.v) + dv));
@@ -487,7 +597,7 @@ fn checkCoverage(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encod
                         const cell = &covered[@backingInt(direction)][position[0]][position[1]][position[2]];
                         std.debug.assert(!cell.*);
                         cell.* = true;
-                        std.debug.assert(material == block_indexer.indexOf(cellAt(encoding, position)));
+                        std.debug.assert(entry == paletteEntry(cellAt(encoding, position), 0));
                     };
                 }
             }
@@ -562,13 +672,73 @@ test "MeshBehavior - transparent routing" {
     // The stone face against the water stays. The mesher culls the water face against the stone.
     var grid align(Chunk.Encoding.GridAlignment) = air_grid;
     grid[1][1][1] = .stone;
-    grid[2][1][1] = .water;
+    grid[2][1][1] = .water_16;
     try std.testing.expectEqual([2]usize{ 6, 5 }, try meshAndCount(.{ .grid = &grid }, &air_neighbors));
 
     // A water pool merges like any other material.
     grid = air_grid;
-    for (grid[4..8]) |*plane| @memset(plane[2][4..8], .water);
+    for (grid[4..8]) |*plane| @memset(plane[2][4..8], .water_16);
     try std.testing.expectEqual([2]usize{ 0, 6 }, try meshAndCount(.{ .grid = &grid }, &air_neighbors));
+
+    // A sea's lowered top block on full water shows no face between them, only each level's own four sides.
+    grid = air_grid;
+    grid[1][1][1] = .water_16;
+    grid[1][2][1] = Block.fluidAt(.water_16, Block.sea_surface_level);
+    try std.testing.expectEqual([2]usize{ 0, 10 }, try meshAndCount(.{ .grid = &grid }, &air_neighbors));
+
+    // Two levels side by side show no face between them, only the higher one's wall down to the lower surface.
+    grid = air_grid;
+    grid[4][2][4] = .water_16;
+    grid[5][2][4] = .water_4;
+    try std.testing.expectEqual([2]usize{ 0, 11 }, try meshAndCount(.{ .grid = &grid }, &air_neighbors));
+
+    // Water pouring off a step coats the riser below it: one film in front of the riser, from the lower water's
+    // surface up, facing away from it.
+    var stairs align(Chunk.Encoding.GridAlignment) = air_grid;
+    stairs[4][1][4] = .stone;
+    stairs[4][2][4] = .water_4;
+    stairs[5][0][4] = .stone;
+    stairs[5][1][4] = .water_3;
+    _ = try meshAndCount(.{ .grid = &stairs }, &air_neighbors);
+    var stair_output: Output = .{};
+    defer stair_output.deinit(std.testing.allocator);
+    try mesh(std.testing.allocator, .{ .grid = &stairs }, &air_neighbors, &stair_output);
+    const stair_water = stair_output.get(.transparent);
+    var coats: usize = 0;
+    for (0..stair_water.meshletCount()) |index| {
+        const header = stair_water.header(index);
+        for (stair_water.faces(header)) |face| {
+            const entry: meshlet.PaletteEntry = @bitCast(stair_water.paletteEntry(header, face.palette_index));
+            if (!entry.coat) continue;
+            coats += 1;
+            // Every face but the front lies against the riser, on -x.
+            if (entry.drop != 0) {
+                try std.testing.expectEqual(@backingInt(Direction.xminus) + 1, entry.drop);
+                continue;
+            }
+            try std.testing.expectEqual(Direction.xplus, header.info.direction);
+            // The front rises from the water's surface to the block's top.
+            try std.testing.expectEqual(3, entry.rise);
+            try std.testing.expectEqual(5, face.layer);
+        }
+    }
+    // A lone film is closed: its front, its top, and both ends.
+    try std.testing.expectEqual(4, coats);
+
+    // A whole layer of alternating levels has more step walls than the face reserve covers on its own.
+    var steps_grid align(Chunk.Encoding.GridAlignment) = air_grid;
+    for (&steps_grid, 0..) |*plane, x| for (&plane[2], 0..) |*cell, z| {
+        cell.* = if ((x + z) % 2 == 0) .water_16 else .water_4;
+    };
+    _ = try meshAndCount(.{ .grid = &steps_grid }, &air_neighbors);
+    var output: Output = .{};
+    defer output.deinit(std.testing.allocator);
+    try mesh(std.testing.allocator, .{ .grid = &grid }, &air_neighbors, &output);
+    const water = output.get(.transparent);
+    const steps = for (water.direction_ends, 0..) |end, direction| {
+        if (direction == @backingInt(Direction.xplus)) break water.header(end - 1);
+    } else unreachable;
+    try std.testing.expectEqual(meshlet.PaletteEntry{ .texture = @intCast(block_indexer.indexOf(Block.water_16)), .rise = 4 }, @as(meshlet.PaletteEntry, @bitCast(water.paletteEntry(steps, water.faces(steps)[water.faces(steps).len - 1].palette_index))));
 }
 
 fn meshAllocationFailure(allocator: std.mem.Allocator) !void {
@@ -576,7 +746,7 @@ fn meshAllocationFailure(allocator: std.mem.Allocator) !void {
     for (&grid, 0..) |*plane, x| for (plane, 0..) |*row, y| {
         row[(x + y) % ChunkSize] = .stone;
     };
-    grid[3][3][3] = .water;
+    grid[3][3][3] = .water_16;
     var output: Output = .{};
     defer output.deinit(allocator);
     try mesh(allocator, .{ .grid = &grid }, &air_neighbors, &output);
@@ -613,13 +783,13 @@ fn fillTerrainGrid(grid: *BlockGrid) void {
         const fx: f32 = @floatFromInt(x);
         const fz: f32 = @floatFromInt(z);
         const height: usize = @intFromFloat(14.0 + 5.0 * @sin(fx * 0.31) + 4.0 * @cos(fz * 0.23 + fx * 0.07) + 2.0 * @sin(fz * 0.9));
-        grid[x][y][z] = if (y + 4 < height) .stone else if (y < height) .dirt else if (y == height) .grass else if (y <= 12) .water else .air;
+        grid[x][y][z] = if (y + 4 < height) .stone else if (y < height) .dirt else if (y == height) .grass else if (y <= 12) .water_16 else .air;
     };
 }
 
 /// Prints microseconds per call for each benchmark case. Stdout output makes a `zig test` run report a failed step.
 pub fn benchmark(io: std.Io, allocator: std.mem.Allocator, iterations: usize) !void {
-    const palette = [_]Block{ .air, .stone, .dirt, .grass, .water, .leaves, .sand };
+    const palette = [_]Block{ .air, .stone, .dirt, .grass, .water_16, .leaves, .sand };
     var noise: BlockGrid align(Chunk.Encoding.GridAlignment) = undefined;
     var terrain: BlockGrid align(Chunk.Encoding.GridAlignment) = undefined;
     for (0..ChunkSize) |x| for (0..ChunkSize) |y| for (0..ChunkSize) |z| {

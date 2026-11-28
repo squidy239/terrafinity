@@ -17,8 +17,8 @@ const BlockMaterials = @import("BlockMaterials.zig");
 const BlockMaterial = BlockMaterials.BlockMaterial;
 const materialIndex = BlockMaterials.materialIndex;
 
-/// The clock the warp and foam patterns drift through wraps after this many seconds, so f32 keeps it precise. They
-/// jump once per wrap.
+/// The clock the warp pattern drifts through wraps after this many seconds, so f32 keeps it precise. It jumps once
+/// per wrap.
 const time_period_s: f64 = 3600;
 /// Blocks per second squared: one block is a meter.
 const gravity: f32 = 9.81;
@@ -53,12 +53,12 @@ pub const Frame = struct {
 
 /// The medium in the `column` of a camera at world height `eye_y`, with the `materials`
 /// (`BlockMaterials.hostMaterials`): a transparent block with density, such as water. Surfaces follow the mesher: a top
-/// face borders a different transparent block, and only such a face sits its material's `surface_drop` below the
+/// face borders a different transparent block, and only such a face sits at its block's fluid level instead of its
 /// block's top. The camera never moves off a surface; the composite stands in for a surface the near plane clips.
 pub fn eyeMedium(column: *const Renderer.CameraColumn, eye_y: f64, materials: []const BlockMaterial) gpu.EyeMedium {
     // column[1] holds the camera; a medium only in column[0] can still have its surface just below the camera.
     const start: usize = if (isMedium(column[1], materials)) 1 else if (isMedium(column[0], materials)) 0 else return .{};
-    const run = runTop(column, start, materials);
+    const run = runTop(column, start);
     const material = materialIndex(column[start]);
     // Block centers sit on whole coordinates, matching the column's rounding.
     const height = run.top - @as(f32, @floatCast(eye_y - @round(eye_y)));
@@ -76,15 +76,18 @@ fn isMedium(block: Block, materials: []const BlockMaterial) bool {
 
 /// Where the run of `column[start]`'s block ends overhead, relative to the center of `column[1]`, and whether it
 /// ends in an open surface.
-fn runTop(column: *const Renderer.CameraColumn, start: usize, materials: []const BlockMaterial) struct { top: f32, open: bool } {
+fn runTop(column: *const Renderer.CameraColumn, start: usize) struct { top: f32, open: bool } {
     const block = column[start];
     var end = start;
-    while (end + 1 < column.len and column[end + 1] == block) end += 1;
+    // Every level of one fluid continues its run (`Block.isSameFluid`), as the mesher joins them.
+    while (end + 1 < column.len and column[end + 1].base() == block.base()) end += 1;
     const top = @as(f32, @floatFromInt(end)) - 0.5;
     // A run past the column's top is deep water whose surface lies out of reach, not a ceiling that hides the sun.
     if (end + 1 == column.len) return .{ .top = top, .open = true };
     if (!column[end + 1].isTransparent()) return .{ .top = top, .open = false };
-    return .{ .top = top - materials[materialIndex(block)].surface_drop, .open = true };
+    // The mesher's surface: the block's fluid level, in sixteenths of its height.
+    const level: f32 = @floatFromInt(column[end].fluidLevel() orelse Block.max_fluid_level);
+    return .{ .top = top - 1 + level / Block.max_fluid_level, .open = true };
 }
 
 /// The frame's wave inputs for `ChunkRenderer.PassContext.water`.
@@ -157,25 +160,26 @@ test "each wind setting changes its own part of the waves" {
 
 test "eyeMedium follows the lowered surface" {
     var materials: [std.enums.EnumIndexer(Block).count]BlockMaterial = @splat(.{});
-    materials[materialIndex(.water)] = .{ .density = 0.25, .surface_drop = 0.25 };
+    materials[materialIndex(.water_16)] = .{ .density = 0.25 };
     var column: Renderer.CameraColumn = @splat(.air);
-    column[0] = .water;
-    column[1] = .water;
-    const water = materialIndex(.water);
-    // The camera block's top face is open, so its surface sits 0.25 above the block center.
+    column[0] = .water_16;
+    column[1] = .water_12;
+    const water = materialIndex(.water_16);
+    // The camera block's top face is open at level 12, so its surface sits 0.25 above the block center.
     try std.testing.expectEqual(gpu.EyeMedium{ .material = water, .surface_material = water, .height = 0.25 }, eyeMedium(&column, 0, &materials));
     // Above the lowered surface the camera is in air, with the surface below it.
     const above = eyeMedium(&column, 0.4, &materials);
     try std.testing.expectEqual(gpu.EyeMedium{ .surface_material = water, .height = above.height }, above);
     try std.testing.expectApproxEqAbs(-0.15, above.height, 1e-6);
     // The camera's block is air over water whose surface lies 0.75 below the camera's block center.
+    column[0] = .water_12;
     column[1] = .air;
     const over = eyeMedium(&column, -0.3, &materials);
     try std.testing.expectEqual(gpu.EyeMedium{ .surface_material = water, .height = over.height }, over);
     try std.testing.expectApproxEqAbs(-0.45, over.height, 1e-6);
     // A flooded space has no surface, so no face of its top is lowered.
-    column[1] = .water;
-    column[2] = .water;
+    column[1] = .water_16;
+    column[2] = .water_16;
     column[3] = .stone;
     try std.testing.expectEqual(gpu.EyeMedium{ .material = water, .height = 1.5 }, eyeMedium(&column, 0, &materials));
 }

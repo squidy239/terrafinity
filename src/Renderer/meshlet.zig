@@ -15,6 +15,21 @@ pub const max_faces = 16;
 pub const max_vertices = 4 * max_faces;
 /// Words per header.
 pub const header_words = @sizeOf(Header) / @sizeOf(u32);
+/// One chunk palette entry: a block texture plus, for a fluid face, how far its top edge sits below its block's top and
+/// its bottom edge above its block's bottom, in sixteenths of a block. A `coat` face is the film of water pouring down
+/// a riser: chunk.mesh moves it from the far side of its block to just in front of the wall it faces away from.
+/// Mirrors the palette decoding in meshlet.glsl.
+pub const PaletteEntry = packed struct(u16) {
+    texture: u5,
+    coat: bool = false,
+    drop: u5 = 0,
+    rise: u5 = 0,
+
+    comptime {
+        if (std.enums.values(@import("../world/Block.zig").Block).len > 1 << @bitSizeOf(@FieldType(PaletteEntry, "texture")))
+            @compileError("block textures overflow the palette entry");
+    }
+};
 
 /// One greedy quad: `u`/`v` run along the direction's in-plane axes (`Axes`), `layer` along its normal, `palette_index` selects the material.
 pub const Face = packed struct(u32) {

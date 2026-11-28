@@ -133,15 +133,24 @@ pub const UseContext = struct {
     sphere_block: Block,
 };
 
-/// Visible blocks in declaration order. `BlockItemType` holds one variant per
-/// entry, so only visible blocks become items.
-pub const block_types: [Block.visible_count]Block = blk: {
-    var list: [Block.visible_count]Block = undefined;
+/// Whether `block` has an item form: every textured block and fluid source, so full water (`water_16`) and
+/// `water_source` but not the lower water levels, which exist only as the fluid simulation leaves them.
+fn isPlaceable(block: Block) bool {
+    return block.isTextured() or block.isFluidSource();
+}
+
+/// Placeable blocks in declaration order. `BlockItemType` holds one variant per entry.
+pub const block_types = blk: {
     var count: usize = 0;
     for (std.enums.values(Block)) |block| {
-        if (!block.isVisible()) continue;
-        list[count] = block;
-        count += 1;
+        if (isPlaceable(block)) count += 1;
+    }
+    var list: [count]Block = undefined;
+    var index: usize = 0;
+    for (std.enums.values(Block)) |block| {
+        if (!isPlaceable(block)) continue;
+        list[index] = block;
+        index += 1;
     }
     break :blk list;
 };
@@ -188,9 +197,9 @@ pub fn toBlock(item_type: ItemType) ?Block {
     return block_types[index];
 }
 
-test "ItemType covers every visible block" {
+test "ItemType covers every placeable block" {
     for (std.enums.values(Block)) |block| {
-        if (!block.isVisible()) continue;
+        if (!isPlaceable(block)) continue;
         const item_type = fromBlock(block) orelse return error.MissingItemType;
         try std.testing.expectEqual(block, toBlock(item_type).?);
     }

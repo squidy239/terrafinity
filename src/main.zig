@@ -235,10 +235,12 @@ pub const Config = struct {
             else => return err,
         };
         defer file.close(io);
-        var config = try utils.loadZon(Config, io, file, allocator, allocator);
-        // A missing field leaves the default literal, which the owner later frees.
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        var config = try utils.loadZon(Config, io, file, allocator, &arena);
+        // `selected_pack` is the config's only slice, which `deinit` frees.
         const pack = &config.game_config.render_options.selected_pack;
-        if (pack.ptr == (Renderer.RenderOptions{}).selected_pack.ptr) pack.* = try allocator.dupe(u8, pack.*);
+        pack.* = try allocator.dupe(u8, pack.*);
         config.normalize();
         return config;
     }
@@ -255,6 +257,7 @@ pub const Config = struct {
         render_options.sky.star_brightness_min = clampTo(render_options.sky.star_brightness_min, star_brightness_range);
         render_options.sky.star_brightness_max = @max(clampTo(render_options.sky.star_brightness_max, star_brightness_range), render_options.sky.star_brightness_min);
         game_config.entity_style.voxel_shift = clampTo(game_config.entity_style.voxel_shift, voxel_shift_range);
+        game_config.water_max_levels_moved = clampTo(game_config.water_max_levels_moved, Game.Options.water_levels_moved_range);
         game_config.voxel_cube_scale = @max(game_config.voxel_cube_scale, min_entity_size);
         game_config.player_width = @max(game_config.player_width, min_entity_size);
         game_config.player_height = @max(game_config.player_height, min_entity_size);

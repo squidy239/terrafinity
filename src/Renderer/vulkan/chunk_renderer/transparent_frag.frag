@@ -228,7 +228,7 @@ void main() {
     // derivatives are taken here, in uniform control flow. The footprint is the geometric mean of the pixel's two
     // sides: at a shallow angle one side stretches by 1 / sin of the angle, and taking it alone faded the waves within
     // a few dozen blocks of a camera standing at the shore.
-    vec2 wave_point = frag_pos.xz + eyeFraction(pc.globals.views[pc.view]).xz;
+    vec3 wave_point = frag_pos + eyeFraction(pc.globals.views[pc.view]);
     float wave_footprint = sqrt(length(dFdx(wave_point)) * length(dFdy(wave_point)));
 
     // directionInwardNormal gives inward normals (see fragshader.frag), so Lambert uses -sun_dir.
@@ -250,11 +250,11 @@ void main() {
         float direct = ndl * sun_day * sun_shadow;
         color = vec4((ambient + direct) * unlit_color.rgb, unlit_color.a);
         // A face without reflectance shows its texture at the texture's own alpha. A reflective material's surface is
-        // only its Fresnel reflection instead, with the waves tilting its top faces.
+        // only its Fresnel reflection instead, with the waves tilting every face.
         view_alpha = color.a;
         if (mat.reflectance > 0.0 && debug_hash == 0u) {
             float variance = 0.0;
-            vec3 surface_normal = side == up_direction && mat.waves > 0.0 ? waveNormal(wave_point, wave_footprint, mat.waves, variance) : -normal;
+            vec3 surface_normal = mat.waves > 0.0 ? faceWaveNormal(side, wave_point, wave_footprint, mat.waves, variance) : -normal;
             vec4 reflective = reflectiveColor(frag_pos, frag_len, surface_normal, variance, mat.reflectance, sun_shadow);
             view_alpha = reflective.a;
             color = vec4(reflective.rgb / reflective.a, 1.0);
@@ -271,8 +271,8 @@ void main() {
         // The camera's medium seen from inside: an exit face. Its surface hides what lies behind it, since it shows
         // the scene beyond bent and what it mirrors, so the volume term behind it never shows.
         float variance = 0.0;
-        // The inward normal faces the camera inside the block; a wave normal points out of the top face.
-        vec3 surface_normal = side == up_direction && mat.waves > 0.0 ? -waveNormal(wave_point, wave_footprint, mat.waves, variance) : normal;
+        // The inward normal faces the camera inside the block; a wave normal points out of the face.
+        vec3 surface_normal = mat.waves > 0.0 ? -faceWaveNormal(side, wave_point, wave_footprint, mat.waves, variance) : normal;
         color = vec4(insideSurfaceColor(frag_pos, frag_len, surface_normal, variance, sun_shadow), 1.0);
         view_alpha = 1.0;
     }

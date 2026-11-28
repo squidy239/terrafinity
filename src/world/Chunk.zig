@@ -138,6 +138,23 @@ pub const Encoding = union(enum(u1)) {
         uniform: Block,
     };
 
+    /// Whether any cell holds a fluid.
+    pub fn containsFluid(self: Encoding) bool {
+        return switch (self) {
+            .uniform => |block| block.isFluid(),
+            .grid => |grid| anyFluid(std.mem.bytesAsSlice([ChunkSize]Block, std.mem.asBytes(grid))),
+        };
+    }
+
+    /// Whether any block of `rows` is a fluid, testing a whole row at once.
+    pub fn anyFluid(rows: []const [ChunkSize]Block) bool {
+        const Row = @Vector(ChunkSize, Block.Tag);
+        const fluid: Row = @splat(@backingInt(Block.water_16));
+        return for (rows) |row| {
+            if (@reduce(.Or, Block.baseVector(ChunkSize, @bitCast(row)) == fluid)) break true;
+        } else false;
+    }
+
     fn getFaceUniform(self: *align(GridAlignment) const [ChunkSize][ChunkSize]Block) ?Block {
         const flat_blocks: *const [ChunkSize * ChunkSize]Block.Tag = @ptrCast(self);
         const block_vector: @Vector(ChunkSize * ChunkSize, Block.Tag) = flat_blocks.*;
@@ -261,9 +278,27 @@ pub const Encoding = union(enum(u1)) {
                 }
 
                 simplified_grid[nx][ny] = @bitCast(findBestBlock(ChunkSize, rows, exposures));
+                for (&simplified_grid[nx][ny], 0..) |*cell, nz| {
+                    if (cell.isFluid()) cell.* = simplifiedFluid(grid, .{ x, y, nz * scale_factor });
+                }
             }
         }
         return simplified_grid;
+    }
+
+    /// The fluid a coarse cell holds for the fluid volume of its `scale_factor`-cubed children from `low`: their average
+    /// level, so a coarse surface sits at the fine one's average height.
+    fn simplifiedFluid(grid: *const [ChunkSize][ChunkSize][ChunkSize]Block, low: [3]usize) Block {
+        var sum: u32 = 0;
+        var fluid: Block = .water_16;
+        for (0..scale_factor) |dx| for (0..scale_factor) |dy| for (0..scale_factor) |dz| {
+            const child = grid[low[0] + dx][low[1] + dy][low[2] + dz];
+            const level = child.fluidLevel() orelse continue;
+            fluid = child;
+            sum += level;
+        };
+        const children = scale_factor * scale_factor * scale_factor;
+        return Block.fluidAt(fluid, @intCast(@max(1, (sum + children / 2) / children)));
     }
 };
 
@@ -332,6 +367,20 @@ test "getUniform" {
     var diff_interior: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.stone)));
     diff_interior[ChunkSize / 2][ChunkSize / 2][ChunkSize / 2] = .air;
     try testing.expectEqual(@as(?Block, null), getUniform(&diff_interior));
+}
+
+test "simplifyBlocks keeps fluid volume" {
+    var grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Encoding.GridAlignment) = @splat(@splat(@splat(.air)));
+    // The lower half of one coarse cell holds full water; a second cell is full water throughout.
+    for (0..2) |x| for (0..2) |z| {
+        grid[x][0][z] = .water_16;
+    };
+    for (4..6) |x| for (0..2) |y| for (0..2) |z| {
+        grid[x][y][z] = .water_16;
+    };
+    const simplified = Encoding.simplifyBlocks(&grid);
+    try std.testing.expectEqual(Block.water_8, simplified[0][0][0]);
+    try std.testing.expectEqual(Block.water_16, simplified[2][0][0]);
 }
 
 test "mergeGridChanges reports only the faces of changed cells" {

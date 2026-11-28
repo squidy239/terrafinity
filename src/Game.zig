@@ -19,6 +19,7 @@ const BackgroundTask = @import("libs/background_task.zig").BackgroundTask;
 pub const Renderer = @import("Renderer.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const Chunk = @import("world/Chunk.zig");
+const FluidSim = @import("world/FluidSim.zig");
 const generator_loader = @import("world/generator_loader.zig");
 const generator_api = @import("world/generators/generator_api.zig");
 const World = @import("world/World.zig");
@@ -54,6 +55,11 @@ stream_task: BackgroundTask(streamPass) = .{},
 last_save: std.Io.Timestamp = .zero,
 save_task: BackgroundTask(saveFuture) = .{},
 
+/// Moves flowing fluid. The edit callback fills its active list; `fluid_task` runs one update at a time.
+fluid_sim: FluidSim = .{},
+last_fluid_update: std.Io.Timestamp = .zero,
+fluid_task: BackgroundTask(fluidUpdate) = .{},
+
 /// Background entity-drain task. The frame starts another pass only when the previous one finished, so passes never overlap.
 drain_task: BackgroundTask(updateEntities) = .{},
 
@@ -78,6 +84,8 @@ frame_thread: std.Thread.Id,
 debug_menu: struct {
     fps: f32 = 0,
     meshes: std.atomic.Value(u64) = .init(0),
+    /// Chunks waiting for a fluid update (`FluidSim.queuedChunks`), sampled each frame on the frame thread.
+    fluid_chunks: usize = 0,
 } = .{},
 /// Session-only, never saved. Frame-thread only.
 debug_overlay: Renderer.DebugOverlay = .{},
@@ -96,6 +104,13 @@ pub const Options = struct {
 
     mesh_unload_frequency_ms: u64 = 500,
     save_frequency_ms: u64 = 5000,
+    /// Fluid updates per second (`FluidSim`). Zero pauses flowing water.
+    water_update_hz: u64 = 10,
+    /// The most levels of water one block moves into each direct neighbor per update (`FluidSim`): how far water
+    /// levels out and falls. The maximum, a whole block, moves water as fast as it can.
+    water_max_levels_moved: u32 = World.Block.max_fluid_level,
+    /// Refills a water block whose two sides stand exactly one level higher, without draining them (`FluidSim.Rules`).
+    infinite_fluid: bool = false,
 
     terrain_height_cache_bytes: u64 = 268435456,
     chunk_cache_bytes: u64 = 1073741824,
@@ -125,6 +140,9 @@ pub const Options = struct {
     /// Edge length in blocks of newly spawned rolling cubes, for their body, rolls, and look.
     voxel_cube_scale: f32 = 1,
     render_options: Renderer.RenderOptions = .{},
+
+    /// The range of `water_max_levels_moved` that the config clamp and the settings field share.
+    pub const water_levels_moved_range = .{ .min = 1, .max = World.Block.max_fluid_level };
 
     pub const structui_options: dvui.struct_ui.StructOptions(@This()) = .initWithDefaults(.{
         .highest_level = .{ .number = .{ .display = .read_write, .min = 1, .max = 24, .widget_type = .slider } },
@@ -194,7 +212,8 @@ pub const WorldOptions = struct {
     world_config: World.WorldConfig,
     spawn: WorldSpawn,
 
-    pub fn fromWorldFolder(folder: []const u8, io: std.Io, allocator: std.mem.Allocator) !WorldOptions {
+    /// The options' slices live in `arena`.
+    pub fn fromWorldFolder(folder: []const u8, io: std.Io, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator) !WorldOptions {
         var world_folder = try std.Io.Dir.cwd().createDirPathOpen(io, folder, .{});
         defer world_folder.close(io);
 
@@ -203,22 +222,22 @@ pub const WorldOptions = struct {
         const world_config_file = try world_folder.openFile(io, "config/World.zon", .{ .lock = .shared });
         defer world_config_file.close(io);
 
-        const selection = try loadOptionalZon(GeneratorSelection, io, world_folder, "config/generator.zon", allocator);
+        const selection = try loadOptionalZon(GeneratorSelection, io, world_folder, "config/generator.zon", gpa, arena);
         return .{
             .generator_name = selection.generator,
-            .world_config = try utils.loadZon(World.WorldConfig, io, world_config_file, allocator, allocator),
-            .spawn = try loadOptionalZon(WorldSpawn, io, world_folder, WorldSpawn.file, allocator),
+            .world_config = try utils.loadZon(World.WorldConfig, io, world_config_file, gpa, arena),
+            .spawn = try loadOptionalZon(WorldSpawn, io, world_folder, WorldSpawn.file, gpa, arena),
         };
     }
 
     /// Loads `sub_path`, or returns the type's defaults when the file does not exist.
-    fn loadOptionalZon(comptime T: type, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, allocator: std.mem.Allocator) !T {
+    fn loadOptionalZon(comptime T: type, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator) !T {
         const file = dir.openFile(io, sub_path, .{ .lock = .shared }) catch |err| switch (err) {
             error.FileNotFound => return .{},
             else => return err,
         };
         defer file.close(io);
-        return utils.loadZon(T, io, file, allocator, allocator);
+        return utils.loadZon(T, io, file, gpa, arena);
     }
 
     /// Writes the world options into the config directory of the given folder, creating missing files.
@@ -270,11 +289,10 @@ pub fn init(
     errdefer game.vulkan_renderer.deinit(io);
 
     // Nothing the world options load outlives init: the spawn config holds no slices.
-    var arena_state: std.heap.ArenaAllocator = .init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
 
-    const world_options = WorldOptions.fromWorldFolder(folder, io, arena) catch |err| switch (err) {
+    const world_options = WorldOptions.fromWorldFolder(folder, io, allocator, &arena) catch |err| switch (err) {
         error.FileNotFound => WorldOptions.default,
         else => return err,
     };
@@ -378,6 +396,7 @@ pub fn setGridSizes(self: *@This(), sizes: GridSizes) !void {
 
 fn stopBackgroundWork(self: *@This(), io: std.Io) void {
     self.save_task.cancel(io);
+    self.fluid_task.cancel(io);
     self.stream_task.cancel(io);
     self.drain_task.cancel(io);
     self.group.cancel(io);
@@ -393,6 +412,7 @@ pub fn deinit(self: *@This(), io: std.Io) void {
     self.world.deinit(io, self.allocator);
     self.generator.deinit();
     self.streamer.deinit(self.allocator);
+    self.fluid_sim.deinit(self.allocator);
     self.voxel_object_scratch.deinit(self.allocator);
     self.allocator.free(self.world_path);
     self.* = undefined;
@@ -456,6 +476,7 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
     const asyncs: tracy.Zone = .begin(.{ .src = @src(), .name = "asyncs" });
 
     try self.startSave(io, options.save_frequency_ms);
+    try self.startFluidUpdate(io, allocator, &options);
     try self.startStreamPass(io, allocator);
     // At most one drain runs. A slow drain skips frames instead of overlapping.
     if (!self.drain_task.is_running.load(.seq_cst))
@@ -512,6 +533,14 @@ const StreamHost = struct {
     pub fn removeMesh(host: StreamHost, io: std.Io, pos: World.ChunkPos) !void {
         return host.game.vulkan_renderer.interface.removeChunk(io, pos);
     }
+
+    /// A chunk back in the keep set without a load: the fluid it held stopped while it was out of the set, so it
+    /// restarts as if freshly loaded. An evicted chunk restarts when it loads again.
+    pub fn keepAgain(host: StreamHost, io: std.Io, pos: World.ChunkPos) !void {
+        const chunk = try host.game.world.fetchChunk(io, pos) orelse return;
+        defer chunk.release();
+        try host.game.markLoadedFluid(io, host.allocator, pos, chunk);
+    }
 };
 
 fn startSave(self: *@This(), io: std.Io, frequency_ms: u64) !void {
@@ -524,6 +553,24 @@ fn startSave(self: *@This(), io: std.Io, frequency_ms: u64) !void {
 
 fn saveFuture(self: *@This(), io: std.Io) !void {
     try self.world.trySaveAll(io);
+}
+
+/// Starts a fluid update at most `water_update_hz` times a second, when chunks wait for it. The game has no fixed tick,
+/// so this rate is the fluid's.
+fn startFluidUpdate(self: *@This(), io: std.Io, allocator: std.mem.Allocator, options: *const Options) !void {
+    self.debug_menu.fluid_chunks = self.fluid_sim.queuedChunks(io);
+    if (options.water_update_hz == 0 or self.fluid_task.is_running.load(.seq_cst)) return;
+    const now: std.Io.Timestamp = .now(io, .awake);
+    const elapsed_ns: u64 = @intCast(@max(self.last_fluid_update.durationTo(now).nanoseconds, 0));
+    if (elapsed_ns * options.water_update_hz < std.time.ns_per_s) return;
+    if (self.debug_menu.fluid_chunks == 0) return;
+    self.last_fluid_update = now;
+    try self.fluid_task.start(io, .{ self, io, allocator, .{ .max_levels_moved = options.water_max_levels_moved, .infinite = options.infinite_fluid } });
+}
+
+/// The only caller of `fluid_sim.update`. `fluid_task.is_running` keeps updates from overlapping.
+fn fluidUpdate(self: *@This(), io: std.Io, allocator: std.mem.Allocator, rules: FluidSim.Rules) Io.Cancelable!void {
+    self.fluid_sim.update(io, allocator, &self.world, self.snapshotView(io), rules) catch |err| return self.deferError(err);
 }
 
 /// Background entity-drain body: runs every due timer once.
@@ -611,7 +658,7 @@ pub fn handleScroll(self: *@This(), io: std.Io, scroll: f32, change_speed: bool)
     const steps = scroll * self.snapshotOptions(io).scroll_sensitivity;
     const avatar = self.player();
     if (change_speed) {
-        if (avatar.game_mode != .Survival) avatar.fly_speed_log2 -= steps;
+        if (avatar.game_mode != .Survival) avatar.changeFlySpeed(-steps);
         return;
     }
     avatar.zoomCamera(steps);
@@ -722,7 +769,14 @@ fn cameraColumn(self: *@This(), io: std.Io, allocator: std.mem.Allocator, eye: V
     var column: Renderer.CameraColumn = undefined;
     for (&column, 0..) |*block, index| {
         const position = base + World.BlockPos{ 0, @as(i64, @intCast(index)) - 1, 0 };
-        block.* = try reader.getBlock(io, allocator, position, World.standard_level);
+        // A drawn chunk that left the cache must still read as its blocks, or its water reads as air, so it loads. A
+        // chunk nothing draws reads as air instead: loading it here generated terrain on the frame thread every frame
+        // a fast camera outran streaming, freezing the game.
+        block.* = try reader.getCachedBlock(io, position, World.standard_level) orelse
+            if (self.vulkan_renderer.interface.hasMesh(io, .fromLocalBlockPos(position, World.standard_level)))
+                try reader.getBlock(io, allocator, position, World.standard_level)
+            else
+                .air;
     }
     return column;
 }
@@ -838,11 +892,48 @@ fn streamChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, request
     meshed = true;
 }
 
+/// Marks the fluid of `chunk_pos` and of the chunks touching it that the view keeps: a chunk that loads or changes
+/// beside fluid gives it room, even in chunks that loaded before it. Chunks outside the view never simulate.
+fn markFluid(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, view: ChunkStreamer.View) !void {
+    if (!view.keeps(chunk_pos)) return;
+    try self.fluid_sim.markChunk(io, allocator, chunk_pos);
+    for (std.enums.values(Chunk.Encoding.FaceRotation)) |rotation| {
+        const neighbor = chunk_pos.offset(rotation);
+        if (view.keeps(neighbor)) try self.fluid_sim.markChunk(io, allocator, neighbor);
+    }
+}
+
+/// Marks what a freshly loaded chunk lets flow: itself if it holds fluid, and every cached neighbor whose face toward
+/// it holds fluid, since that fluid may now move across the border. A neighbor that loads later marks itself.
+fn markLoadedFluid(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, chunk: *Chunk) !void {
+    // Only the finest level simulates (`FluidSim.markChunk`), and most streamed chunks are coarser, so skip their
+    // scans and neighbor reads.
+    if (chunk_pos.level != World.standard_level) return;
+    const view = self.snapshotView(io);
+    if (!view.keeps(chunk_pos)) return;
+    try chunk.lockShared(io);
+    const has_fluid = chunk.encoding.containsFluid();
+    chunk.unlockShared(io);
+    if (has_fluid) try self.fluid_sim.markChunk(io, allocator, chunk_pos);
+    inline for (comptime std.enums.values(Chunk.Encoding.FaceRotation)) |rotation| {
+        const neighbor_pos = chunk_pos.offset(rotation);
+        if (view.keeps(neighbor_pos)) if (try self.world.fetchChunk(io, neighbor_pos)) |neighbor| {
+            const face = try neighbor.extractFace(io, rotation.invert());
+            const face_fluid = switch (face) {
+                .uniform => |block| block.isFluid(),
+                .grid => |*blocks| Chunk.Encoding.anyFluid(blocks),
+            };
+            if (face_fluid) try self.fluid_sim.markChunk(io, allocator, neighbor_pos);
+        };
+    }
+}
+
 fn meshChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, generate_structures: bool) !void {
     const gen_mesh_add = tracy.Zone.begin(.{ .src = @src(), .name = "GenMeshAndAdd" });
     defer gen_mesh_add.end();
     const chunk = try self.world.loadChunk(io, allocator, chunk_pos, generate_structures);
     defer chunk.release();
+    if (generate_structures) try self.markLoadedFluid(io, allocator, chunk_pos, chunk);
 
     // Uniform invisible chunks produce no faces, so skip extraction unless an old mesh needs clearing. A concurrent edit queues its own pass, so this read cannot strand a mesh.
     if (try isUniformInvisible(io, chunk) and !self.vulkan_renderer.interface.hasMesh(io, chunk_pos)) return;
@@ -866,11 +957,15 @@ fn remesh(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: W
     try self.streamChunk(io, allocator, .{ .pos = chunk_pos, .kind = .remesh });
 }
 
-fn editorCallback(io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, args: *anyopaque) !void {
+fn editorCallback(io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, source: World.EditSource, args: *anyopaque) !void {
     const game: *@This() = @ptrCast(@alignCast(args));
+    const view = game.snapshotView(io);
+    // Every edited chunk the view keeps, and every neighbor whose touching face changed, may now let fluid move. The
+    // fluid update's own flush already seeded the blocks it moved.
+    if (source == .external) game.markFluid(io, game.allocator, chunk_pos, view) catch return error.OnEditFailed;
     // Outside the keep set only an existing mesh needs the edit, or a lingering or detached mesh keeps showing pre-edit blocks.
     // Meshing anything else flashes a coarse chunk until the streamer drops it. `keeps` also rejects levels outside the streamed range.
-    if (!game.snapshotView(io).keeps(chunk_pos) and !game.vulkan_renderer.interface.hasMesh(io, chunk_pos)) return;
+    if (!view.keeps(chunk_pos) and !game.vulkan_renderer.interface.hasMesh(io, chunk_pos)) return;
     // A transient remesh failure leaves the edited chunk active but unmeshed until the
     // next edit, so log it and continue. A storage-level Unrecoverable still aborts.
     remesh(game, io, allocator, chunk_pos) catch |err| {

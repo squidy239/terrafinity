@@ -409,7 +409,13 @@ fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, h
         if (previous) |prev| if (!loadsFirst(&current.clipmap, prev, pos)) continue;
         previous = pos;
         const state = current.clipmap.get(pos) orelse continue;
-        if (state.mesh == .active or !current.keeps(pos) or streamer.loads_in_flight.contains(pos)) continue;
+        if (!current.keeps(pos) or streamer.loads_in_flight.contains(pos)) continue;
+        // A chunk back in the keep set that still shows its mesh needs no load, but whatever it simulated stopped
+        // while it was out of the set.
+        if (state.mesh == .active) {
+            try host.keepAgain(io, pos);
+            continue;
+        }
         streamer.loads.items[unique] = pos;
         unique += 1;
     }
@@ -523,7 +529,7 @@ fn unloadDetached(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, 
                 state.mesh = .edited;
             } else {
                 streamer.markActive(pos, state);
-                if (!current.keeps(pos)) try streamer.lingering.put(gpa, pos, {});
+                if (current.keeps(pos)) try host.keepAgain(io, pos) else try streamer.lingering.put(gpa, pos, {});
             }
         } else if (streamer.detachedShownElsewhere(pos)) {
             try host.removeMesh(io, pos);
@@ -566,6 +572,8 @@ const FakeHost = struct {
     fn removeMesh(host: *FakeHost, _: std.Io, pos: World.ChunkPos) !void {
         _ = host.meshes.remove(pos);
     }
+
+    fn keepAgain(_: *FakeHost, _: std.Io, _: World.ChunkPos) !void {}
 
     fn finish(host: *FakeHost, streamer: *ChunkStreamer, request: Request, meshed: bool) void {
         if (meshed) host.meshes.put(std.testing.allocator, request.pos, {}) catch @panic("OOM");

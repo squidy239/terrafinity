@@ -177,10 +177,24 @@ fn getBlocks(source: World.ChunkSource, _: std.Io, _: std.mem.Allocator, _: *Wor
         const grid_bytes = try self.getRow(self.chunk_grid_column, &key, &err_str) orelse continue;
         defer grid_bytes.deinit();
         if (grid_bytes.data.len != @sizeOf([ChunkSize][ChunkSize][ChunkSize]World.Block)) return error.Unrecoverable;
-        blocks.mergeGrid(@ptrCast(@alignCast(grid_bytes.data)), grid_buffer);
+        var grid: [ChunkSize][ChunkSize][ChunkSize]World.Block align(Chunk.Encoding.GridAlignment) = undefined;
+        replaceRetired(@ptrCast(&grid), @ptrCast(@alignCast(grid_bytes.data)));
+        blocks.mergeGrid(&grid, grid_buffer);
         return metadata;
     }
     return error.Unrecoverable;
+}
+
+/// The tag of the removed `fine_grass` marker, which older saves hold above grass and dirt.
+const retired_fine_grass_tag: Block.Tag = Block.invis_end - 3;
+
+/// Copies a saved grid, turning every retired block tag into air, so no tag outside `Block` reaches the world.
+fn replaceRetired(grid: *[ChunkSize * ChunkSize][ChunkSize]Block.Tag, saved: *const [ChunkSize * ChunkSize][ChunkSize]Block.Tag) void {
+    const Row = @Vector(ChunkSize, Block.Tag);
+    for (grid, saved) |*row, saved_row| {
+        const tags: Row = saved_row;
+        row.* = @select(Block.Tag, tags == @as(Row, @splat(retired_fine_grass_tag)), @as(Row, @splat(@backingInt(Block.air))), tags);
+    }
 }
 
 fn getRow(self: *@This(), column: rocksdb.ColumnFamily, key: *const ChunkKey, err_str: *?rocksdb.Data) error{Unrecoverable}!?rocksdb.Data {

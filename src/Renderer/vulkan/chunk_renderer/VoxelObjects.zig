@@ -784,7 +784,7 @@ pub fn writeParams(self: *VoxelObjects, frame_idx: u32, eye_whole: Vec3d) u32 {
         const placement = drawn.placement;
         const info = self.models.get(object.model);
         const palette_count = paletteCount(object);
-        for (palette[palette_word..][0..palette_count], object.palette) |*texture, block| texture.* = @intCast(indexer.indexOf(block));
+        for (palette[palette_word..][0..palette_count], object.palette) |*texture, block| texture.* = @intCast(indexer.indexOf(block.base()));
 
         // The other pool holds the last frame's bricks when that frame's submission used this pose.
         const key: ?PoseKey = .init(info.rig, object);
