@@ -7,6 +7,10 @@
 
 layout(early_fragment_tests) in;
 
+// The grass pipeline (ChunkRenderer.createGrassPipeline) sets it: every grass face is colored, so no texture is read,
+// and its blades take one shadow tap, since they are too small for a soft penumbra to show.
+layout(constant_id = 0) const bool grass_faces = false;
+
 layout(location = 0) out vec4 frag_color;
 
 layout(location = 2) perprimitiveEXT flat in uint face_info;
@@ -26,8 +30,8 @@ void main()
     float sun_day = pc.sun.w;
 
     // The fetch runs for colored faces too, at texture 0, so its implicit derivatives stay in uniform control flow.
-    bool colored = faceColored(face_info);
-    vec4 texel = texture(textures[nonuniformEXT(colored ? 0u : faceMaterial(face_info))], faceUv(frag_pos, face_info, pc.view));
+    bool colored = grass_faces || faceColored(face_info);
+    vec4 texel = grass_faces ? vec4(1.0) : texture(textures[nonuniformEXT(colored ? 0u : faceMaterial(face_info))], faceUv(frag_pos, face_info, pc.view));
     frag_color = colored ? vec4(faceColor(face_info), 1.0) : texel;
     if (meshletColorsOn()) frag_color.rgb = meshletDebugColor(faceDebugHash(face_info));
     // directionInwardNormal gives inward normals, so Lambert is dot(normal, -sun_dir).
@@ -41,7 +45,7 @@ void main()
             frag_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
         } else if (direct > 0.0) {
             // direct is 0 at night, where no shadow tile is valid, so it needs no taps.
-            float shadow = sampleShadow(frag_pos, normal, ndl);
+            float shadow = sampleShadow(frag_pos, normal, ndl, !grass_faces);
             direct *= shadow;
             // A cast shadow also takes the daylight's share of the sky light, so shadow opacity 1 is black. A face
             // turned from the sun keeps it: the map cannot tell that face's own block from a caster.

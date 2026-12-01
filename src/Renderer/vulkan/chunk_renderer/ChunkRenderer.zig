@@ -38,6 +38,26 @@ const list_finalize_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @emb
 const voxelize_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("voxelize_spv")));
 const composite_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("comp_vert_spv")));
 const composite_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("comp_frag_spv")));
+const grass_task_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("grass_task_spv")));
+const grass_mesh_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("grass_mesh_spv")));
+const grass_wind_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("grass_wind_spv")));
+
+/// The grass wind grid in device memory, which grass_wind.comp writes and grass.mesh reads later in the same frame. One
+/// buffer serves every frame slot: the frame reset's barriers order the previous frame's reads before the next write.
+const GrassWind = struct {
+    memory: *gpu.GpuMemory,
+    cells: []u32,
+    address: u64,
+
+    fn init(memory: *gpu.GpuMemory, dev: DeviceProxy) !GrassWind {
+        const cells = try memory.gpuOnly().alloc(u32, gpu.grass_wind_max_cells * gpu.grass_wind_max_cells);
+        return .{ .memory = memory, .cells = cells, .address = memory.deviceAddress(dev, .gpu_only, cells.ptr) };
+    }
+
+    fn deinit(self: GrassWind) void {
+        self.memory.gpuOnly().free(self.cells);
+    }
+};
 
 const RenderBufferKey = union(enum) {
     @"opaque": ChunkPos,
@@ -121,8 +141,12 @@ const Pipelines = struct {
     instance_cull: vk.Pipeline = .null_handle,
     list_finalize: vk.Pipeline = .null_handle,
     voxelize: vk.Pipeline = .null_handle,
+    /// Fills the grass wind grid each frame.
+    grass_wind: vk.Pipeline = .null_handle,
     @"opaque": vk.Pipeline = .null_handle,
     transparent: vk.Pipeline = .null_handle,
+    /// Draws the grass list's voxel blades in the final opaque pass.
+    grass: vk.Pipeline = .null_handle,
     /// Composes the opaque scene, the OIT targets, and the camera's medium into the swapchain image.
     composite: vk.Pipeline = .null_handle,
     /// The depth-only shadow pipeline, tagged with the ShadowRenderer.pipeline_version that built it.
@@ -149,6 +173,8 @@ pub const PassContext = struct {
     debug_overlay: Renderer.DebugOverlay,
     /// From `water.params`.
     water: gpu.WaterParams,
+    /// A zero radius draws no grass.
+    grass: gpu.GrassParams,
     /// `SkyRenderer.paramsAddress` for this frame slot.
     sky_params: u64,
     output_image: vk.Image,
@@ -173,6 +199,7 @@ pyramid: *DepthPyramid,
 texture_manager: textures.TextureManager,
 block_materials: BlockMaterials,
 voxel_objects: VoxelObjects,
+grass_wind: GrassWind,
 pipelines: Pipelines = .{},
 meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
 pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
@@ -230,6 +257,7 @@ pub fn init(
         .texture_manager = undefined,
         .block_materials = undefined,
         .voxel_objects = undefined,
+        .grass_wind = undefined,
     };
 
     self.pending_uploads_queue = std.Io.Queue(PendingMeshUpload).init(&self.pending_uploads_queue_buffer);
@@ -250,6 +278,9 @@ pub fn init(
 
     try self.voxel_objects.init(io, allocator, vk_ctx, memory, single_time, selected_pack);
     errdefer self.voxel_objects.deinit();
+
+    self.grass_wind = try .init(memory, vk_ctx.dev);
+    errdefer self.grass_wind.deinit();
 
     try self.createLayoutAndComputePipelines();
 }
@@ -295,6 +326,7 @@ pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
 
     self.destroyPipelines();
 
+    self.grass_wind.deinit();
     self.voxel_objects.deinit();
     self.block_materials.deinit();
     self.texture_manager.deinit();
@@ -317,7 +349,7 @@ fn destroyPipelines(self: *ChunkRenderer) void {
     const vkalloc = &self.vk_ctx.vkalloc;
     if (self.pipelines.shadow) |*shadow| core.destroyIfValid(self.dev, &shadow.pipeline, vkalloc);
     self.pipelines.shadow = null;
-    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.composite, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
+    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.grass, &self.pipelines.composite, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize, &self.pipelines.grass_wind }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.layout, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.frame_set_layout, vkalloc);
 }
@@ -346,7 +378,7 @@ pub fn addChunk(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, encoding:
     {
         const zone_mesh = tracy.Zone.begin(.{ .src = @src(), .name = "mesh" });
         defer zone_mesh.end();
-        try Mesher.mesh(bfa.allocator(), encoding, neighbor_faces, &output);
+        try Mesher.mesh(bfa.allocator(), encoding, neighbor_faces, self.block_materials.grassBlocks(), &output);
     }
 
     try self.addMesh(io, chunk_pos, output.get(.@"opaque"), output.get(.transparent));
@@ -450,7 +482,7 @@ fn recordMeshUpload(self: *ChunkRenderer, mesh: *const meshlet.Mesh, cmd: vk.Com
         .mesh = .{
             .byte_offset = face_alloc.offset,
             .byte_count = buffer_size,
-            .direction_ends = mesh.direction_ends,
+            .group_ends = mesh.group_ends,
             .gpu_index = 0,
         },
         .staging_slice = staging_slice,
@@ -932,6 +964,7 @@ fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
     self.pipelines.instance_cull = try self.createComputePipeline(instance_cull_spv);
     self.pipelines.list_finalize = try self.createComputePipeline(list_finalize_spv);
     self.pipelines.voxelize = try self.createComputePipeline(voxelize_spv);
+    self.pipelines.grass_wind = try self.createComputePipeline(grass_wind_spv);
 }
 
 /// Keeps the posed `objects` inside the camera-relative view `projview` and gives their bricks scene slots, then grows
@@ -971,6 +1004,26 @@ fn recordVoxelize(self: *ChunkRenderer, ctx: *const PassContext, work: u32) void
     }
     core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, scene_stages, .{ .shader_read = true });
     self.voxel_objects.recordDemandCopy(cmd, ctx.frame_idx);
+}
+
+/// Invocations along each side of a grass_wind.comp workgroup.
+const grass_wind_workgroup_side: u32 = 8;
+
+/// Fills the grass wind grid for this frame's grass draw. It runs after the frame reset, whose barriers order the
+/// previous frame's grass reads before this write.
+fn recordGrassWind(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const size = ctx.grass.wind_size;
+    if (size == 0 or ctx.grass.radius <= 0) return;
+    const cmd = ctx.cmd_buffer;
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "grass_wind" });
+        defer gpu_zone.end();
+        self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.grass_wind);
+        self.pushConstants(ctx, gpu.main_view, .early);
+        const groups = std.math.divCeil(u32, size, grass_wind_workgroup_side) catch unreachable;
+        self.dev.cmdDispatch(cmd, groups, groups, 1);
+    }
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .mesh_shader_ext = true }, .{ .shader_read = true });
 }
 
 fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
@@ -1195,6 +1248,7 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
         .layout = self.pipelines.layout,
         .samples = samples,
     });
+    try self.createGrassPipeline(opaque_frag, depth_format, samples);
 
     const transparent_frag = try core.createShaderModule(self.vk_ctx, transparent_frag_spv);
     defer self.dev.destroyShaderModule(transparent_frag, &self.vk_ctx.vkalloc);
@@ -1231,6 +1285,30 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
     // Build the depth-only shadow pipeline now that the shadow image exists. Otherwise the first frame to
     // schedule a shadow tile pays the full pipeline compile, a visible hitch. A no-op once the version matches.
     _ = self.ensureShadowPipeline();
+}
+
+/// Builds the grass pipeline, which shades its colored faces with the opaque fragment stage in the same pass.
+fn createGrassPipeline(self: *ChunkRenderer, opaque_frag: vk.ShaderModule, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
+    core.destroyIfValid(self.dev, &self.pipelines.grass, &self.vk_ctx.vkalloc);
+    const task = try core.createShaderModule(self.vk_ctx, grass_task_spv);
+    defer self.dev.destroyShaderModule(task, &self.vk_ctx.vkalloc);
+    const mesh = try core.createShaderModule(self.vk_ctx, grass_mesh_spv);
+    defer self.dev.destroyShaderModule(mesh, &self.vk_ctx.vkalloc);
+    // fragshader.frag's `grass_faces` (constant_id 0) skips the texture fetch and filters no shadow.
+    const grass_faces: vk.Bool32 = .true;
+    const entry: vk.SpecializationMapEntry = .{ .constant_id = 0, .offset = 0, .size = @sizeOf(vk.Bool32) };
+    const specialization: vk.SpecializationInfo = .{ .map_entry_count = 1, .p_map_entries = (&entry)[0..1], .data_size = @sizeOf(vk.Bool32), .p_data = &grass_faces };
+    self.pipelines.grass = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = .{ .mesh = .{ .task_module = task, .mesh_module = mesh } },
+        .frag_module = opaque_frag,
+        .frag_specialization = &specialization,
+        .color_formats = &.{self.vk_ctx.swapchain_format},
+        .blend_attachments = &.{core.opaque_blend_attachment},
+        .depth_format = depth_format,
+        .depth_test = true,
+        .layout = self.pipelines.layout,
+        .samples = samples,
+    });
 }
 
 /// Rebuilds the depth-only shadow pipeline when the shadow format or bias changed.
@@ -1287,6 +1365,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
         self.recordFrameReset(ctx);
     }
     self.recordVoxelize(ctx, voxel_work);
+    self.recordGrassWind(ctx);
 
     const main_lists = gpu.mainLists();
     {
@@ -1362,6 +1441,8 @@ fn recordLateOcclusion(self: *ChunkRenderer, ctx: *const PassContext, list: u32,
 
 /// Writes this frame's globals, the main view, and one view per scheduled shadow tile.
 fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: bool) void {
+    var grass = ctx.grass;
+    grass.wind = self.grass_wind.address;
     self.scene.writeGlobals(ctx.frame_idx, .{
         .faces = gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset,
         .voxel = self.voxel_objects.globalsAddresses(ctx.frame_idx),
@@ -1369,6 +1450,7 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
         .materials = self.block_materials.deviceAddress(),
         .sky = ctx.sky_params,
         .water = ctx.water,
+        .grass = grass,
     });
     const eye_block: [3]f32 = ctx.eye.block;
     const eye_fraction: [3]f32 = ctx.eye.fraction;
@@ -1558,6 +1640,12 @@ fn recordOpaquePass(self: *ChunkRenderer, ctx: *const PassContext, phase: gpu.Ph
     self.dev.cmdBindDescriptorSets(ctx.cmd_buffer, .graphics, self.pipelines.layout, texture_set, (&self.texture_manager.descriptor_set)[0..1], null);
     self.pushFrameSet(ctx, .graphics, self.pyramid.main, .none);
     self.recordDraw(ctx, gpu.main_view, phase, list);
+    // Grass draws in the final pass, so MSAA resolves it with the rest. Only camera-facing faces are emitted.
+    if (final and ctx.grass.radius > 0) {
+        self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.grass);
+        core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, .{ .compare_op = .greater, .write = true });
+        self.recordDraw(ctx, gpu.main_view, phase, gpu.grass_list);
+    }
 
     self.dev.cmdEndRendering(ctx.cmd_buffer);
 }
@@ -1604,7 +1692,7 @@ fn recordComposition(self: *ChunkRenderer, ctx: *const PassContext) void {
 }
 
 fn testRetire(key: RenderBufferKey) Publication {
-    const mesh: gpu.MeshBuffer = .{ .byte_offset = 0, .byte_count = 4, .direction_ends = @splat(1), .gpu_index = 0 };
+    const mesh: gpu.MeshBuffer = .{ .byte_offset = 0, .byte_count = 4, .group_ends = @splat(1), .gpu_index = 0 };
     return .{ .retire = .{ .mesh = mesh, .key = key } };
 }
 

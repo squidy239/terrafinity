@@ -636,9 +636,10 @@ void writeBrickOutput(uint brick_index, VoxelBrick brick, uint data_word, uint m
     instance.data_word = data_word;
     instance.meshlet_count = meshlet_count;
     instance.flags = instance_dynamic;
-    for (uint i = 0u; i < 3u; i++) instance.direction_ends[i] = ends[i];
+    for (uint i = 0u; i < 3u; i++) instance.group_ends[i] = ends[i];
+    // No grass: the grass group ends where the last direction does.
+    instance.group_ends[3] = ends[2] >> 16u;
     instance.pad0 = 0u;
-    instance.pad1 = 0u;
     InstanceWrites(pc.globals.instances).items[brick.instance] = instance;
 }
 

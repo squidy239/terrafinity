@@ -1,0 +1,290 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "meshlet.glsl"
+
+// Builds one part of one group of a grass cell's blades (gl_WorkGroupID.y: group * grassBladeParts + part). A blade
+// grows straight out of its face as a column of cubes on the block grid subdivided 2^shift times, where its level of
+// detail sets the shift. The wind leans each cube in whole cube steps, so a blade never leaves that lattice. Each run of
+// cubes at one lean is one box, drawn as its three camera-facing faces: seven vertices and six triangles. Every lane
+// builds one cube, so a workgroup keeps its lanes busy however few blades it holds.
+
+layout(local_size_x = 32) in;
+// grass_group_boxes boxes: 7 vertices and 6 triangles each.
+layout(triangles, max_vertices = 126, max_primitives = 108) out;
+
+// A blade's base is this share of its tip's color, like light lost deeper in the grass.
+const float grass_base_shade = 0.6;
+// Odd, so coprime with every sub-cell count (a power of 4): consecutive blades step through every sub-cell of the face,
+// edges included, before any repeats.
+const uint grass_sub_cell_step = 13u;
+// s_cube_flags bits: the lane's cube exists, and it starts a box.
+const uint cube_exists = 1u, cube_starts_box = 2u;
+
+taskPayloadSharedEXT GrassPayload payload;
+
+layout(location = 2) perprimitiveEXT flat out uint out_face_info[];
+
+// The workgroup's boxes, relative to the cell's block center, in the order their first cubes claim them.
+shared vec3 s_box_min[grass_group_boxes], s_box_size[grass_group_boxes];
+shared uint s_box_color[grass_group_boxes];
+shared uint s_box_count;
+// Each cube lane's cube_exists and cube_starts_box bits.
+shared uint s_cube_flags[grass_group_boxes];
+
+// The wind's lean, in blocks along world x and z, at `local` blocks from the center of world block `world_block`: a
+// bilinear read of the wind grid, clamped at its edges.
+vec2 sampleWind(ivec2 world_block, vec2 local) {
+    uint size = pc.globals.grass.wind_size;
+    int cells_per_block = 1 << pc.globals.grass.wind_shift;
+    vec2 cell = vec2(world_block * cells_per_block - grassWindOrigin()) + local * float(cells_per_block);
+    cell = clamp(cell, vec2(0.0), vec2(float(size - 1u)));
+    uvec2 low = uvec2(cell);
+    uvec2 high = min(low + 1u, uvec2(size - 1u));
+    vec2 f = cell - vec2(low);
+    GrassWindBuffer wind = GrassWindBuffer(pc.globals.grass.wind);
+    vec2 near_row = mix(unpackHalf2x16(wind.cells[low.y * size + low.x]), unpackHalf2x16(wind.cells[low.y * size + high.x]), f.x);
+    vec2 far_row = mix(unpackHalf2x16(wind.cells[high.y * size + low.x]), unpackHalf2x16(wind.cells[high.y * size + high.x]), f.x);
+    return mix(near_row, far_row, f.y);
+}
+
+uint packColor(vec3 color) {
+    uvec3 bytes = uvec3(clamp(color, 0.0, 1.0) * 255.0 + 0.5);
+    return bytes.r | (bytes.g << 8u) | (bytes.b << 16u) | (255u << 24u);
+}
+
+// What every blade this workgroup builds shares: its grass cell, its cube size, and which of its cubes it draws.
+struct BladeCell {
+    uint seed;
+    float height;
+    vec3 tip_color;
+    // The cell's world block, whose center the blade positions count from.
+    ivec2 world_block;
+    // The face the blades grow out of (meshlet.GrassEntry.direction).
+    uint direction;
+    // The height, relative to the block center, below which the fluid outside the face covers a cube.
+    float water_surface;
+    // Whether each blade reads the wind at its own root, or every blade at the block's center. Past the sway radius
+    // `sways` is false and the blades stand still.
+    bool lean_per_blade;
+    bool sways;
+    float voxel;
+    // Half the cell's block width: coarser chunk levels have blocks 2^level blocks wide.
+    float half_block;
+    uint sub_cells;
+    uint max_segments;
+    // Cubes from first_segment up to first_segment + slot_stride.
+    uint first_segment;
+    // Cube lanes per blade.
+    uint slot_stride;
+};
+
+// One blade, as every lane that builds one of its cubes derives it.
+struct Blade {
+    uvec3 axes;
+    bool outward_positive;
+    // The root cube's min corner relative to the block center, and the step from one cube to the next.
+    vec3 root;
+    float step;
+    uint segments;
+    vec3 color;
+    // The full bend at the tip, before the water's share.
+    vec3 pull;
+    // The cubes before `split` take `first_strength` of the pull, and the rest take `rest_strength`. Water covers a
+    // prefix of a top blade's cubes and a suffix of a side blade's, since a sagging blade only sinks.
+    uint split;
+    float first_strength;
+    float rest_strength;
+};
+
+Blade makeBlade(BladeCell cell, uint blade_index) {
+    Blade blade;
+    uint h = hashWord(cell.seed + blade_index * 0x9E3779B9u);
+    uint sub_cell = (cell.seed + blade_index * grass_sub_cell_step) % (cell.sub_cells * cell.sub_cells);
+    // The root cube sits on its sub-cell of the face, just outside it. The sub-cells span the face, or center one cube
+    // on it when a cube is wider than the block.
+    blade.axes = directionAxes(cell.direction);
+    blade.outward_positive = directionPositive(cell.direction);
+    blade.root = vec3(-0.5 * float(cell.sub_cells) * cell.voxel);
+    blade.root[blade.axes.y] += float(sub_cell % cell.sub_cells) * cell.voxel;
+    blade.root[blade.axes.z] += float(sub_cell / cell.sub_cells) * cell.voxel;
+    blade.root[blade.axes.x] = blade.outward_positive ? cell.half_block : -cell.half_block - cell.voxel;
+    blade.step = blade.outward_positive ? cell.voxel : -cell.voxel;
+    blade.segments = clamp(uint(round(cell.height * (0.55 + 0.45 * hashUnit(hashWord(h))) / cell.voxel)), 1u, cell.max_segments);
+    blade.color = cell.tip_color * (0.85 + 0.3 * hashUnit(hashWord(h ^ 0x68E31DA4u)));
+    // Near blades read the wind at their roots, so neighbors lean apart as a gust crosses them. Wind along a blade's own
+    // axis cannot bend it, so a side blade leans only across its face.
+    vec2 root_offset = cell.lean_per_blade ? blade.root.xz + 0.5 * cell.voxel : vec2(0.0);
+    vec2 lean = cell.sways ? sampleWind(cell.world_block, root_offset) : vec2(0.0);
+    // Gravity sags a side blade's tip by side_droop of its length. Along a top blade's own axis, gravity does nothing.
+    float blade_length = float(blade.segments) * cell.voxel;
+    blade.pull = vec3(lean.x, -pc.globals.grass.side_droop * blade_length, lean.y);
+    blade.pull[blade.axes.x] = 0.0;
+
+    // A cube under water takes only underwater_wind of the wind's and gravity's share, since water also holds a blade up.
+    // A cube counts as under water when its center, where the sag so far moved it, lies below the surface.
+    float underwater_wind = pc.globals.grass.underwater_wind;
+    float segments = float(blade.segments);
+    if (cell.direction == grass_top_direction) {
+        float covered = ceil((cell.water_surface - blade.root.y) / cell.voxel - 0.5);
+        blade.split = uint(clamp(covered, 0.0, segments));
+        blade.first_strength = underwater_wind;
+        blade.rest_strength = 1.0;
+        return blade;
+    }
+    // A side cube's center starts `clearance` above the surface and sinks by pull.y times its rise squared.
+    float clearance = blade.root.y + 0.5 * cell.voxel - cell.water_surface;
+    if (clearance < 0.0) blade.split = 0u;
+    else if (blade.pull.y >= 0.0) blade.split = blade.segments;
+    else blade.split = uint(min(floor(segments * sqrt(clearance / -blade.pull.y)) + 1.0, segments));
+    blade.first_strength = 1.0;
+    blade.rest_strength = underwater_wind;
+    return blade;
+}
+
+// The blade's bend after cube `segment`, rounded to whole cubes. The bend grows with the square of the rise, so the
+// sum over the cubes below collapses to the rise of the cube's tip, split at the water.
+vec3 cubeOffset(Blade blade, uint segment, float voxel) {
+    float segments = float(blade.segments);
+    float reach = float(segment + 1u) / segments;
+    float first = min(reach, float(blade.split) / segments);
+    vec3 bend = blade.pull * (blade.first_strength * first * first + blade.rest_strength * (reach * reach - first * first));
+    return round(bend / voxel) * voxel;
+}
+
+vec3 cubeMin(Blade blade, uint segment) {
+    vec3 cube = blade.root;
+    cube[blade.axes.x] += float(segment) * blade.step;
+    return cube;
+}
+
+// The corners of a box's three camera-facing faces: bit a set takes the far side along axis a.
+const uvec3 corner_far[7] = uvec3[](uvec3(0u), uvec3(1u, 0u, 0u), uvec3(0u, 1u, 0u), uvec3(0u, 0u, 1u), uvec3(1u, 1u, 0u), uvec3(1u, 0u, 1u), uvec3(0u, 1u, 1u));
+// Per face (its axis), the corner ring after corner 0, which every near face shares.
+const uvec3 face_rings[3] = uvec3[](uvec3(2u, 6u, 3u), uvec3(1u, 5u, 3u), uvec3(1u, 4u, 2u));
+
+void main() {
+    View view = pc.globals.views[pc.view];
+    Instance instance = pc.globals.instances.items[payload.instance];
+    WordBuffer words = WordBuffer(pc.globals.faces);
+    uint entry = payload.cells[gl_WorkGroupID.x];
+    uint header_word = instance.data_word + (entry & 0xFFFFu) * meshlet_header_words;
+    uint data_word = instance.data_word + words.words[header_word];
+    HeaderInfo header = headerInfo(words.words[header_word + 2u]);
+    uint face = words.words[data_word + (header.palette_count + 1u) / 2u + ((entry >> 16u) & 15u)];
+    uint lod = (entry >> 20u) & 15u;
+
+    // A grass cell is a +y face at its block: u is x, v is z, and the layer is y (meshlet.grass_group).
+    uvec3 cell = uvec3(face & 31u, (face >> 10u) & 31u, (face >> 5u) & 31u);
+    uint palette_entry = grassCellEntry(data_word, face);
+    Material material = pc.globals.materials.items[palette_entry & palette_texture_mask];
+    uint direction = grassEntryDirection(palette_entry);
+    uint water_level = (palette_entry >> 8u) & 31u;
+
+    // The camera's whole block plus whole offsets keeps the world block exact far from the origin. A coarser chunk level's
+    // blocks are `scale` (a power of two, at least 1) blocks wide, so their centers stay whole too.
+    float scale = instance.origin_scale.w;
+    vec3 block_whole = instanceWholeOffset(instance, view) + vec3(cell) * scale;
+    ivec2 world_block = pc.globals.water.eye_block + ivec2(block_whole.xz);
+    uint seed = hashWord(cellKey(world_block) ^ cell.y * 0xCB1AB31Fu ^ direction * 0x27D4EB2Fu);
+    int shift = grassShift(lod);
+    uint group_blades = grassGroupBlades(shift);
+    uint parts = grassBladeParts(shift);
+    BladeCell blade_cell;
+    blade_cell.voxel = grassVoxel(shift);
+    blade_cell.half_block = 0.5 * scale;
+    blade_cell.sub_cells = grassSubCells(shift, scale);
+    blade_cell.max_segments = grassMaxSegments(shift);
+    blade_cell.first_segment = (gl_WorkGroupID.y % parts) * grass_group_boxes;
+    blade_cell.slot_stride = grass_group_boxes / group_blades;
+    uint first_blade = (gl_WorkGroupID.y / parts) * group_blades;
+    blade_cell.seed = seed;
+    blade_cell.height = grassHeight(material);
+    blade_cell.tip_color = vec3(material.grass_color[0], material.grass_color[1], material.grass_color[2]);
+    blade_cell.world_block = world_block;
+    blade_cell.direction = direction;
+    // The fluid fills the block outside the face from that block's bottom: one block up for a top face.
+    float outside_bottom = direction == grass_top_direction ? blade_cell.half_block : -blade_cell.half_block;
+    blade_cell.water_surface = water_level == 0u ? -1e9 : outside_bottom + float(water_level) / 16.0 * scale;
+    // Near blades each read the wind at their own root. Farther out a block's blades share its center's lean, and past
+    // the sway radius they stand still.
+    vec3 eye_fraction = eyeFraction(view);
+    float camera_distance = length(block_whole - eye_fraction);
+    GrassParams grass = pc.globals.grass;
+    blade_cell.lean_per_blade = camera_distance < min(grass.block_sway_radius, grass.sway_radius);
+    blade_cell.sways = camera_distance < grass.sway_radius;
+    // Rounding the mean blade count up for a hashed share of cells keeps the density exact on average. Workgroups past
+    // the count draw nothing.
+    float mean_blades = grassMeanBlades(shift, scale);
+    uint blades = uint(mean_blades) + (hashUnit(hashWord(seed ^ 0xB5297A4Du)) < fract(mean_blades) ? 1u : 0u);
+    if (direction != grass_top_direction && grass.side_grass == 0u) blades = 0u;
+
+    // Lane `lane` builds cube first_segment + lane % slot_stride of the workgroup's blade lane / slot_stride. A cube
+    // starts a box at its part's first cube or where its rounded lean differs from the cube below.
+    uint lane = gl_LocalInvocationIndex;
+    uint blade_lane = lane / blade_cell.slot_stride;
+    uint segment = blade_cell.first_segment + lane % blade_cell.slot_stride;
+    uint blade_index = first_blade + blade_lane;
+    bool cube_lane = lane < group_blades * blade_cell.slot_stride;
+    Blade blade;
+    vec3 offset = vec3(0.0);
+    bool exists = cube_lane && blade_index < blades;
+    if (exists) {
+        blade = makeBlade(blade_cell, blade_index);
+        exists = segment < blade.segments;
+    }
+    bool starts_box = false;
+    if (exists) {
+        offset = cubeOffset(blade, segment, blade_cell.voxel);
+        starts_box = segment == blade_cell.first_segment || offset != cubeOffset(blade, segment - 1u, blade_cell.voxel);
+    }
+    if (lane == 0u) s_box_count = 0u;
+    if (cube_lane) s_cube_flags[lane] = (exists ? cube_exists : 0u) | (starts_box ? cube_starts_box : 0u);
+    barrier();
+
+    if (starts_box) {
+        // The box runs on through every following cube of the blade's lanes that exists and starts no box of its own.
+        uint last = lane;
+        uint blade_end = (blade_lane + 1u) * blade_cell.slot_stride;
+        while (last + 1u < blade_end && s_cube_flags[last + 1u] == cube_exists) last++;
+        uint last_segment = segment + (last - lane);
+        uint box = atomicAdd(s_box_count, 1u);
+        s_box_min[box] = (blade.outward_positive ? cubeMin(blade, segment) : cubeMin(blade, last_segment)) + offset;
+        vec3 size = vec3(blade_cell.voxel);
+        size[blade.axes.x] = float(last - lane + 1u) * blade_cell.voxel;
+        s_box_size[box] = size;
+        float rise = float(last_segment + 1u) / float(blade.segments);
+        s_box_color[box] = packColor(blade.color * mix(grass_base_shade, 1.0, rise));
+    }
+    barrier();
+
+    uint box_count = s_box_count;
+    SetMeshOutputsEXT(box_count * 7u, box_count * 6u);
+    // Colored faces never read the scale shift for a uv, but its 4 bits cannot hold a negative or large shift.
+    uint scale_shift = uint(clamp(shift, 0, 15));
+
+    for (uint vertex = lane; vertex < box_count * 7u; vertex += gl_WorkGroupSize.x) {
+        uint box = vertex / 7u;
+        vec3 box_min = s_box_min[box], box_size = s_box_size[box];
+        // The near side along each axis faces the camera, which sits at the origin.
+        bvec3 near_max = lessThan(block_whole - eye_fraction + box_min + 0.5 * box_size, vec3(0.0));
+        bvec3 far = bvec3(corner_far[vertex % 7u]);
+        vec3 corner = box_min + box_size * vec3(notEqual(near_max, far));
+        // Exact up to the fraction, like chunk faces, so blades stay put far from the origin.
+        precise vec3 position = (block_whole + corner) - eye_fraction;
+        gl_MeshVerticesEXT[vertex].gl_Position = view.projview * vec4(position, 1.0);
+    }
+
+    for (uint primitive = lane; primitive < box_count * 6u; primitive += gl_WorkGroupSize.x) {
+        uint box = primitive / 6u;
+        uint axis = (primitive % 6u) / 2u;
+        uvec3 ring = face_rings[axis];
+        uint base = box * 7u;
+        gl_PrimitiveTriangleIndicesEXT[primitive] = (primitive & 1u) == 0u
+            ? uvec3(base, base + ring.x, base + ring.y)
+            : uvec3(base, base + ring.y, base + ring.z);
+        bool near_max = block_whole[axis] - eye_fraction[axis] + s_box_min[box][axis] + 0.5 * s_box_size[box][axis] < 0.0;
+        uint face_direction = axis * 2u + (near_max ? 0u : 1u);
+        out_face_info[primitive] = packColoredFaceInfo(s_box_color[box], face_direction, scale_shift);
+    }
+}

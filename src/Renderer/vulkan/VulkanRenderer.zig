@@ -19,6 +19,7 @@ const OitCompositor = @import("OitCompositor.zig").OitCompositor;
 const ShadowRenderer = @import("shadow/ShadowRenderer.zig").ShadowRenderer;
 const SkyRenderer = @import("sky/SkyRenderer.zig").SkyRenderer;
 const water = @import("chunk_renderer/water.zig");
+const BlockMaterial = @import("chunk_renderer/BlockMaterials.zig").BlockMaterial;
 
 /// Starting sizes of the scene's instance slots and batch lists. Both grow on demand.
 const initial_scene_instances: u32 = 32768;
@@ -347,6 +348,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
             .eye = eye,
             .medium = medium,
         }),
+        .grass = grassParams(options.grass, self.chunk.block_materials.hostMaterials()),
         .output_image = frame_ctx.output_image,
         .output_view = frame_ctx.output_view,
         .targets = &self.targets,
@@ -361,6 +363,67 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
 
     try self.dev.endCommandBuffer(frame_ctx.cmd_buffer);
 }
+
+/// The grass shaders' inputs from the saved options and the loaded block `materials`, with every value in the range the
+/// shaders expect.
+fn grassParams(options: Renderer.GrassOptions, materials: []const BlockMaterial) gpu.GrassParams {
+    if (!options.enabled) return .{};
+    // @max turns a NaN from a hand-edited config into 0; height and sway have no upper limit.
+    const height = @max(options.height, 0);
+    var tallest: f32 = 0;
+    for (materials) |material| tallest = @max(tallest, material.grass_height);
+    const radius = @max(options.radius, 0);
+    const sway_radius = @max(options.sway_radius, 0);
+    const wind = windGrid(sway_radius);
+    const Options = Renderer.GrassOptions;
+    const shift = std.math.clamp(options.subdivisions, Options.min_subdivisions, Options.max_subdivisions);
+    return .{
+        .shift = shift,
+        // The farthest level is never finer than the nearest, and the levels fit grass.task's 4-bit level.
+        .end_shift = std.math.clamp(options.end_subdivisions, shift - (Options.max_levels - 1), shift),
+        .height = height,
+        .max_height = tallest * height,
+        .radius = radius,
+        .sway = @max(@abs(options.sway), 0),
+        .sway_radius = sway_radius,
+        .wind_size = wind.size,
+        .wind_shift = wind.shift,
+        .block_sway_radius = @max(options.block_sway_radius, 0),
+        .density = @max(options.density, 0),
+        .turn_frequency = 1 / @max(@abs(options.direction_size), min_wind_size),
+        .turn_speed = @max(@abs(options.direction_speed), 0),
+        .gust_frequency = 1 / @max(@abs(options.gust_size), min_wind_size),
+        .gust_speed = @max(@abs(options.gust_speed), 0),
+        .gust_strength = std.math.clamp(options.gust_strength, 0, 1),
+        .octaves = std.math.clamp(options.wind_octaves, 1, Options.max_octaves),
+        // The log split divides by it, and the nearest level must end inside the last.
+        .lod_near_radius = std.math.clamp(options.lod_near_radius, min_lod_near_radius, @max(radius, min_lod_near_radius)),
+        .lod_lambda = std.math.clamp(options.lod_lambda, 0, 1),
+        .underwater_wind = std.math.clamp(options.underwater_wind, 0, 1),
+        .side_grass = @intFromBool(options.side_grass),
+        .side_droop = std.math.clamp(options.side_droop, 0, 1),
+    };
+}
+
+/// The smallest wind feature, in blocks: below a block, every block leans independently.
+const min_wind_size: f32 = 1;
+
+/// The finest grass wind grid that covers `sway_radius` blocks on every side of the camera within
+/// `gpu.grass_wind_max_cells` cells per side. Past a 253-block radius the cells stay a block wide, and blades past the
+/// grid read its edge.
+fn windGrid(sway_radius: f32) struct { size: u32, shift: u32 } {
+    const wind_grid_margin: f32 = 2;
+    var shift: u32 = gpu.grass_wind_max_shift;
+    while (true) : (shift -= 1) {
+        // Both sides of the camera, plus wind_grid_margin, since the grid centers on the camera's whole block and a
+        // blade's root lies up to half a block from its block's center, and one cell at each edge for the bilinear read.
+        const cells = 2 * @ceil(std.math.ldexp(sway_radius + wind_grid_margin, @intCast(shift))) + 2;
+        if (cells <= gpu.grass_wind_max_cells or shift == 0)
+            return .{ .size = @intFromFloat(@min(cells, gpu.grass_wind_max_cells)), .shift = shift };
+    }
+}
+/// The nearest grass level's smallest radius, in blocks.
+const min_lod_near_radius: f32 = 0.5;
 
 /// Copies the last completed frame's GPU counters into the debug stats. Call it after this
 /// frame's `shadow.prepareFrame` so the shadow-tile counts are this frame's schedule.

@@ -13,7 +13,12 @@ const Row = @Int(.unsigned, ChunkSize);
 /// One chunk coordinate, 0 to `ChunkSize - 1`.
 const Coord = @Int(.unsigned, std.math.log2_int(usize, ChunkSize));
 const directions = std.enums.values(Direction);
+/// The face direction of each header group: the six directions, then grass cells, which sit on +y faces.
+const group_directions = directions[0..meshlet.direction_count].* ++ [_]Direction{.yplus};
 const block_indexer = std.enums.EnumIndexer(Block);
+
+/// The blocks whose material grows grass (`BlockMaterial.grass_height` above zero).
+pub const GrassBlocks = std.EnumSet(Block);
 
 /// Opaque faces draw in the depth-writing passes. Transparent faces draw in the blended pass.
 pub const Pass = enum { @"opaque", transparent };
@@ -70,8 +75,9 @@ const FaceRecord = struct {
     entry: meshlet.PaletteEntry,
 };
 
-/// Meshes the chunk into `output`, which must be empty. On error, `output` stays empty.
-pub fn mesh(allocator: std.mem.Allocator, encoding: Chunk.Encoding, noalias neighbor_faces: *const [6]Chunk.Encoding.Face, noalias output: *Output) !void {
+/// Meshes the chunk into `output`, which must be empty. Every exposed opaque top or side face of a block in `grass`
+/// that opens onto an invisible block or a fluid also gets a grass cell. On error, `output` stays empty.
+pub fn mesh(allocator: std.mem.Allocator, encoding: Chunk.Encoding, noalias neighbor_faces: *const [6]Chunk.Encoding.Face, grass: GrassBlocks, noalias output: *Output) !void {
     errdefer for (&output.meshes.values) |*mesh_value| {
         mesh_value.words.clearRetainingCapacity();
         mesh_value.* = .{ .words = mesh_value.words };
@@ -81,29 +87,39 @@ pub fn mesh(allocator: std.mem.Allocator, encoding: Chunk.Encoding, noalias neig
         .uniform => |block| {
             // An invisible uniform chunk has nothing to mesh. A fully covered one finds no exposed cell and packs nothing.
             if (!block.isVisible()) return;
-            try meshUniform(allocator, block, neighbor_faces, output);
+            try meshUniform(allocator, block, neighbor_faces, grass, output);
         },
-        .grid => |grid| try meshGrid(allocator, grid, neighbor_faces, output),
+        .grid => |grid| try meshGrid(allocator, grid, neighbor_faces, grass, output),
     }
 }
 
 /// Builds the exposure planes of a grid chunk, merges each layer, and packs both passes.
-fn meshGrid(allocator: std.mem.Allocator, grid: *align(Chunk.Encoding.GridAlignment) BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, output: *Output) !void {
+fn meshGrid(allocator: std.mem.Allocator, grid: *align(Chunk.Encoding.GridAlignment) BlockGrid, neighbor_faces: *const [6]Chunk.Encoding.Face, grass: GrassBlocks, output: *Output) !void {
     var records: std.ArrayList(FaceRecord) = .empty;
     defer records.deinit(allocator);
+    var grass_records: std.ArrayList(FaceRecord) = .empty;
+    defer grass_records.deinit(allocator);
     const cells = std.mem.bytesAsValue(Grid, std.mem.asBytes(grid));
     const has_fluid = Chunk.Encoding.containsFluid(.{ .grid = grid });
     var masks: CellMasks = undefined;
     computeCellMasks(cells, neighbor_faces, &masks);
     var exposure: Exposure = undefined;
     computeExposure(cells, neighbor_faces, &masks, &exposure);
+    // Merging consumes the planes, so the grass cells come first. Grass grows only on opaque blocks.
+    if (grass.count() > 0) {
+        inline for (grass_directions) |direction| {
+            for (&exposure.planes.getPtr(.@"opaque")[@backingInt(direction)], 0..) |*rows, layer| {
+                try appendGrassCells(allocator, direction, .{ .grid = grid }, neighbor_faces, grass, layer, rows, &grass_records);
+            }
+        }
+    }
 
     for (std.enums.values(Pass)) |pass| {
         records.clearRetainingCapacity();
         // Every merged face covers at least one exposed cell.
         try records.ensureUnusedCapacity(allocator, exposure.cell_counts.get(pass));
-        var record_ends: [meshlet.direction_count]usize = undefined;
-        inline for (directions, exposure.planes.getPtr(pass), &record_ends) |direction, *layers, *record_end| {
+        var record_ends: [meshlet.group_count]usize = undefined;
+        inline for (directions, exposure.planes.getPtr(pass), record_ends[0..meshlet.direction_count]) |direction, *layers, *record_end| {
             for (layers, 0..) |*rows, layer| {
                 mergeLayer(GridLayer(direction){ .cells = cells, .masks = &masks, .layer = layer }, @intCast(layer), rows, &records);
             }
@@ -113,12 +129,52 @@ fn meshGrid(allocator: std.mem.Allocator, grid: *align(Chunk.Encoding.GridAlignm
             }
             record_end.* = records.items.len;
         }
+        if (pass == .@"opaque") try records.appendSlice(allocator, grass_records.items);
+        record_ends[meshlet.grass_group] = records.items.len;
         try pack(allocator, records.items, record_ends, output.meshes.getPtr(pass));
     }
 }
 
+/// The faces grass grows out of: the top and the four sides, never the bottom. Top cells come first, so only one
+/// meshlet can mix tops and sides, and grass.task skips a meshlet whose first cell is a side while side grass is off.
+const grass_directions = [_]Direction{ .yplus, .xplus, .xminus, .zplus, .zminus };
+
+/// Whether grass grows from a face opening onto `outside`: air, or a fluid it shows through.
+fn growsInto(outside: Block) bool {
+    return !outside.isVisible() or outside.isFluid();
+}
+
+/// Appends a grass cell for every exposed face in `rows` (`direction`'s layer `layer`) whose block grows grass and
+/// opens onto an invisible block or a fluid, so grass grows into air and water but never against a visible block.
+fn appendGrassCells(allocator: std.mem.Allocator, comptime direction: Direction, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face, grass: GrassBlocks, layer: usize, rows: *const [ChunkSize]Row, records: *std.ArrayList(FaceRecord)) !void {
+    for (rows, 0..) |row, u| {
+        var bits = row;
+        while (bits != 0) : (bits &= bits - 1) {
+            const cell = cellPosition(direction, layer, u, @ctz(bits));
+            const position: [3]usize = .{ cell[0], cell[1], cell[2] };
+            const block = cellAt(encoding, position);
+            const outside = neighborBlock(encoding, neighbor_faces, position, direction);
+            if (!grass.contains(block) or !growsInto(outside)) continue;
+            const entry: meshlet.GrassEntry = .{
+                .texture = @intCast(block_indexer.indexOf(block.base())),
+                .direction = direction,
+                .water_level = outside.fluidLevel() orelse 0,
+            };
+            // Every cell sits at its block as a 1x1 +y face (meshlet.grass_group).
+            try records.append(allocator, .{ .entry = @bitCast(entry), .face = .{
+                .u = cell[0],
+                .v = cell[2],
+                .layer = cell[1],
+                .u_extent_minus_one = 0,
+                .v_extent_minus_one = 0,
+                .palette_index = 0,
+            } });
+        }
+    }
+}
+
 /// Only the boundary layers of a uniform chunk can show a face. The mesher builds and merges only those layers.
-fn meshUniform(allocator: std.mem.Allocator, block: Block, neighbor_faces: *const [6]Chunk.Encoding.Face, output: *Output) !void {
+fn meshUniform(allocator: std.mem.Allocator, block: Block, neighbor_faces: *const [6]Chunk.Encoding.Face, grass: GrassBlocks, output: *Output) !void {
     var records: std.ArrayList(FaceRecord) = .empty;
     defer records.deinit(allocator);
     const material = @backingInt(block);
@@ -130,15 +186,26 @@ fn meshUniform(allocator: std.mem.Allocator, block: Block, neighbor_faces: *cons
             cell_count += @popCount(row.*);
         }
     }
+    // Merging consumes the boundary rows, so the grass cells come first.
+    var grass_records: std.ArrayList(FaceRecord) = .empty;
+    defer grass_records.deinit(allocator);
+    if (!block.isTransparent() and grass.contains(block)) {
+        inline for (grass_directions) |direction| {
+            const layer: usize = if (@backingInt(direction) % 2 == 0) ChunkSize - 1 else 0;
+            try appendGrassCells(allocator, direction, .{ .uniform = block }, neighbor_faces, grass, layer, &boundaries[@backingInt(direction)], &grass_records);
+        }
+    }
     try records.ensureUnusedCapacity(allocator, cell_count);
-    var record_ends: [meshlet.direction_count]usize = undefined;
-    inline for (directions, &boundaries, &record_ends) |direction, *rows, *record_end| {
+    var record_ends: [meshlet.group_count]usize = undefined;
+    inline for (directions, &boundaries, record_ends[0..meshlet.direction_count]) |direction, *rows, *record_end| {
         // Plus directions sit at even values.
         const layer: Coord = if (@backingInt(direction) % 2 == 0) ChunkSize - 1 else 0;
         mergeLayer(UniformLayer{ .material = material }, layer, rows, &records);
         if (block.isFluid()) try appendStepFaces(allocator, direction, .{ .uniform = block }, neighbor_faces, &records, cell_count);
         record_end.* = records.items.len;
     }
+    try records.appendSlice(allocator, grass_records.items);
+    record_ends[meshlet.grass_group] = records.items.len;
     const pass: Pass = if (block.isTransparent()) .transparent else .@"opaque";
     try pack(allocator, records.items, record_ends, output.meshes.getPtr(pass));
 }
@@ -350,8 +417,8 @@ fn mergeLayer(reader: anytype, layer: Coord, noalias rows: *[ChunkSize]Row, noal
     }
 }
 
-/// Packs direction-sorted faces: every header first, then each meshlet's palette and faces.
-fn pack(allocator: std.mem.Allocator, records: []const FaceRecord, record_ends: [meshlet.direction_count]usize, mesh_out: *meshlet.Mesh) !void {
+/// Packs group-sorted faces: every header first, then each meshlet's palette and faces.
+fn pack(allocator: std.mem.Allocator, records: []const FaceRecord, record_ends: [meshlet.group_count]usize, mesh_out: *meshlet.Mesh) !void {
     if (records.len == 0) return;
     var meshlet_count: usize = 0;
     var record_start: usize = 0;
@@ -366,7 +433,7 @@ fn pack(allocator: std.mem.Allocator, records: []const FaceRecord, record_ends: 
 
     var meshlet_index: usize = 0;
     record_start = 0;
-    inline for (directions, record_ends, &mesh_out.direction_ends) |direction, record_end, *direction_end| {
+    inline for (group_directions, record_ends, &mesh_out.group_ends) |direction, record_end, *group_end| {
         var chunk_start = record_start;
         while (chunk_start < record_end) : (chunk_start += meshlet.max_faces) {
             const chunk = records[chunk_start..@min(chunk_start + meshlet.max_faces, record_end)];
@@ -374,7 +441,7 @@ fn pack(allocator: std.mem.Allocator, records: []const FaceRecord, record_ends: 
             @memcpy(words.items[meshlet_index * meshlet.header_words ..][0..meshlet.header_words], std.mem.bytesAsSlice(u32, std.mem.asBytes(&header)));
             meshlet_index += 1;
         }
-        direction_end.* = @intCast(meshlet_index);
+        group_end.* = @intCast(meshlet_index);
         record_start = record_end;
     }
 }
@@ -544,6 +611,94 @@ test "Compare openMask vs meshOne" {
 
 const air_neighbors: [6]Chunk.Encoding.Face = @splat(.{ .uniform = .air });
 const air_grid: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.air)));
+const test_grass: GrassBlocks = .initOne(.grass);
+
+const GrassCell = struct { position: [3]Coord, entry: meshlet.GrassEntry };
+
+/// A mesh's grass cells. Fails unless every cell is a 1x1 face, which the meshlet bounds rely on.
+fn grassCells(allocator: std.mem.Allocator, mesh_value: *const meshlet.Mesh) ![]GrassCell {
+    var cells: std.ArrayList(GrassCell) = .empty;
+    errdefer cells.deinit(allocator);
+    for (mesh_value.group_ends[meshlet.grass_group - 1]..mesh_value.group_ends[meshlet.grass_group]) |index| {
+        const header = mesh_value.header(index);
+        for (mesh_value.faces(header)) |face| {
+            try std.testing.expectEqual(0, face.u_extent_minus_one);
+            try std.testing.expectEqual(0, face.v_extent_minus_one);
+            try cells.append(allocator, .{
+                .position = cellPosition(.yplus, face.layer, face.u, face.v),
+                .entry = @bitCast(mesh_value.paletteEntry(header, face.palette_index)),
+            });
+        }
+    }
+    return cells.toOwnedSlice(allocator);
+}
+
+/// The water level of the grass cell growing from `direction` of the block at `position`, or null when none grows.
+fn grassWaterLevel(cells: []const GrassCell, position: [3]Coord, direction: Direction) ?u5 {
+    for (cells) |cell| {
+        if (std.mem.eql(Coord, &cell.position, &position) and cell.entry.direction == direction) return cell.entry.water_level;
+    }
+    return null;
+}
+
+/// How many of `cells` grow from `direction`.
+fn grassCount(cells: []const GrassCell, direction: Direction) usize {
+    var count: usize = 0;
+    for (cells) |cell| count += @intFromBool(cell.entry.direction == direction);
+    return count;
+}
+
+test "grass grows from a grass block's top and sides into air or water only" {
+    var grid align(Chunk.Encoding.GridAlignment) = air_grid;
+    // In open air: the top and all four sides.
+    grid[1][4][1] = .grass;
+    // Under stone: only the sides. Dirt grows none.
+    grid[3][4][3] = .grass;
+    grid[3][5][3] = .stone;
+    grid[7][4][7] = .dirt;
+    // Under water: the top records the level above it.
+    grid[5][4][5] = .grass;
+    grid[5][5][5] = .water_16;
+    // A side into shallow water records that water's level.
+    grid[12][4][12] = .grass;
+    grid[13][4][12] = .water_4;
+    // On the chunk's last x row, a side reads the neighbor face and the cell stays inside the meshlet bounds.
+    grid[ChunkSize - 1][4][3] = .grass;
+    grid[ChunkSize - 1][5][3] = .water_16;
+    grid[9][ChunkSize - 1][9] = .grass;
+    var output: Output = .{};
+    defer output.deinit(std.testing.allocator);
+    try mesh(std.testing.allocator, .{ .grid = &grid }, &air_neighbors, test_grass, &output);
+    const cells = try grassCells(std.testing.allocator, output.get(.@"opaque"));
+    defer std.testing.allocator.free(cells);
+    try std.testing.expectEqual(5 + 4 + 5 + 5 + 5 + 5, cells.len);
+    try std.testing.expectEqual(0, grassWaterLevel(cells, .{ 1, 4, 1 }, .yplus));
+    try std.testing.expectEqual(null, grassWaterLevel(cells, .{ 3, 4, 3 }, .yplus));
+    try std.testing.expectEqual(0, grassWaterLevel(cells, .{ 3, 4, 3 }, .zminus));
+    try std.testing.expectEqual(16, grassWaterLevel(cells, .{ 5, 4, 5 }, .yplus));
+    try std.testing.expectEqual(4, grassWaterLevel(cells, .{ 12, 4, 12 }, .xplus));
+    try std.testing.expectEqual(0, grassWaterLevel(cells, .{ ChunkSize - 1, 4, 3 }, .xplus));
+    try std.testing.expectEqual(16, grassWaterLevel(cells, .{ ChunkSize - 1, 4, 3 }, .yplus));
+    try std.testing.expectEqual(0, grassCount(cells, .yminus));
+    try std.testing.expectEqual(output.get(.transparent).group_ends[meshlet.grass_group - 1], output.get(.transparent).group_ends[meshlet.grass_group]);
+
+    var uniform_output: Output = .{};
+    defer uniform_output.deinit(std.testing.allocator);
+    try mesh(std.testing.allocator, .{ .uniform = .grass }, &air_neighbors, test_grass, &uniform_output);
+    const uniform_cells = try grassCells(std.testing.allocator, uniform_output.get(.@"opaque"));
+    defer std.testing.allocator.free(uniform_cells);
+    try std.testing.expectEqual(5 * ChunkSize * ChunkSize, uniform_cells.len);
+
+    var covered_neighbors = air_neighbors;
+    covered_neighbors[@backingInt(Direction.yplus)] = .{ .uniform = .stone };
+    var covered_output: Output = .{};
+    defer covered_output.deinit(std.testing.allocator);
+    try mesh(std.testing.allocator, .{ .uniform = .grass }, &covered_neighbors, test_grass, &covered_output);
+    const covered_cells = try grassCells(std.testing.allocator, covered_output.get(.@"opaque"));
+    defer std.testing.allocator.free(covered_cells);
+    try std.testing.expectEqual(0, grassCount(covered_cells, .yplus));
+    try std.testing.expectEqual(4 * ChunkSize * ChunkSize, covered_cells.len);
+}
 
 /// The neighbor block across `direction` from `position`, read from the grid or face.
 fn neighborBlock(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face, position: [3]usize, direction: Direction) Block {
@@ -579,7 +734,7 @@ fn checkCoverage(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encod
         const mesh_value = output.get(pass);
         var covered: [meshlet.direction_count][ChunkSize][ChunkSize][ChunkSize]bool = @splat(@splat(@splat(@splat(false))));
         var direction_start: usize = 0;
-        for (mesh_value.direction_ends, directions) |direction_end, direction| {
+        for (mesh_value.group_ends[0..meshlet.direction_count], directions) |direction_end, direction| {
             for (direction_start..direction_end) |index| {
                 const header = mesh_value.header(index);
                 std.debug.assert(header.info.direction == direction);
@@ -616,7 +771,7 @@ fn checkCoverage(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encod
 fn meshAndCount(encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) ![2]usize {
     var output: Output = .{};
     defer output.deinit(std.testing.allocator);
-    try mesh(std.testing.allocator, encoding, neighbor_faces, &output);
+    try mesh(std.testing.allocator, encoding, neighbor_faces, test_grass, &output);
     checkCoverage(encoding, neighbor_faces, &output);
     var counts: [2]usize = @splat(0);
     for (std.enums.values(Pass), &counts) |pass, *count| {
@@ -702,7 +857,7 @@ test "MeshBehavior - transparent routing" {
     _ = try meshAndCount(.{ .grid = &stairs }, &air_neighbors);
     var stair_output: Output = .{};
     defer stair_output.deinit(std.testing.allocator);
-    try mesh(std.testing.allocator, .{ .grid = &stairs }, &air_neighbors, &stair_output);
+    try mesh(std.testing.allocator, .{ .grid = &stairs }, &air_neighbors, test_grass, &stair_output);
     const stair_water = stair_output.get(.transparent);
     var coats: usize = 0;
     for (0..stair_water.meshletCount()) |index| {
@@ -733,9 +888,9 @@ test "MeshBehavior - transparent routing" {
     _ = try meshAndCount(.{ .grid = &steps_grid }, &air_neighbors);
     var output: Output = .{};
     defer output.deinit(std.testing.allocator);
-    try mesh(std.testing.allocator, .{ .grid = &grid }, &air_neighbors, &output);
+    try mesh(std.testing.allocator, .{ .grid = &grid }, &air_neighbors, test_grass, &output);
     const water = output.get(.transparent);
-    const steps = for (water.direction_ends, 0..) |end, direction| {
+    const steps = for (water.group_ends, 0..) |end, direction| {
         if (direction == @backingInt(Direction.xplus)) break water.header(end - 1);
     } else unreachable;
     try std.testing.expectEqual(meshlet.PaletteEntry{ .texture = @intCast(block_indexer.indexOf(Block.water_16)), .rise = 4 }, @as(meshlet.PaletteEntry, @bitCast(water.paletteEntry(steps, water.faces(steps)[water.faces(steps).len - 1].palette_index))));
@@ -747,9 +902,10 @@ fn meshAllocationFailure(allocator: std.mem.Allocator) !void {
         row[(x + y) % ChunkSize] = .stone;
     };
     grid[3][3][3] = .water_16;
+    grid[5][5][9] = .grass;
     var output: Output = .{};
     defer output.deinit(allocator);
-    try mesh(allocator, .{ .grid = &grid }, &air_neighbors, &output);
+    try mesh(allocator, .{ .grid = &grid }, &air_neighbors, test_grass, &output);
 }
 
 test "mesh checkAllAllocationFailures" {
@@ -759,7 +915,7 @@ test "mesh checkAllAllocationFailures" {
 fn meshUniformAllocationFailure(allocator: std.mem.Allocator) !void {
     var output: Output = .{};
     defer output.deinit(allocator);
-    try mesh(allocator, .{ .uniform = .stone }, &air_neighbors, &output);
+    try mesh(allocator, .{ .uniform = .stone }, &air_neighbors, test_grass, &output);
 }
 
 test "mesh uniform checkAllAllocationFailures" {
@@ -813,11 +969,11 @@ pub fn benchmark(io: std.Io, allocator: std.mem.Allocator, iterations: usize) !v
             var scratch_allocator: std.heap.BufferFirstAllocator = .init(&scratch, allocator);
             var timed: Output = .{};
             defer timed.deinit(scratch_allocator.allocator());
-            try mesh(scratch_allocator.allocator(), case.encoding, &air_neighbors, &timed);
+            try mesh(scratch_allocator.allocator(), case.encoding, &air_neighbors, test_grass, &timed);
             std.mem.doNotOptimizeAway(timed.get(.@"opaque").words.items.len);
         }
         const new_us = @as(f64, @floatFromInt(new_start.untilNow(io, .awake).nanoseconds)) / per_call / std.time.ns_per_us;
-        try mesh(allocator, case.encoding, &air_neighbors, &output);
+        try mesh(allocator, case.encoding, &air_neighbors, test_grass, &output);
         var face_count: usize = 0;
         var meshlet_count: usize = 0;
         for (&output.meshes.values) |*mesh_value| {
@@ -870,7 +1026,7 @@ test "benchmark mesh phases" {
         var output: Output = .{};
         defer output.deinit(std.testing.allocator);
         const start: std.Io.Timestamp = .now(io, .awake);
-        try meshUniform(std.testing.allocator, .stone, &air_neighbors, &output);
+        try meshUniform(std.testing.allocator, .stone, &air_neighbors, test_grass, &output);
         totals[3] += @intCast(start.untilNow(io, .awake).nanoseconds);
     }
     std.debug.print("phases ns: masks {d} exposure {d} merge {d} uniform mesh {d}\n", .{ totals[0] / iterations, totals[1] / iterations, totals[2] / iterations, totals[3] / iterations });

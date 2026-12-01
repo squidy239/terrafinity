@@ -15,6 +15,9 @@ const uint batch_meshlets = 32u; // gpu.batch_meshlets
 
 const uint phase_early = 0u, phase_late = 1u, phase_transparent = 2u;
 
+// The grass header group (meshlet.grass_group) and the main view's grass list (gpu.grass_list).
+const uint group_grass = 6u, grass_list = 3u;
+
 const uint view_occlusion = 1u, view_shadow = 2u;
 
 // A dynamic instance is a GPU-voxelized object (voxelize.comp): its meshlets live in `dynamic_faces`, it draws only
@@ -36,10 +39,9 @@ struct Instance {
     // 0 marks an inactive slot.
     uint meshlet_count;
     uint flags;
-    // Exclusive meshlet end per direction, two u16 per word.
-    uint direction_ends[3];
+    // Exclusive meshlet end per group (the six directions, then grass), two u16 per word.
+    uint group_ends[4];
     uint pad0;
-    uint pad1;
 };
 
 struct View {
@@ -98,16 +100,81 @@ struct MeshletPayload {
     uint meshlets[batch_meshlets];
 };
 
+// Grass blades (grass.task, grass.mesh) grow out of a grass block's open top and side faces as stacks of cubes 2^-shift
+// blocks wide (`grassShift`). A blade grows its material's relative grass_height times `height` blocks, at most
+// `max_height` (`GrassParams`), or one cube when a cube is longer. The wind leans a blade's tip at most `sway` blocks,
+// rounded to whole cubes. The CPU (`VulkanRenderer.grassParams`) keeps every parameter in range.
+
+// The face direction of top grass cells (meshlet.Direction.yplus). Every other grass cell grows from a side.
+const uint grass_top_direction = 2u;
+// Cubes one grass.mesh workgroup draws. A workgroup holds as many whole blades as fit, and a blade taller than this
+// spans several workgroups, so a cell may take many.
+const uint grass_group_boxes = 18u;
+// Workgroups per cell stay within the guaranteed dispatch limits: 65535 per dimension and 2^22 in total, with up to
+// batch_meshlets * meshlet_max_faces (512) cells per task workgroup.
+const uint grass_max_groups = (1u << 22u) / (batch_meshlets * meshlet_max_faces);
+// The most cubes one cell's workgroups can draw. It caps both a cell's blade count and a blade's cube count, and keeps
+// their float-to-uint conversions in range.
+const float grass_max_cell_cubes = float(grass_max_groups * grass_group_boxes);
+
+// Task to mesh: one grass cell per mesh workgroup row (gl_WorkGroupID.y picks the cell's blade group and blade part).
+// Each entry packs the meshlet (bits 0..15), the cell within it (16..19), and the level of detail (20..23).
+struct GrassPayload {
+    uint instance;
+    uint cells[batch_meshlets * meshlet_max_faces];
+};
+
 // Mirrors BlockMaterials.BlockMaterial: one block's material, indexed by its texture.
 struct Material {
     float density;
     float reflectance;
     float waves;
-    float pad3;
+    // Blade height in blocks of the grass on the block's open top faces. Zero grows none.
+    float grass_height;
     vec3 volume_color;
     float caustics;
     float refraction_index;
-    float pad0, pad1, pad2;
+    // The grass blades' tip color, raw like the block textures.
+    float grass_color[3];
+};
+
+// Mirrors gpu.GrassParams: the grass radius in blocks (0 draws none), how far the wind leans a blade's tip in blocks,
+// the share of a face the blades' roots cover, and the nearest level's cube size as subdivisions per block (signed).
+struct GrassParams {
+    float radius;
+    float sway;
+    float density;
+    int shift;
+    // The wind noise (grass.mesh `windLean`): lattice cells per block and per second for the direction and the gusts, how
+    // much the gusts vary the lean (0 none, 1 down to calm), and noise octaves.
+    float turn_frequency;
+    float turn_speed;
+    float gust_frequency;
+    float gust_speed;
+    float gust_strength;
+    uint octaves;
+    // The levels of detail: the nearest level's radius in blocks and the PSSM-style split blend (grassLodEnd).
+    float lod_near_radius;
+    float lod_lambda;
+    // How strongly the wind moves a blade's cubes under water.
+    float underwater_wind;
+    // Nonzero draws blades out of side faces; zero draws only the tops (the cells stay meshed, so toggling needs no remesh).
+    uint side_grass;
+    // How far a side blade's tip sags under gravity, as a share of the blade's length (at most 1).
+    float side_droop;
+    // The blade length in blocks of a material whose relative grass_height is 1, and the longest blade any material grows.
+    float height;
+    float max_height;
+    // The farthest level's subdivisions (at most `shift`, and signed: -1 gives 2-block cubes).
+    int end_shift;
+    // Blocks from the camera past which blades do not sway, and past which every blade of a block leans together.
+    float sway_radius;
+    float block_sway_radius;
+    // The wind grid (grass_wind.comp): cells per side (0 when grass is off), 2^wind_shift cells per block, and the
+    // address of its packed half-float leans.
+    uint wind_size;
+    uint wind_shift;
+    uvec2 wind;
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer MaterialBuffer {
@@ -161,6 +228,11 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer WordBuffer {
     uint words[];
 };
 
+// The grass wind grid: one packHalf2x16 lean (blocks along world x and z) per cell, row by row along z.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer GrassWindBuffer {
+    uint cells[];
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer BatchBuffer {
     uvec2 items[];
 };
@@ -194,6 +266,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     // This frame slot's sky params (sky.glsl `SkyParams`), as an address: shaders construct it into a local.
     uvec2 sky;
     WaterParams water;
+    GrassParams grass;
     View views[];
 };
 
@@ -330,8 +403,8 @@ vec2 faceUv(vec3 frag_pos, uint face_info, uint view_index) {
     return vec2(frag_pos[axes.y] + shift[axes.y], frag_pos[axes.z] + shift[axes.z]) * float(1u << faceScaleShift(face_info));
 }
 
-uint directionEnd(Instance instance, uint direction) {
-    return (instance.direction_ends[direction >> 1u] >> ((direction & 1u) << 4u)) & 0xFFFFu;
+uint groupEnd(Instance instance, uint group) {
+    return (instance.group_ends[group >> 1u] >> ((group & 1u) << 4u)) & 0xFFFFu;
 }
 
 // Header info word: direction 0..2, face count-1 3..7, palette count-1 8..12, colored 13 (meshlet.Info).
@@ -378,6 +451,133 @@ bool boxInFrustum(View view, vec3 box_min, vec3 box_max) {
         if (dot(plane.xyz, mix(box_min, box_max, greaterThan(plane.xyz, vec3(0.0)))) + plane.w < 0.0) return false;
     }
     return true;
+}
+// Levels of detail: the nearest level's cubes are 2^-shift blocks wide, and each level farther out has one subdivision
+// fewer, down to `end_shift`. Both may be negative: -1 gives 2-block cubes. The CPU keeps end_shift at most shift.
+uint grassLodCount() {
+    return uint(pc.globals.grass.shift - pc.globals.grass.end_shift) + 1u;
+}
+
+int grassShift(uint lod) {
+    return pc.globals.grass.shift - int(min(lod, grassLodCount() - 1u));
+}
+
+// The far end of level `lod` in blocks from the camera. Like the shadow cascades, the levels run from
+// `lod_near_radius` out to `radius`, blending log (lambda 1) and even (lambda 0) splits.
+float grassLodEnd(uint lod) {
+    GrassParams grass = pc.globals.grass;
+    uint count = grassLodCount();
+    if (lod + 1u >= count) return grass.radius;
+    float near = grass.lod_near_radius;
+    float t = float(lod) / float(count - 1u);
+    return mix(mix(near, grass.radius, t), near * pow(grass.radius / near, t), grass.lod_lambda);
+}
+
+// The level whose band holds `distance`.
+uint grassLod(float distance) {
+    uint count = grassLodCount();
+    for (uint lod = 0u; lod + 1u < count; lod++) {
+        if (distance < grassLodEnd(lod)) return lod;
+    }
+    return count - 1u;
+}
+
+// A grass cube's width in blocks.
+float grassVoxel(int shift) {
+    return exp2(-float(shift));
+}
+
+// Cube-wide sub-cells along each axis of a face of a block `scale` blocks wide (coarser chunk levels have wider blocks):
+// one when a cube is that wide or wider.
+uint grassSubCells(int shift, float scale) {
+    // The cap keeps the squared count, which grass.mesh steps blades through, inside a uint.
+    return uint(clamp(scale / grassVoxel(shift), 1.0, 32768.0));
+}
+
+// The most cubes a blade stacks: `max_height`'s worth, at least one, and at most grass_max_cell_cubes, since
+// `max_height` has no upper limit.
+uint grassMaxSegments(int shift) {
+    return uint(clamp(pc.globals.grass.max_height / grassVoxel(shift), 1.0, grass_max_cell_cubes));
+}
+
+// A material's blade length in blocks, before each blade's random share of it. `max_height` is the tallest of these.
+float grassHeight(Material material) {
+    return material.grass_height * pc.globals.grass.height;
+}
+
+// Grows the box around grass blocks (`blocks_min` to `blocks_max`, camera-relative) to hold every blade out of their
+// top and side faces: the longest blade plus its lean, rounded up a cube of the coarsest level, on every side but the
+// bottom, where only a side blade's sag reaches. A cube wider than a block centers on its face, so it overhangs the
+// block by half its width past the face's edges.
+void grassBox(vec3 blocks_min, vec3 blocks_max, out vec3 box_min, out vec3 box_max) {
+    float voxel = grassVoxel(grassShift(grassLodCount() - 1u));
+    float longest = max(pc.globals.grass.max_height, voxel);
+    float grow = longest + pc.globals.grass.sway + voxel;
+    float sag = pc.globals.grass.side_droop * longest + voxel;
+    box_min = blocks_min - vec3(grow, sag + voxel, grow);
+    box_max = blocks_max + vec3(grow);
+}
+
+// Whole blades one workgroup draws, at least one.
+uint grassGroupBlades(int shift) {
+    return max(grass_group_boxes / grassMaxSegments(shift), 1u);
+}
+
+// Workgroups one blade's cubes span: more than one only when a blade can stack more than grass_group_boxes cubes.
+uint grassBladeParts(int shift) {
+    return (grassMaxSegments(shift) + grass_group_boxes - 1u) / grass_group_boxes;
+}
+
+// Blades a cell grows on average on a face of a block `scale` blocks wide: `GrassParams.density` is the share of the
+// face their roots cover, so the count follows the cube and face sizes but not the blades' height. Density has no upper
+// limit, so the mean stops at grass_max_cell_cubes.
+float grassMeanBlades(int shift, float scale) {
+    float cubes_across = scale / grassVoxel(shift);
+    return min(pc.globals.grass.density * cubes_across * cubes_across, grass_max_cell_cubes);
+}
+
+// A grass cell's palette entry (meshlet.GrassEntry: texture 0..4, direction 5..7, water level 8..12), found through
+// the palette index in its face word. Grass cells live only in static chunk meshes, so it reads the face buffer.
+uint grassCellEntry(uint data_word, uint face) {
+    WordBuffer words = WordBuffer(pc.globals.faces);
+    uint palette_index = (face >> 25u) & 31u;
+    return words.words[data_word + palette_index / 2u] >> (16u * (palette_index & 1u));
+}
+
+uint grassEntryDirection(uint entry) {
+    return (entry >> 5u) & 7u;
+}
+
+// The world cell of the wind grid's first cell. The grid centers on the camera's whole block and stays on the world
+// lattice of its cells, so a world point reads the same lean wherever the camera stands.
+ivec2 grassWindOrigin() {
+    return pc.globals.water.eye_block * (1 << pc.globals.grass.wind_shift) - int(pc.globals.grass.wind_size / 2u);
+}
+
+uint hashWord(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float hashUnit(uint h) {
+    return float(h >> 8u) / 16777216.0;
+}
+
+// Mixes a 2D integer position into one word for hashWord.
+uint cellKey(ivec2 cell) {
+    return uint(cell.x) * 0x8DA6B343u ^ uint(cell.y) * 0xD8163841u;
+}
+
+// Workgroups a cell with up to `blades` blades needs: each blade group times the parts of one blade, capped at
+// grass_max_groups, so blades past the cap do not draw.
+uint grassCellGroups(int shift, uint blades) {
+    uint group_blades = grassGroupBlades(shift);
+    uint blade_groups = min((blades + group_blades - 1u) / group_blades, grass_max_groups);
+    return min(blade_groups * grassBladeParts(shift), grass_max_groups);
 }
 
 #endif

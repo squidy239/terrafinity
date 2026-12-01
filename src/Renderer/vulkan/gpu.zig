@@ -526,14 +526,14 @@ pub const MeshBuffer = struct {
     /// Byte offset of the mesh's region in the face buffer, a multiple of 4.
     byte_offset: vk.DeviceSize,
     byte_count: vk.DeviceSize,
-    direction_ends: [meshlet.direction_count]u16,
+    group_ends: [meshlet.group_count]u16,
     gpu_index: u32,
 
-    /// Task batches the mesh needs when every direction is visible.
+    /// Task batches the mesh needs when every direction is visible, plus its grass batches.
     pub fn batchCount(self: MeshBuffer) u32 {
         var count: u32 = 0;
         var start: u32 = 0;
-        for (self.direction_ends) |end| {
+        for (self.group_ends) |end| {
             count += std.math.divCeil(u32, end - start, batch_meshlets) catch unreachable;
             start = end;
         }
@@ -975,9 +975,9 @@ pub const Instance = extern struct {
     /// Zero marks an inactive slot.
     meshlet_count: u32,
     flags: Flags,
-    /// Exclusive meshlet end per direction, two u16 per word.
-    direction_ends: [3]u32,
-    _pad: [2]u32 = @splat(0),
+    /// Exclusive meshlet end per group (`meshlet.group_count`), two u16 per word.
+    group_ends: [4]u32,
+    _pad: u32 = 0,
 
     pub const Flags = packed struct(u32) {
         transparent: bool,
@@ -986,11 +986,13 @@ pub const Instance = extern struct {
         _: u30 = 0,
     };
 
-    pub const inactive: Instance = .{ .origin_scale = @splat(0), .data_word = 0, .meshlet_count = 0, .flags = .{ .transparent = false }, .direction_ends = @splat(0) };
+    pub const inactive: Instance = .{ .origin_scale = @splat(0), .data_word = 0, .meshlet_count = 0, .flags = .{ .transparent = false }, .group_ends = @splat(0) };
 
-    pub fn packDirectionEnds(ends: [meshlet.direction_count]u16) [3]u32 {
-        var packed_ends: [3]u32 = undefined;
-        for (&packed_ends, 0..) |*word, i| word.* = @as(u32, ends[2 * i]) | @as(u32, ends[2 * i + 1]) << 16;
+    pub fn packGroupEnds(ends: [meshlet.group_count]u16) [4]u32 {
+        var padded: [8]u16 = @splat(0);
+        padded[0..ends.len].* = ends;
+        var packed_ends: [4]u32 = undefined;
+        for (&packed_ends, 0..) |*word, i| word.* = @as(u32, padded[2 * i]) | @as(u32, padded[2 * i + 1]) << 16;
         return packed_ends;
     }
 };
@@ -1116,6 +1118,55 @@ pub const WaterParams = extern struct {
     eye: EyeMedium = .{},
 };
 
+/// The grass wind grid's most cells per side; its buffer holds this many squared.
+pub const grass_wind_max_cells = 512;
+/// The grass wind grid's finest cells are 2^-this blocks wide: a quarter block.
+pub const grass_wind_max_shift = 2;
+
+/// This frame's grass blades (grass.task and grass.mesh). Mirrors `GrassParams` in meshlet.glsl.
+pub const GrassParams = extern struct {
+    /// Blocks from the camera within which grass draws. Zero draws none.
+    radius: f32 = 0,
+    /// How far, in blocks, the wind leans a blade's top at full strength.
+    sway: f32 = 0,
+    /// The share of a grass face the blades' roots cover.
+    density: f32 = 0,
+    /// The nearest level's grass cubes are 2^-shift blocks wide; each farther level has one subdivision fewer, down to
+    /// `end_shift`. Both are signed: -1 gives 2-block cubes.
+    shift: i32 = 0,
+    /// The wind noise: lattice cells per block and per second for the lean's direction and its gusts.
+    turn_frequency: f32 = 0,
+    turn_speed: f32 = 0,
+    gust_frequency: f32 = 0,
+    gust_speed: f32 = 0,
+    /// How much the gusts vary the lean: 0 not at all, 1 from calm to full sway.
+    gust_strength: f32 = 0,
+    /// Octaves of wind noise, each twice as fine and half as strong as the last.
+    octaves: u32 = 1,
+    /// The nearest level's radius in blocks, and the split blend between even (0) and log (1) spacing out to `radius`.
+    lod_near_radius: f32 = 0,
+    lod_lambda: f32 = 0,
+    /// How strongly the wind moves a blade's cubes under water, from 0 (still) to 1 (as in air).
+    underwater_wind: f32 = 0,
+    /// Nonzero draws blades out of side faces too.
+    side_grass: u32 = 0,
+    /// How far a side blade's tip sags under gravity, as a share of the blade's length, from 0 to 1.
+    side_droop: f32 = 0,
+    /// The blade length in blocks of a material whose relative grass_height is 1, and the longest blade any material grows.
+    height: f32 = 0,
+    max_height: f32 = 0,
+    /// The farthest level's subdivisions, at most `shift`.
+    end_shift: i32 = 0,
+    /// Blocks from the camera past which blades do not sway, and past which every blade of a block leans together.
+    sway_radius: f32 = 0,
+    block_sway_radius: f32 = 0,
+    /// The wind grid grass_wind.comp fills: cells per side (0 draws no grass), 2^wind_shift cells per block, and the
+    /// device address of its cells, which ChunkRenderer fills in.
+    wind_size: u32 = 0,
+    wind_shift: u32 = 0,
+    wind: u64 = 0,
+};
+
 /// The medium in the camera's column (chunk_renderer/water.zig `eyeMedium`). Mirrors `EyeMedium` in meshlet.glsl.
 pub const EyeMedium = extern struct {
     /// `BlockMaterials.materialIndex` of the medium the camera sits in, or `none` outside every medium.
@@ -1150,6 +1201,7 @@ pub const Globals = extern struct {
     /// This frame slot's `SkyParams` (`SkyRenderer.paramsAddress`), which reflections read the sky from.
     sky: u64,
     water: WaterParams = .{},
+    grass: GrassParams = .{},
 
     /// Debug views the shaders apply. Mirrors the `debug_*` constants in meshlet.glsl.
     pub const DebugFlags = packed struct(u32) {
@@ -1291,13 +1343,14 @@ pub const Phase = enum(u32) { early, late, transparent };
 comptime {
     // Pin every size and field offset against meshlet.glsl. A same-size field reorder keeps @sizeOf valid.
     const mirrors = .{
-        .{ Instance, 48, .{ .{ "origin_scale", 0 }, .{ "data_word", 16 }, .{ "meshlet_count", 20 }, .{ "flags", 24 }, .{ "direction_ends", 28 }, .{ "_pad", 40 } } },
+        .{ Instance, 48, .{ .{ "origin_scale", 0 }, .{ "data_word", 16 }, .{ "meshlet_count", 20 }, .{ "flags", 24 }, .{ "group_ends", 28 }, .{ "_pad", 44 } } },
         .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "eye_fraction", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 240, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 } } },
+        .{ Globals, 336, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 }, .{ "grass", 240 } } },
         .{ WaterParams, 144, .{ .{ "eye_block", 0 }, .{ "time", 8 }, .{ "layer_count", 12 }, .{ "octave_gain", 16 }, .{ "warp_reach", 20 }, .{ "warp_phase", 24 }, .{ "_pad", 28 }, .{ "layers", 32 }, .{ "eye", 128 } } },
         .{ EyeMedium, 16, .{ .{ "material", 0 }, .{ "surface_material", 4 }, .{ "height", 8 }, .{ "_pad", 12 } } },
+        .{ GrassParams, 96, .{ .{ "radius", 0 }, .{ "sway", 4 }, .{ "density", 8 }, .{ "shift", 12 }, .{ "turn_frequency", 16 }, .{ "turn_speed", 20 }, .{ "gust_frequency", 24 }, .{ "gust_speed", 28 }, .{ "gust_strength", 32 }, .{ "octaves", 36 }, .{ "lod_near_radius", 40 }, .{ "lod_lambda", 44 }, .{ "underwater_wind", 48 }, .{ "side_grass", 52 }, .{ "side_droop", 56 }, .{ "height", 60 }, .{ "max_height", 64 }, .{ "end_shift", 68 }, .{ "sway_radius", 72 }, .{ "block_sway_radius", 76 }, .{ "wind_size", 80 }, .{ "wind_shift", 84 }, .{ "wind", 88 } } },
         .{ WaveLayer, 32, .{ .{ "cell", 0 }, .{ "offset", 8 }, .{ "frequency", 16 }, .{ "strength", 20 }, .{ "_pad", 24 } } },
         .{ VoxelParams, 96, .{ .{ "model_to_grid", 0 }, .{ "first_triangle", 48 }, .{ "first_brick", 52 }, .{ "bricks", 56 }, .{ "palette_word", 68 }, .{ "palette_count", 72 }, .{ "work_first", 76 }, .{ "first_material", 80 }, .{ "first_bone", 84 }, .{ "_pad", 88 } } },
         .{ VoxelBrick, 32, .{ .{ "origin_scale", 0 }, .{ "object", 16 }, .{ "instance", 20 }, .{ "previous", 24 }, .{ "_pad", 28 } } },
@@ -1317,19 +1370,25 @@ pub const max_shadow_tiles = 128;
 pub const max_views = 1 + max_shadow_tiles;
 pub const main_view: u32 = 0;
 
-/// Main view's three lists, then the shadow early region the tiles split and the late region they reuse one after another.
-const BatchRegion = enum(u32) { main_early, main_late, main_transparent, shadow_early, shadow_late };
+/// Main view's three lists and its grass list, then the shadow early region the tiles split and the late region they
+/// reuse one after another.
+const BatchRegion = enum(u32) { main_early, main_late, main_transparent, main_grass, shadow_early, shadow_late };
 const batch_region_count = std.enums.values(BatchRegion).len;
-pub const list_count = 3 + 2 * max_shadow_tiles;
+/// Each main list's index is its region's, so the shadow lists start after them.
+const main_list_count = @backingInt(BatchRegion.shadow_early);
+pub const list_count = main_list_count + 2 * max_shadow_tiles;
 
 /// Lists of the main view: early, late, transparent.
 pub fn mainLists() [3]u32 {
     return .{ 0, 1, 2 };
 }
 
+/// The main view's grass batches, which the final opaque pass draws. Must equal `grass_list` in meshlet.glsl.
+pub const grass_list = @backingInt(BatchRegion.main_grass);
+
 /// Early and late list indices of shadow tile `tile`.
 pub fn shadowLists(tile: u32) [2]u32 {
-    return .{ 3 + 2 * tile, 4 + 2 * tile };
+    return .{ main_list_count + 2 * tile, main_list_count + 1 + 2 * tile };
 }
 
 pub const cull_buffer_alignment: std.mem.Alignment = .fromByteUnits(256);
@@ -1543,9 +1602,9 @@ pub const MeshletScene = struct {
         self.instances[mesh.gpu_index] = .{
             .origin_scale = .{ origin[0], origin[1], origin[2], scale },
             .data_word = @intCast(mesh.byte_offset / @sizeOf(u32)),
-            .meshlet_count = mesh.direction_ends[meshlet.direction_count - 1],
+            .meshlet_count = mesh.group_ends[meshlet.group_count - 1],
             .flags = .{ .transparent = transparent },
-            .direction_ends = Instance.packDirectionEnds(mesh.direction_ends),
+            .group_ends = Instance.packGroupEnds(mesh.group_ends),
         };
         self.markSlotDirty(mesh.gpu_index);
         self.setSlotBatches(mesh.gpu_index, mesh.batchCount());
@@ -1682,6 +1741,7 @@ pub const MeshletScene = struct {
         materials: u64,
         sky: u64,
         water: WaterParams,
+        grass: GrassParams,
     };
 
     pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, inputs: GlobalsInputs) void {
@@ -1704,6 +1764,7 @@ pub const MeshletScene = struct {
             .materials = inputs.materials,
             .sky = inputs.sky,
             .water = inputs.water,
+            .grass = inputs.grass,
         };
         @memcpy(frame.globals.host[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }
@@ -1720,9 +1781,9 @@ pub const MeshletScene = struct {
     pub fn initialCounters(self: *const MeshletScene, shadow_tiles: u32) FrameCounters {
         var counters: FrameCounters = .{ .lists = undefined };
         for (&counters.lists, 0..) |*list, index| {
-            const region: BatchRegion = if (index < 3)
+            const region: BatchRegion = if (index < main_list_count)
                 @fromBackingInt(@intCast(index))
-            else if ((index - 3) % 2 == 0) .shadow_early else .shadow_late;
+            else if ((index - main_list_count) % 2 == 0) .shadow_early else .shadow_late;
             list.* = .{ .base = @backingInt(region) * self.batch_capacity, .capacity = self.batch_capacity };
         }
         const early_capacity = self.batch_capacity / @max(shadow_tiles, 1);
@@ -1850,10 +1911,11 @@ test "initialCounters point every list at its region" {
     scene.batch_capacity = 100;
     const lists = scene.initialCounters(4).lists;
     for (mainLists(), [3]u32{ 0, 100, 200 }) |list, base| try std.testing.expectEqual(base, lists[list].base);
+    try std.testing.expectEqual(@as(u32, 300), lists[grass_list].base);
     const tile_lists = shadowLists(3);
-    try std.testing.expectEqual(@as(u32, 375), lists[tile_lists[0]].base);
+    try std.testing.expectEqual(@as(u32, 475), lists[tile_lists[0]].base);
     try std.testing.expectEqual(@as(u32, 25), lists[tile_lists[0]].capacity);
-    try std.testing.expectEqual(@as(u32, 400), lists[tile_lists[1]].base);
+    try std.testing.expectEqual(@as(u32, 500), lists[tile_lists[1]].base);
 }
 
 test "GpuRegionAllocator grow ignores a stale slice" {

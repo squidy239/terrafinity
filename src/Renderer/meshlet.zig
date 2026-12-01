@@ -1,5 +1,5 @@
 //! Packed meshlet format shared by the CPU mesher and meshlet.glsl: one flat u32 word
-//! stream, all headers (sorted by direction) then each meshlet's palette and faces.
+//! stream, all headers (sorted by group) then each meshlet's palette and faces.
 
 const std = @import("std");
 
@@ -7,6 +7,26 @@ const Chunk = @import("../world/Chunk.zig");
 
 pub const Direction = Chunk.Encoding.FaceRotation;
 pub const direction_count = std.enums.values(Direction).len;
+/// Header groups: one per face direction, then the grass group. A grass meshlet's faces are grass cells, one per open
+/// face a grass block grows grass from (grass.task and grass.mesh), and no chunk pass draws them as faces. Every cell
+/// is a 1x1 +y face at its block (u x, v z, layer y), whatever face it grows from, since meshlet bounds read the
+/// extents; its palette entry is a `GrassEntry`.
+pub const grass_group = direction_count;
+pub const group_count = direction_count + 1;
+
+/// A grass cell's palette entry: its block texture (where `PaletteEntry` keeps it), the face the blades grow out of,
+/// and the fluid level in sixteenths of the block that face opens onto, or 0 under air. Mirrors grass.mesh.
+pub const GrassEntry = packed struct(u16) {
+    texture: u5,
+    direction: Direction,
+    water_level: u5 = 0,
+    _: u3 = 0,
+
+    comptime {
+        if (@bitOffsetOf(GrassEntry, "texture") != @bitOffsetOf(PaletteEntry, "texture") or @bitOffsetOf(GrassEntry, "direction") != 5 or @bitOffsetOf(GrassEntry, "water_level") != 8)
+            @compileError("GrassEntry layout must match grass.mesh");
+    }
+};
 
 /// Faces per meshlet. A mesh workgroup emits four vertices and two triangles per face. The GPU reserves
 /// output space for a full meshlet per workgroup, so 16 (64 vertices) launches about twice the warps of 32.
@@ -113,15 +133,15 @@ pub fn paletteWords(count: usize) usize {
 /// One packed mesh ready for upload.
 pub const Mesh = struct {
     words: std.ArrayList(u32) = .empty,
-    /// Exclusive header end per direction: direction d spans `direction_ends[d - 1] .. direction_ends[d]`.
-    direction_ends: [direction_count]u16 = @splat(0),
+    /// Exclusive header end per group: group g spans `group_ends[g - 1] .. group_ends[g]`.
+    group_ends: [group_count]u16 = @splat(0),
 
     pub fn deinit(self: *Mesh, allocator: std.mem.Allocator) void {
         self.words.deinit(allocator);
     }
 
     pub fn meshletCount(self: *const Mesh) u32 {
-        return self.direction_ends[direction_count - 1];
+        return self.group_ends[group_count - 1];
     }
 
     pub fn byteCount(self: *const Mesh) usize {
@@ -143,10 +163,12 @@ pub const Mesh = struct {
     }
 };
 
-/// Upper bound on one mesh's words: every face of every block, split into the most meshlets possible with a full palette.
+/// Upper bound on one mesh's words: every face of every block, split into the most meshlets possible with a full
+/// palette. Grass cells fit within it: they sit only in the opaque mesh, at most one per exposed face, and opaque faces
+/// each need a transparent neighbor, so at most about 3 faces plus 2.5 grass cells per block of the chunk.
 pub const max_mesh_words = blk: {
     const max_mesh_faces = Chunk.ChunkSize * Chunk.ChunkSize * Chunk.ChunkSize * direction_count;
-    const max_meshlets = max_mesh_faces / max_faces + direction_count;
+    const max_meshlets = max_mesh_faces / max_faces + group_count;
     break :blk max_mesh_faces + max_meshlets * (header_words + paletteWords(max_faces));
 };
 

@@ -736,6 +736,7 @@ pub const GraphicsPipelineDesc = struct {
     geometry: Geometry,
     /// Null builds a depth-only pipeline. Pair it with empty `color_formats`.
     frag_module: ?vk.ShaderModule = null,
+    frag_specialization: ?*const vk.SpecializationInfo = null,
     color_formats: []const vk.Format = &.{},
     /// One entry per `color_formats` entry.
     blend_attachments: []const vk.PipelineColorBlendAttachmentState = &.{},
@@ -839,6 +840,7 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
     }
     if (desc.frag_module) |module| {
         shader_stages[stage_count] = shaderStageCreateInfo(.{ .fragment = true }, module);
+        shader_stages[stage_count].p_specialization_info = desc.frag_specialization;
         stage_count += 1;
     }
     const uses_vertex_input = desc.geometry == .vertex;

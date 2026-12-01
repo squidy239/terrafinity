@@ -16,6 +16,7 @@ const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
 const RenderOptions = @import("Renderer.zig").RenderOptions;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const WindOptions = @import("Renderer.zig").WindOptions;
+const GrassOptions = @import("Renderer.zig").GrassOptions;
 const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const WorldSpawn = @import("WorldSpawn.zig");
@@ -566,6 +567,7 @@ const SettingsGroup = enum {
     rendering,
     sky,
     wind,
+    grass,
     shadows,
     screenshots,
     world_streaming,
@@ -584,7 +586,7 @@ const SettingsGroup = enum {
 /// The group list's headings and their buttons, in page order.
 const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
     .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player, .entities } },
-    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .shadows, .screenshots } },
+    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .grass, .shadows, .screenshots } },
     .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
 };
 
@@ -1096,6 +1098,7 @@ fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, option
         .rendering => drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
         .sky => self.drawSkySettings(render_options),
         .wind => drawWindSettings(&render_options.wind),
+        .grass => drawGrassSettings(&render_options.grass),
         .shadows => self.drawShadowSettings(&render_options.shadow),
         .screenshots => {
             settingsEnums(render_options, settings_root_id, "screenshots.", .{.{ "Screenshot Resolution", "screenshot_resolution" }});
@@ -1256,6 +1259,42 @@ fn drawWindSettings(wind: *WindOptions) void {
         .{ "Choppiness (smooth swell to fine chop)", "choppiness", 0.2, 0.9 },
         .{ "Wave Speed", "wave_speed", 0, 4 },
         .{ "Turbulence (blocks the waves bend)", "turbulence", 0, 6 },
+    });
+}
+
+fn drawGrassSettings(grass: *GrassOptions) void {
+    settingsToggles(grass, settings_root_id, "grass.", .{ .{ "Enabled", "enabled" }, .{ "Side Grass (blades out of block sides)", "side_grass" } });
+    settingsNumbers(grass, settings_root_id, "grass.", .{
+        .{ "Density (share of a face the blade roots cover)", "density", 0, null },
+        .{ "Height (blocks)", "height", null, null },
+        .{ "Sway (blocks)", "sway", null, null },
+        .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", GrassOptions.min_subdivisions, GrassOptions.max_subdivisions },
+    });
+    settingsSliders(grass, settings_root_id, "grass.", .{
+        .{ "Side Droop (share of a side blade's length its tip sags)", "side_droop", 0, 1 },
+    });
+
+    settingsSubheading("Detail Levels (one fewer subdivision each, down to the end level)", settingsId("grass.lod"));
+    settingsNumbers(grass, settings_root_id, "grass.", .{
+        .{ "End Level (subdivisions of the farthest level; -1 = 2-block cubes)", "end_subdivisions", GrassOptions.min_subdivisions, GrassOptions.max_subdivisions },
+        .{ "Nearest Level Radius (blocks)", "lod_near_radius", 0, null },
+        .{ "Grass Distance (blocks, end of the last level)", "radius", 0, null },
+    });
+    settingsSliders(grass, settings_root_id, "grass.", .{.{ "Split Lambda (0 even, 1 logarithmic)", "lod_lambda", 0, 1 }});
+
+    settingsSubheading("Wind", settingsId("grass.wind"));
+    settingsNumbers(grass, settings_root_id, "grass.", .{
+        .{ "Direction Size (blocks leaning one way)", "direction_size", 1, null },
+        .{ "Gust Size (blocks)", "gust_size", 1, null },
+        .{ "Noise Octaves (finer detail)", "wind_octaves", 1, GrassOptions.max_octaves },
+        .{ "Sway Distance (blocks; past it blades do not sway)", "sway_radius", 0, null },
+        .{ "Per-Block Sway Distance (blocks; past it a block's blades lean together)", "block_sway_radius", 0, null },
+    });
+    settingsSliders(grass, settings_root_id, "grass.", .{
+        .{ "Direction Change Speed", "direction_speed", 0, 1 },
+        .{ "Gust Speed", "gust_speed", 0, 2 },
+        .{ "Gust Strength (0 steady, 1 calm between gusts)", "gust_strength", 0, 1 },
+        .{ "Underwater Wind (share of the wind under water)", "underwater_wind", 0, 1 },
     });
 }
 

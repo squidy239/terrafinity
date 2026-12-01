@@ -193,8 +193,9 @@ vec3 pixelateShadow(vec3 pos_rel, vec3 normal, out float noise) {
 }
 
 // Returns the shadow factor in [0,1]: 1.0 fully lit, 0.0 fully shadowed. `ndotl` is the
-// Lambert term dot(normal, -sun_dir) passed by the callers.
-float sampleShadow(vec3 pos_rel, vec3 normal, float ndotl) {
+// Lambert term dot(normal, -sun_dir) passed by the callers. Without `filtered` it takes one comparison tap of one
+// cascade, for geometry too small and busy to show a soft penumbra, such as grass blades.
+float sampleShadow(vec3 pos_rel, vec3 normal, float ndotl, bool filtered) {
     int count = int(shadow_params.cascade_count);
     if (count == 0) return 1.0;
     float noise = interleavedGradientNoise(gl_FragCoord.xy);
@@ -220,7 +221,7 @@ float sampleShadow(vec3 pos_rel, vec3 normal, float ndotl) {
         // Picking one cascade per pixel runs one kernel, where cross-fading ran two.
         // blend_fraction is that part's share of the range.
         float radius = shadow_params.blur_radius;
-        if (cascade < count - 1 && shadow_params.blend_fraction > 0.0) {
+        if (filtered && cascade < count - 1 && shadow_params.blend_fraction > 0.0) {
             float split = shadow_params.cascades[cascade].split_radius;
             float inner = cascade == 0 ? 0.0 : shadow_params.cascades[cascade - 1].split_radius;
             float band = (split - inner) * shadow_params.blend_fraction;
@@ -237,7 +238,7 @@ float sampleShadow(vec3 pos_rel, vec3 normal, float ndotl) {
                 radius = mix(shadow_params.blur_radius, far_footprint, blend);
             }
         }
-        factor = shadowKernel(near, radius, noise);
+        factor = filtered ? shadowKernel(near, radius, noise) : shadowTap(near, vec2(0.0));
     }
 
     // Far fade: beyond the last split the map only covers the sphere, so fade to lit.

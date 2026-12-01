@@ -7,12 +7,12 @@
 
 layout(local_size_x = 64) in;
 
-// Appends the instance's batches for every direction in `direction_mask`.
+// Appends the instance's batches for every group in `direction_mask`: bits 0..5 are the directions, bit 6 the grass.
 void emitBatches(uint list_index, uint instance_index, Instance instance, uint direction_mask, uint flags) {
     // Direction ranges are contiguous, so a running start walks them once for the total.
     uint batch_total = 0u, start = 0u;
-    for (uint direction = 0u; direction < 6u; direction++) {
-        uint end = directionEnd(instance, direction);
+    for (uint direction = 0u; direction <= group_grass; direction++) {
+        uint end = groupEnd(instance, direction);
         if ((direction_mask & (1u << direction)) != 0u) batch_total += (end - start + batch_meshlets - 1u) / batch_meshlets;
         start = end;
     }
@@ -27,8 +27,8 @@ void emitBatches(uint list_index, uint instance_index, Instance instance, uint d
 
     BatchBuffer batches = pc.globals.batches;
     start = 0u;
-    for (uint direction = 0u; direction < 6u; direction++) {
-        uint end = directionEnd(instance, direction);
+    for (uint direction = 0u; direction <= group_grass; direction++) {
+        uint end = groupEnd(instance, direction);
         if ((direction_mask & (1u << direction)) != 0u)
             for (uint first = start; first < end; first += batch_meshlets, slot++) {
                 if (slot >= capacity) return;
@@ -44,6 +44,21 @@ uint facingDirections(vec3 box_min, vec3 box_max, float scale) {
     uvec3 low = uvec3(lessThan(box_min + vec3(scale), vec3(0.0)));
     uvec3 high = uvec3(greaterThan(box_max - vec3(scale), vec3(0.0)));
     return low.x | (low.y << 2u) | (low.z << 4u) | (high.x << 1u) | (high.y << 3u) | (high.z << 5u);
+}
+
+// Emits an opaque main-view instance's grass batches when it holds grass cells and its blades can show, at any chunk
+// level. Tall and side blades reach past the chunk, so they test the chunk's box grown to hold them (grassBox), not
+// the chunk's own: a chunk out of view can still grow grass into it.
+void emitGrass(View view, uint instance_index, Instance instance, vec3 chunk_min, vec3 chunk_max, bool occlusion) {
+    float radius = pc.globals.grass.radius;
+    if (radius <= 0.0) return;
+    if (groupEnd(instance, group_grass) == groupEnd(instance, group_grass - 1u)) return;
+    vec3 box_min, box_max;
+    grassBox(chunk_min, chunk_max, box_min, box_max);
+    vec3 nearest = clamp(vec3(0.0), box_min, box_max);
+    if (dot(nearest, nearest) >= radius * radius || !boxInFrustum(view, box_min, box_max)) return;
+    if (occlusion && hizOccluded(view, box_min, box_max)) return;
+    emitBatches(grass_list, instance_index, instance, 1u << group_grass, 0u);
 }
 
 void main() {
@@ -74,6 +89,9 @@ void main() {
     vec3 relative = instanceRelative(instance, view);
     vec3 box_min = relative - vec3(0.5 * scale);
     vec3 box_max = relative + vec3((float(chunk_size) - 0.5) * scale);
+    // Grass draws in the final opaque pass, so the cull before it emits the grass: the early cull without occlusion,
+    // else the late cull. It runs before the chunk's own tests, since its blades reach past the chunk.
+    if (!shadow && !transparent && !dynamic && (pc.phase == phase_early) != occlusion) emitGrass(view, instance_index, instance, box_min, box_max, occlusion);
     if (!boxInFrustum(view, box_min, box_max)) {
         // Counted in the late pass: it tests every instance, while the early pass skips those hidden last frame.
         if (!shadow && pc.phase != phase_early) atomicAdd(pc.globals.stats.stats.frustum_culled, 1u);

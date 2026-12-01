@@ -19,7 +19,9 @@ pub const BlockMaterial = extern struct {
     reflectance: f32 = 0.0,
     /// How strongly the frame's wind waves tilt the block's top faces, from 0 (flat) up.
     waves: f32 = 0.0,
-    _pad_waves: f32 = 0,
+    /// How long the grass blades out of the block's open top and side faces grow, relative to the Grass page's Height:
+    /// 1 grows that many blocks, 0.5 half as long. Zero grows none.
+    grass_height: f32 = 0.0,
     // align(16) matches GLSL std430 vec3 slots. Without it, every block's material reads garbage.
     volume_color: [3]f32 align(16) = .{ 1.0, 1.0, 1.0 },
     /// How strongly the waves on the block's top faces focus sunlight into caustics on whatever lies below them.
@@ -28,7 +30,8 @@ pub const BlockMaterial = extern struct {
     /// The block's index of refraction relative to air (water is 1.33). Seen from inside the block, its surface bends
     /// the view by it, and past the critical angle it mirrors the inside.
     refraction_index: f32 = 1.0,
-    _pad: [3]f32 = @splat(0),
+    /// The grass blades' tip color, raw like the block textures. Their bases are darker.
+    grass_color: [3]f32 = .{ 0.4, 0.66, 0.28 },
 };
 
 const BlockMaterialsZon = blk: {
@@ -43,7 +46,7 @@ const BlockMaterialsZon = blk: {
 
 comptime {
     // GLSL std430 layout of the material array.
-    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "caustics") == 28 and @offsetOf(BlockMaterial, "refraction_index") == 32);
+    std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "grass_height") == 12 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "caustics") == 28 and @offsetOf(BlockMaterial, "refraction_index") == 32 and @offsetOf(BlockMaterial, "grass_color") == 36);
 }
 
 /// GPU-side block material constants loaded from the selected resource pack, which shaders reach through
@@ -115,6 +118,16 @@ pub const BlockMaterials = struct {
     /// The materials as loaded, indexed by `materialIndex`. Empty before `load`.
     pub fn hostMaterials(self: *const BlockMaterials) []const BlockMaterial {
         return std.mem.bytesAsSlice(BlockMaterial, self.materials.host);
+    }
+
+    /// The blocks whose loaded material grows grass. Only `load` writes the host materials, so any thread may call it.
+    pub fn grassBlocks(self: *const BlockMaterials) std.EnumSet(World.Block) {
+        const materials = self.hostMaterials();
+        var blocks: std.EnumSet(World.Block) = .empty;
+        for (std.enums.values(World.Block)) |block| {
+            if (block.isVisible() and materials[materialIndex(block)].grass_height > 0) blocks.insert(block);
+        }
+        return blocks;
     }
 };
 

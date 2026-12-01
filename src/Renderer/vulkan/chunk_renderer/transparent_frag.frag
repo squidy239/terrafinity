@@ -238,7 +238,7 @@ void main() {
     // Shadowing applies to the surface terms only; the volume absorption stays position-independent. At night or on a
     // face turned from the sun the shadow needs no taps, and the cascade debug view tints instead of shadowing.
     bool sunlit = sun_day > 0.0 && ndl > 0.0;
-    float sun_shadow = sunlit && shadow_params.debug_colors == 0u ? sampleShadow(frag_pos, normal, ndl) : float(sunlit);
+    float sun_shadow = sunlit && shadow_params.debug_colors == 0u ? sampleShadow(frag_pos, normal, ndl, true) : float(sunlit);
     if (shadow_params.cascade_count != 0u && shadow_params.debug_colors != 0u) unlit_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
     vec4 color = vec4(0.0);
     float view_alpha = 0.0;

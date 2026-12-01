@@ -41,6 +41,9 @@ pub fn build(b: *std.Build) void {
     const shaders = [_]ShaderDef{
         .{ .name = "chunk_task", .src = "src/Renderer/vulkan/chunk_renderer/chunk.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
         .{ .name = "chunk_mesh", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
+        .{ .name = "grass_task", .src = "src/Renderer/vulkan/chunk_renderer/grass.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "grass_mesh", .src = "src/Renderer/vulkan/chunk_renderer/grass.mesh", .deps = &.{meshlet_glsl} },
+        .{ .name = "grass_wind", .src = "src/Renderer/vulkan/chunk_renderer/grass_wind.comp", .deps = &.{meshlet_glsl} },
         .{ .name = "instance_cull", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
         .{ .name = "list_finalize", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
         .{ .name = "voxelize", .src = "src/Renderer/vulkan/chunk_renderer/voxelize.comp", .deps = &.{meshlet_glsl} },

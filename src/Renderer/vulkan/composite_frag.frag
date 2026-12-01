@@ -39,7 +39,7 @@ void main() {
         scatter_light = eyeMediumLight(ray / slant);
         // Caustics on that bed, as the transparent pass gives a bed seen from above.
         if (raw > 0.0 && eyeSurfaceOpen() && causticsReach(mat, bed, surface_y)) {
-            opaque_color *= max(1.0 + sampleShadow(bed, directionInwardNormal(up_direction), pc.sun.y) * causticLight(bed, surface_y, mat), 0.0);
+            opaque_color *= max(1.0 + sampleShadow(bed, directionInwardNormal(up_direction), pc.sun.y, true) * causticLight(bed, surface_y, mat), 0.0);
         }
     }
     // A camera within about a centimeter of the column's open surface sees part of it closer than the near plane,
