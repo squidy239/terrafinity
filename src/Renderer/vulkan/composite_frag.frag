@@ -27,7 +27,8 @@ void main() {
     float slant = length(ray);
     float raw = texelFetch(opaque_depth_texture, texel_coord, 0).r;
     vec3 bed = opaquePoint(ray, raw);
-    float surface_y = pc.globals.water.eye.height;
+    EyeMedium camera_medium = cameraMedium();
+    float surface_y = camera_medium.height;
     if (eyeInMedium()) {
         // The camera sits inside a volume, so its rays start without an entry face: the camera is one, at view depth 0,
         // and a top one when the medium has an open surface, so a bed below it takes the depth the sunlight lighting it
@@ -47,7 +48,7 @@ void main() {
     // as the camera crosses the surface instead of the camera having to keep away from it.
     float surface_depth = surface_y / ray.y;
     if (eyeSurfaceOpen() && surface_depth > 0.0 && surface_depth < near_plane) {
-        Material surface = pc.globals.materials.items[pc.globals.water.eye.surface_material];
+        Material surface = pc.globals.materials.items[camera_medium.surface_material];
         float face_depth = faceOpticalDepth(surface, raw, surface_depth, slant, surface_y < 0.0, true, bed, surface_y);
         optical_depth += face_depth * mediumAbsorption(surface);
         volume_depth += face_depth;

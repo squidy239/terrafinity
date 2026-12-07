@@ -95,17 +95,17 @@ pub const Options = struct {
     scroll_sensitivity: f32 = 0.1,
 
     lowest_level: i32 = 0,
-    highest_level: i32 = 10,
+    highest_level: i32 = 12,
 
-    render_distance_x: u32 = 8,
-    render_distance_y: u32 = 6,
+    render_distance_x: u32 = 12,
+    render_distance_y: u32 = 12,
 
-    lod_overlap: i32 = 1,
+    lod_overlap: i32 = 0,
 
     mesh_unload_frequency_ms: u64 = 500,
     save_frequency_ms: u64 = 5000,
     /// Fluid updates per second (`FluidSim`). Zero pauses flowing water.
-    water_update_hz: u64 = 10,
+    water_update_hz: u64 = 32,
     /// The most levels of water one block moves into each direct neighbor per update (`FluidSim`): how far water
     /// levels out and falls. The maximum, a whole block, moves water as fast as it can.
     water_max_levels_moved: u32 = World.Block.max_fluid_level,
@@ -117,28 +117,28 @@ pub const Options = struct {
     grid_cache_bytes: u64 = 1073741824,
     entity_cache_bytes: u64 = 67108864,
 
-    sphere_size: u32 = 100,
-    sphere_block: World.Block = .air,
+    sphere_size: u32 = 16,
+    sphere_block: World.Block = .water_16,
 
     save_mode: World.WorldStorage.SaveMode = .only_modified,
 
     /// Player body extent in blocks. Width spans X and Z. Height spans Y.
     player_width: f32 = 1.0,
-    player_height: f32 = 4.0,
+    player_height: f32 = 2.0,
     /// Rise the body walks over automatically when a block stops a horizontal move.
-    step_height: f32 = 1.0,
+    step_height: f32 = 4.0,
     /// Rate the body climbs a step, in blocks per second.
-    step_climb_speed: f32 = 20.0,
+    step_climb_speed: f32 = 40.0,
     /// Peak jump height in blocks. The body converts it to a start speed against gravity.
-    jump_height: f32 = 1.6,
+    jump_height: f32 = 8.0,
     /// Ground movement speed in blocks per second.
-    move_speed: f32 = 8.0,
+    move_speed: f32 = 10.0,
     /// Sprint multiple of `move_speed`. The body clamps it to at least 1, so the key never slows the player.
-    sprint_multiplier: f32 = 1.6,
+    sprint_multiplier: f32 = 2.0,
     /// Every entity's resolution and each model's paint.
     entity_style: EntityTypes.Appearance.Style = .{},
     /// Edge length in blocks of newly spawned rolling cubes, for their body, rolls, and look.
-    voxel_cube_scale: f32 = 1,
+    voxel_cube_scale: f32 = 5,
     render_options: Renderer.RenderOptions = .{},
 
     /// The range of `water_max_levels_moved` that the config clamp and the settings field share.

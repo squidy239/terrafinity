@@ -4,6 +4,7 @@
 // Volumes, waves, and caustics, shared by the transparent pass and the composite.
 
 #include "meshlet.glsl"
+#include "clouds.glsl"
 
 // The up face direction, whose surfaces lower and whose waves focus caustics: +y.
 const uint up_direction = 2u;
@@ -163,11 +164,18 @@ vec3 sunInMedium(Material mat) {
     return refract(-pc.sun.xyz, vec3(0.0, 1.0, 0.0), 1.0 / max(mat.refraction_index, 1.0));
 }
 
+// How far a sky-referenced distance may run before the clamp: `sky_dist_max`, or as far as the farthest cloud face, so
+// a sky-backed cloud's entry and exit faces never clamp to the same value and cancel.
+float skyReach() {
+    return max(sky_dist_max, pc.globals.clouds.reach);
+}
+
 // The ray length from view depth `depth` to the opaque background at raw depth `raw`, with `slant` the ray length per
 // unit of view depth. Sky pixels take the `sky_dist` reference instead, clamped so entry and exit pairs cancel.
 float backgroundDistance(float raw, float depth, float slant) {
     if (raw > 0.0) return (near_plane / raw - depth) * slant;
-    return clamp((sky_dist - depth) * slant, -sky_dist_max, sky_dist_max);
+    float reach = skyReach();
+    return clamp((sky_dist - depth) * slant, -reach, reach);
 }
 
 // The camera-relative opaque point at raw depth `raw` along `unit_ray`, the ray's point at one unit of view depth.
@@ -189,7 +197,9 @@ float bedDepth(vec3 bed, float surface_y) {
 // the bed, so the bed takes that depth too, unpaired: exit faces behind the bed fail the depth test.
 float faceOpticalDepth(Material mat, float raw, float depth, float slant, bool front, bool top, vec3 bed, float face_y) {
     float distance = backgroundDistance(raw, depth, slant) * (front ? 1.0 : -1.0);
-    if (front && top && raw > 0.0) distance += bedDepth(bed, face_y);
+    // Only a body with a surface (water) runs on down to its bed. A material without one, like a cloud, is a volume
+    // with air below it, so its top faces would add a slab of depth down to the ground that reads as a surface.
+    if (front && top && raw > 0.0 && mat.reflectance > 0.0) distance += bedDepth(bed, face_y);
     return clamp(distance * mat.density, -max_optical_depth, max_optical_depth);
 }
 
@@ -236,18 +246,28 @@ bool volumesScatter() {
     return (pc.globals.debug_flags & debug_no_volume_scatter) == 0u;
 }
 
+// The medium the camera sits in: the world's (water.zig `eyeMedium`), or else a cloud's, which only the GPU knows
+// (clouds.glsl `cloudHoldsCamera`). A cloud has no surface, so the world's open surface below a camera in a cloud is
+// dropped too, and the cloud above the camera is the medium's height.
+EyeMedium cameraMedium() {
+    EyeMedium world = pc.globals.water.eye;
+    float above;
+    if (world.material != eye_material_none || pc.globals.clouds.level_count == 0u || !cloudHoldsCamera(above)) return world;
+    return EyeMedium(pc.globals.clouds.material, eye_material_none, above, 0u);
+}
+
 bool eyeInMedium() {
-    return pc.globals.water.eye.material != eye_material_none;
+    return cameraMedium().material != eye_material_none;
 }
 
 // Whether the camera's column has an open surface: the one above the camera when it is in a medium.
 bool eyeSurfaceOpen() {
-    return pc.globals.water.eye.surface_material != eye_material_none;
+    return cameraMedium().surface_material != eye_material_none;
 }
 
 // The material of the medium the camera sits in; call it only when eyeInMedium.
 Material eyeMedium() {
-    return pc.globals.materials.items[pc.globals.water.eye.material];
+    return pc.globals.materials.items[cameraMedium().material];
 }
 
 // Henyey-Greenstein scattering at `cos_angle` from straight ahead, mixed with even scattering, and normalized so its
@@ -265,7 +285,7 @@ vec3 eyeMediumLight(vec3 view_dir) {
     Material mat = eyeMedium();
     float sun = eyeSurfaceOpen() ? max(pc.sun.y, 0.0) * pc.sun.w : 0.0;
     float phase = sun > 0.0 ? mediumScatterPhase(dot(view_dir, -sunInMedium(mat))) : 1.0;
-    vec3 dim = exp(-mediumAbsorption(mat) * mat.density * pc.globals.water.eye.height);
+    vec3 dim = exp(-mediumAbsorption(mat) * mat.density * cameraMedium().height);
     return (ambientLight() + sun * phase) * dim;
 }
 

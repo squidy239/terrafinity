@@ -48,9 +48,9 @@ pub const SkyConfig = struct {
         return .{
             .sun_color = .{ 1.0, 0.95, 0.85, 0.0 },
             .sun_glow_color = .{ 1.0, 0.6, 0.3, 0.0 },
-            .sun_angular_radius = std.math.degreesToRadians(2.0),
+            .sun_angular_radius = 0.1,
             .sun_glow_power = 400.0,
-            .sun_intensity = 1.2,
+            .sun_intensity = 1.07,
             .moon_color = .{ 0.9, 0.9, 0.95, 0.0 },
             .moon_angular_radius = std.math.degreesToRadians(1.4),
             .moon_phase = 1.0,
@@ -79,7 +79,7 @@ pub const SkyConfig = struct {
             .ground_color = .{ 0.35, 0.32, 0.3, 0.0 },
             .sun_scatter = .{ 0.9, 0.5, 0.2, 0.0 },
             .transition_power = 1.0,
-            .exposure = 1.0,
+            .exposure = 1.43,
         };
     }
 };

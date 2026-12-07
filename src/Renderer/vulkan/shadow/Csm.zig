@@ -45,33 +45,33 @@ pub const recenter_tiles: f64 = 0.625;
 pub const ShadowConfig = struct {
     enabled: bool = true,
     cascade_count: u32 = 12,
-    shadow_map_size: u32 = 4096,
+    shadow_map_size: u32 = 2048,
     depth_format: enum { d16, d32 } = .d32,
     // Covers the far low-detail band so distant chunks keep shadows.
     max_shadow_distance: f32 = 128000,
     pssm_lambda: f32 = 1.0,
     /// Radius of the nearest cascade in blocks. PSSM spans from here to `max_shadow_distance`.
-    min_split_radius: f32 = 4.0,
+    min_split_radius: f32 = 8.0,
     /// Texels per side of one cached tile: a power of two giving 4 to 16 tiles per side.
     shadow_tile_size: u32 = 256,
     /// Milliseconds per frame the tile redraws may spend. A tile costs the larger of its GPU and CPU record time.
     shadow_budget_ms: f32 = 1.0,
     /// Near-cascade frames between re-latches. Outer cascades ramp toward `relatch_max_frames`.
-    relatch_min_frames: u32 = 64,
-    relatch_max_frames: u32 = 512,
+    relatch_min_frames: u32 = 4,
+    relatch_max_frames: u32 = 128,
     relatch_lambda: f32 = 1.0,
     /// Near-cascade texels the sun must move before the light re-orients. Smaller follows the sun
     /// more often but redraws more. 0 re-orients on any movement.
     light_step_texels: f32 = 1.0,
     // Clamping a low sun up keeps the very long shadows it casts sane.
-    min_sun_elevation_deg: f32 = 0,
+    min_sun_elevation_deg: f32 = 0.01,
     /// Light-axis depth each cascade covers, centered near the camera. Farther casters cast nothing.
     max_depth_range: f32 = 65536,
     min_chunk_texels: f32 = 1,
     /// Chunks below this detail level never cast. Coarser levels still do.
     lowest_shadow_level: i32 = 0,
     // Negative depth bias fattens occluders, closing the lit band a positive bias causes. The normal offset handles acne.
-    depth_bias_constant: f32 = 0,
+    depth_bias_constant: f32 = 1,
     depth_bias_slope: f32 = 0,
     // Caps slope-scale bias so steep faces cannot saturate their stored depth.
     depth_bias_clamp: f32 = 0,
@@ -79,13 +79,13 @@ pub const ShadowConfig = struct {
     /// PCF blur radius in world blocks, so every cascade gets the same penumbra.
     blur_radius: f32 = 1.0,
     /// Pixelated-shadow cell size in blocks, rounded to a whole number of cells per block. 0 keeps smooth shadows.
-    shadow_pixel_size: f32 = 0,
+    shadow_pixel_size: f32 = 0.0625,
     /// Outer share of each cascade's radial range over which it dithers into the next. Each fragment
     /// in that band filters one of the two cascades, so a wider band costs only the extra lookup.
-    cascade_blend: f32 = 0.25,
+    cascade_blend: f32 = 0.12,
     /// Fraction of `max_shadow_distance` at which the outermost cascade fades to lit.
-    last_cascade_fade: f32 = 0.85,
-    shadow_strength: f32 = 1.0,
+    last_cascade_fade: f32 = 0.38,
+    shadow_strength: f32 = 0.63,
     debug_cascade_colors: bool = false,
 
     /// The sanitized tile grid: a power-of-two count in [`min_tiles_per_side`, `max_tiles_per_side`], map trimmed to whole tiles.

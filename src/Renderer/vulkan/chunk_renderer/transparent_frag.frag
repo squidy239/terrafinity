@@ -6,6 +6,7 @@
 #include "shadow.glsl"
 #include "sky.glsl"
 #include "water.glsl"
+#include "clouds.glsl"
 
 // The pass depth-tests against the opaque depth with no depth write and never discards,
 // so the early test only skips the body for fragments opaque geometry already hides.
@@ -237,8 +238,12 @@ void main() {
     float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
     // Shadowing applies to the surface terms only; the volume absorption stays position-independent. At night or on a
     // face turned from the sun the shadow needs no taps, and the cascade debug view tints instead of shadowing.
-    bool sunlit = sun_day > 0.0 && ndl > 0.0;
+    // A face of a material with no surface (a clear texture and no reflection or caustics, like a cloud) adds only its
+    // volume, so it takes no shadow taps.
+    bool has_surface = unlit_color.a > 0.0 || mat.reflectance > 0.0 || mat.caustics > 0.0;
+    bool sunlit = sun_day > 0.0 && ndl > 0.0 && has_surface;
     float sun_shadow = sunlit && shadow_params.debug_colors == 0u ? sampleShadow(frag_pos, normal, ndl, true) : float(sunlit);
+    if (sunlit) sun_shadow *= cloudSunlight(frag_pos, eyeFraction(pc.globals.views[pc.view]));
     if (shadow_params.cascade_count != 0u && shadow_params.debug_colors != 0u) unlit_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
     vec4 color = vec4(0.0);
     float view_alpha = 0.0;
@@ -267,7 +272,7 @@ void main() {
             float alpha = max(view_alpha, 1e-3);
             color.rgb = max(color.rgb * alpha + bed_color * light, 0.0) / alpha;
         }
-    } else if (visible && pc.globals.water.eye.material == block_array_layer && mat.reflectance > 0.0 && debug_hash == 0u) {
+    } else if (visible && cameraMedium().material == block_array_layer && mat.reflectance > 0.0 && debug_hash == 0u) {
         // The camera's medium seen from inside: an exit face. Its surface hides what lies behind it, since it shows
         // the scene beyond bent and what it mirrors, so the volume term behind it never shows.
         float variance = 0.0;

@@ -38,7 +38,11 @@ pub fn build(b: *std.Build) void {
     const shadow_glsl = "src/Renderer/vulkan/shadow/shadow.glsl";
     const sky_glsl = "src/Renderer/vulkan/sky/sky.glsl";
     const water_glsl = "src/Renderer/vulkan/chunk_renderer/water.glsl";
+    const clouds_glsl = "src/Renderer/vulkan/chunk_renderer/clouds.glsl";
     const shaders = [_]ShaderDef{
+        .{ .name = "clouds_comp", .src = "src/Renderer/vulkan/chunk_renderer/clouds.comp", .deps = &.{ meshlet_glsl, clouds_glsl } },
+        .{ .name = "clouds_task", .src = "src/Renderer/vulkan/chunk_renderer/clouds.task", .deps = &.{ meshlet_glsl, clouds_glsl, occlusion_glsl } },
+        .{ .name = "clouds_mesh", .src = "src/Renderer/vulkan/chunk_renderer/clouds.mesh", .deps = &.{ meshlet_glsl, clouds_glsl } },
         .{ .name = "chunk_task", .src = "src/Renderer/vulkan/chunk_renderer/chunk.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
         .{ .name = "chunk_mesh", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
         .{ .name = "grass_task", .src = "src/Renderer/vulkan/chunk_renderer/grass.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
@@ -47,10 +51,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "instance_cull", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
         .{ .name = "list_finalize", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
         .{ .name = "voxelize", .src = "src/Renderer/vulkan/chunk_renderer/voxelize.comp", .deps = &.{meshlet_glsl} },
-        .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl } },
-        .{ .name = "trans_frag", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, sky_glsl, water_glsl } },
+        .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl, clouds_glsl } },
+        .{ .name = "trans_frag", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, sky_glsl, water_glsl, clouds_glsl } },
         .{ .name = "comp_vert", .src = "src/Renderer/vulkan/composite_vert.vert" },
-        .{ .name = "comp_frag", .src = "src/Renderer/vulkan/composite_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, water_glsl } },
+        .{ .name = "comp_frag", .src = "src/Renderer/vulkan/composite_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, water_glsl, clouds_glsl } },
         .{ .name = "depth_pyramid", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
         .{ .name = "sky_vert", .src = "src/Renderer/vulkan/sky/sky.vert" },
         .{ .name = "sky_frag", .src = "src/Renderer/vulkan/sky/sky.frag", .deps = &.{sky_glsl} },

@@ -433,7 +433,7 @@ pub const Appearance = union(enum) {
         voxel_shift: i5 = 4,
         /// Entity voxels sit on the world's block grid. Off, they follow each entity's exact position, so they glide
         /// as it moves but block textures no longer line up with the world's.
-        snap_to_grid: bool = true,
+        snap_to_grid: bool = false,
         paints: Paints = .{},
 
         /// `model` posed in the world, with this style's resolution and the model's paint. `size` is the blocks its

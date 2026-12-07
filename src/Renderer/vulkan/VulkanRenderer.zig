@@ -19,7 +19,9 @@ const OitCompositor = @import("OitCompositor.zig").OitCompositor;
 const ShadowRenderer = @import("shadow/ShadowRenderer.zig").ShadowRenderer;
 const SkyRenderer = @import("sky/SkyRenderer.zig").SkyRenderer;
 const water = @import("chunk_renderer/water.zig");
-const BlockMaterial = @import("chunk_renderer/BlockMaterials.zig").BlockMaterial;
+const clouds = @import("chunk_renderer/clouds.zig");
+const BlockMaterials = @import("chunk_renderer/BlockMaterials.zig");
+const BlockMaterial = BlockMaterials.BlockMaterial;
 
 /// Starting sizes of the scene's instance slots and batch lists. Both grow on demand.
 const initial_scene_instances: u32 = 32768;
@@ -330,6 +332,17 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
 
     self.readCullStats(current_frame);
 
+    const time_s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds)) / std.time.ns_per_s;
+    // The Clouds page owns the cloud material's density; the frame reset sends it to the shaders.
+    self.chunk.block_materials.setDensity(.cloud, @max(options.clouds.density, 0));
+    const cloud_material = BlockMaterials.materialIndex(.cloud);
+    var cloud_params = clouds.params(options.clouds, .{
+        .time_s = time_s,
+        .eye_block = eye.wholePosition(),
+        .material_index = cloud_material,
+        .material = self.chunk.block_materials.hostMaterials()[cloud_material],
+    });
+    try self.chunk.ensureCloudCapacity(&cloud_params);
     const pass_ctx: ChunkRenderer.PassContext = .{
         .io = io,
         .cmd_buffer = frame_ctx.cmd_buffer,
@@ -344,11 +357,12 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
         .debug_overlay = scene.debug_overlay,
         .sky_params = self.sky.paramsAddress(current_frame),
         .water = water.params(options.wind, .{
-            .time_s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds)) / std.time.ns_per_s,
+            .time_s = time_s,
             .eye = eye,
             .medium = medium,
         }),
         .grass = grassParams(options.grass, self.chunk.block_materials.hostMaterials()),
+        .clouds = cloud_params,
         .output_image = frame_ctx.output_image,
         .output_view = frame_ctx.output_view,
         .targets = &self.targets,

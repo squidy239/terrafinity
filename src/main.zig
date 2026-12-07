@@ -284,6 +284,8 @@ pub const Config = struct {
         {
             config_lock.lockSharedUncancelable(io);
             defer config_lock.unlockShared(io);
+            // The serializer's comptime recursion check walks every option field.
+            @setEvalBranchQuota(10000);
             try std.zon.stringify.serialize(self, .{}, &file_writer.interface);
         }
         try file_writer.end();

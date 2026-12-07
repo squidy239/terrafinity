@@ -1,0 +1,172 @@
+#version 460 core
+
+#include "clouds.glsl"
+
+// Builds this frame's cloud heightfield before the culls: 3D noise (world x, z and time) at every lattice point at the
+// current time. The opaque pass reads it for the clouds' shadow, clouds.task and clouds.mesh for the cubes, and the
+// transparent and composite passes for the camera's medium.
+
+layout(local_size_x = 64) in;
+
+// One of 12 lattice gradients: the cube's edge midpoints, every component +-1 except one, which is 0. The zeroed
+// component is selected by comparison, not a dynamic index, so the gradient stays in registers.
+vec3 latticeGradient(uint key) {
+    uint h = hashWord(key);
+    vec3 gradient = mix(vec3(-1.0), vec3(1.0), notEqual(uvec3(h) & uvec3(1u, 2u, 4u), uvec3(0u)));
+    return mix(vec3(0.0), gradient, notEqual(uvec3((h >> 3u) % 3u), uvec3(0u, 1u, 2u)));
+}
+
+// The hash keys of a cell's 8 corners share their per-axis products.
+uint cornerKey(ivec3 cell, uint corner, uint seed) {
+    uvec3 at = uvec3(cell + ivec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u));
+    return at.x * 0x8DA6B343u ^ at.y * 0xD8163841u ^ at.z * 0xCB1AB31Fu ^ seed;
+}
+
+// Quintic fade between lattice points, for the shape noise.
+vec3 quinticFade(vec3 t) {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+// 3D gradient noise at `fraction` inside lattice cell `cell`, with the quintic fade.
+float gradientNoise(ivec3 cell, vec3 fraction, uint seed) {
+    vec3 fade = quinticFade(fraction);
+    float sum = 0.0;
+    for (uint corner = 0u; corner < 8u; corner++) {
+        vec3 offset = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+        vec3 weight = mix(1.0 - fade, fade, offset);
+        sum += weight.x * weight.y * weight.z * dot(latticeGradient(cornerKey(cell, corner, seed)), fraction - offset);
+    }
+    return sum;
+}
+
+// The slope along x and y, in cells, of 3D gradient noise at `fraction` inside lattice cell `cell`. The flow's fade
+// is linear.
+vec2 gradientNoiseSlope(ivec3 cell, vec3 fraction, uint seed) {
+    vec3 fade = fraction;
+    vec3 slope = vec3(1.0);
+    vec2 sum = vec2(0.0);
+    for (uint corner = 0u; corner < 8u; corner++) {
+        vec3 offset = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+        vec3 weight = mix(1.0 - fade, fade, offset);
+        vec3 weight_slope = mix(-slope, slope, offset);
+        vec3 gradient = latticeGradient(cornerKey(cell, corner, seed));
+        float along = dot(gradient, fraction - offset);
+        sum += vec2(weight_slope.x * weight.y, weight.x * weight_slope.y) * (weight.z * along) + (weight.x * weight.y * weight.z) * gradient.xy;
+    }
+    return sum;
+}
+
+// Time steps (Morph Seconds each) per noise cell along time, as a power of two.
+const int steps_per_noise_cell_shift = 2;
+// Each octave is twice as fine and this much as strong as the last.
+const float octave_gain = 0.5;
+
+// The noise lattice cell and fraction holding `at` plus `extra` (each in [0, 1)) for cells of `1 << shift` points
+// across and `steps_per_noise_cell` steps along time. Cells are powers of two (clouds.zig), so the floor division is
+// an arithmetic shift and the fraction an exact multiply.
+void latticeCell(ivec3 at, vec3 extra, int shift, out ivec3 cell, out vec3 fraction) {
+    ivec3 shifts = ivec3(shift, shift, steps_per_noise_cell_shift);
+    cell = at >> shifts;
+    fraction = (vec3(at & ((ivec3(1) << shifts) - 1)) + extra) * exp2(-vec3(shifts));
+}
+
+// Midpoint steps that trace a cloud back along the flow.
+const int flow_trace_steps = 4;
+
+// The flow's velocity, in lattice points per second, at lattice point `point` plus `offset`, `seconds_ago` before
+// now: the curl of a smooth noise potential, so the clouds swirl without bunching. Each octave is half as wide and a
+// quarter as strong, so its share of the curl halves. The flow cells hold whole lattice points and time steps, so the
+// field is exact at any distance and time.
+vec2 flowVelocity(CloudLevel cloud_level, ivec2 point, vec2 offset, float seconds_ago) {
+    ivec2 at = point + ivec2(floor(offset));
+    float time = pc.globals.clouds.flow_time_fraction - seconds_ago / pc.globals.clouds.flow_seconds;
+    ivec3 whole = ivec3(at, pc.globals.clouds.flow_time_step + int(floor(time)));
+    vec3 extra = vec3(offset - floor(offset), fract(time));
+    int shift = int(pc.globals.clouds.flow_shift);
+    vec2 slope = vec2(0.0);
+    float amplitude = 1.0, total = 0.0;
+    for (uint octave = 0u; octave < pc.globals.clouds.flow_octaves; octave++) {
+        ivec3 cell;
+        vec3 fraction;
+        latticeCell(whole, extra, shift, cell, fraction);
+        // The slope in base flow cells.
+        float scale = exp2(float(octave));
+        slope += amplitude * scale * gradientNoiseSlope(cell, fraction, octave * 0x85EBCA6Bu ^ 0x27D4EB2Fu);
+        total += amplitude * scale;
+        amplitude *= 0.25;
+        shift--;
+    }
+    vec2 curl = vec2(slope.y, -slope.x) / total;
+    return curl * (pc.globals.clouds.flow_speed / cloud_level.lattice_spacing);
+}
+
+// Where, in lattice points from `point`, the cloud now at `point` was `seconds` ago: traced back along the flow as
+// it was at each moment, so clouds travel along the flow's streamlines and around its eddies. `now` is the velocity
+// at the point itself now, the same for every trace.
+vec2 flowOrigin(CloudLevel cloud_level, ivec2 point, float seconds, vec2 now) {
+    float step_seconds = seconds / float(flow_trace_steps);
+    vec2 middle = -0.5 * step_seconds * now;
+    vec2 offset = -step_seconds * flowVelocity(cloud_level, point, middle, 0.5 * step_seconds);
+    for (int step = 1; step < flow_trace_steps; step++) {
+        float ago = float(step) * step_seconds;
+        middle = offset - 0.5 * step_seconds * flowVelocity(cloud_level, point, offset, ago);
+        offset -= step_seconds * flowVelocity(cloud_level, point, middle, ago + 0.5 * step_seconds);
+    }
+    return offset;
+}
+
+// The noise at `cloud_level`'s lattice point `point` (world x and z) plus `offset`, at the current time: the octaves
+// its spacing resolves, normalized by every octave the nearest level resolves, so a coarser level that drops its finest octaves
+// keeps the same scale. Every level's noise cells span the same world size, so all levels sample one noise. The cells
+// hold whole numbers of lattice points and time steps, and the time is a whole step plus a fraction, so the cell and
+// fraction are exact at any distance and time. The CPU keeps each level's finest octave at least two points wide.
+float shapeNoise(CloudLevel cloud_level, ivec2 point, vec2 offset) {
+    int shift = findLSB(cloud_level.noise_cells);
+    ivec3 moved = ivec3(point + ivec2(floor(offset)), pc.globals.clouds.time_step);
+    vec3 extra = vec3(offset - floor(offset), pc.globals.clouds.time_fraction);
+    uint octaves = min(cloud_level.octaves, pc.globals.clouds.octaves);
+    float sum = 0.0, amplitude = 1.0;
+    for (uint octave = 0u; octave < octaves; octave++) {
+        ivec3 cell;
+        vec3 fraction;
+        latticeCell(moved, extra, shift, cell, fraction);
+        sum += amplitude * gradientNoise(cell, fraction, octave * 0x9E3779B9u);
+        shift--;
+        amplitude *= octave_gain;
+    }
+    // The sum of every resolved octave's amplitude, 1 + gain + ... + gain^(octaves - 1).
+    float total = (1.0 - exp2(log2(octave_gain) * float(pc.globals.clouds.octaves))) / (1.0 - octave_gain);
+    return sum / total;
+}
+
+// The clouds at lattice point `point`, carried by the flow. A trace grows stranger the longer it runs, so two traces
+// restart in turn, half a cycle apart, and each fades out smoothly before it restarts. The blend keeps the noise's
+// spread, so clouds do not thin mid-blend.
+float cloudNoise(CloudLevel cloud_level, ivec2 point) {
+    float phases[2] = float[2](pc.globals.clouds.flow_phase, fract(pc.globals.clouds.flow_phase + 0.5));
+    float first_weight = sin(3.14159265 * phases[0]);
+    first_weight *= first_weight;
+    vec2 weights = vec2(first_weight, 1.0 - first_weight);
+    vec2 now = flowVelocity(cloud_level, point, vec2(0.0), 0.0);
+    float sum = 0.0;
+    for (int trace = 0; trace < 2; trace++) {
+        if (weights[trace] == 0.0) continue;
+        vec2 origin = flowOrigin(cloud_level, point, phases[trace] * pc.globals.clouds.flow_cycle, now);
+        sum += weights[trace] * shapeNoise(cloud_level, point, origin);
+    }
+    return sum * inversesqrt(dot(weights, weights));
+}
+
+// One invocation per lattice point of every level.
+void main() {
+    uint index = cloudWorkgroupIndex(gl_WorkGroupID) * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    if (index >= pc.globals.clouds.lattice_points) return;
+    uint level = 0u;
+    while (level + 1u < pc.globals.clouds.level_count && pc.globals.clouds.levels[level + 1u].first_point <= index) level++;
+    CloudLevel cloud_level = pc.globals.clouds.levels[level];
+    uint local = index - cloud_level.first_point;
+    uint across = cloud_level.lattice_size.x;
+    ivec2 point = cloud_level.lattice_origin + ivec2(local % across, local / across);
+    CloudLatticeBuffer lattice = CloudLatticeBuffer(pc.globals.clouds.lattice);
+    lattice.points[index] = cloudNoise(cloud_level, point);
+}

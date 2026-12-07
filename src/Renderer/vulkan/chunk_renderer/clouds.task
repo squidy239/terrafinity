@@ -1,0 +1,62 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "clouds.glsl"
+#include "occlusion.glsl"
+
+// Tests one tile of cloud_tile_columns^2 columns per workgroup, one lane per column. A tile draws when it holds cloud,
+// lies in the view, and is not behind the opaque scene's depth pyramid; it then launches one clouds.mesh workgroup per
+// row. Its box holds every face the tile's columns own (their tops, bottoms, and walls on their low x and z edges,
+// which reach the height of the column before, of this level or the coarser one past its edge), so a culled tile hides
+// nothing that draws.
+
+layout(local_size_x = cloud_tile_columns * cloud_tile_columns) in;
+
+taskPayloadSharedEXT CloudTilePayload payload;
+
+// The tallest height in the apron, as the bits of a positive float, which order like the floats (0 when none is).
+shared uint s_tallest;
+shared bool s_draws;
+
+void main() {
+    uint tile = cloudWorkgroupIndex(gl_WorkGroupID);
+    bool in_draw = tile < pc.globals.clouds.tile_count;
+    uint level = in_draw ? cloudTileLevel(tile) : 0u;
+    ivec2 first = cloudTileColumn(level, tile);
+    CloudLevel cloud_level = pc.globals.clouds.levels[level];
+    // A tile and its apron wholly past the radius hold no cloud, which skips most of the last level's corners. An apron
+    // column past the level's edge reads the coarser column holding it, whose center lies within one coarser cube of
+    // the apron, so the test widens by that cube or the tile drops its border walls toward a cloud inside the radius.
+    vec2 apron_low = cloud_level.low.xz + vec2(first - 1) * cloud_level.scale;
+    vec2 nearest = clamp(vec2(0.0), apron_low, apron_low + float(cloud_tile_apron) * cloud_level.scale);
+    float reach = level + 1u < pc.globals.clouds.level_count ? pc.globals.clouds.levels[level + 1u].scale : 0.0;
+    in_draw = in_draw && length(nearest) <= pc.globals.clouds.radius + reach;
+    if (gl_LocalInvocationIndex == 0u) {
+        s_tallest = 0u;
+        payload.level = level;
+        payload.first = first;
+    }
+    barrier();
+    for (uint index = gl_LocalInvocationIndex; index < cloud_tile_apron * cloud_tile_apron; index += gl_WorkGroupSize.x) {
+        ivec2 column = first + ivec2(index % cloud_tile_apron, index / cloud_tile_apron) - 1;
+        float height = in_draw ? cloudColumnHeight(level, column) : 0.0;
+        payload.heights[index] = height;
+        // Only positive heights: the bits of -0.0 or NaN compare above every positive float, and one such height
+        // made the tile read as empty and skip all its faces, which opened square holes along cloud borders.
+        if (height > 0.0) atomicMax(s_tallest, floatBitsToUint(height));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        float tallest = uintBitsToFloat(s_tallest);
+        bool draws = tallest > 0.0;
+        if (draws) {
+            View view = pc.globals.views[pc.view];
+            vec3 low = cloud_level.low + vec3(first.x, 0, first.y) * cloud_level.scale - eyeFraction(view);
+            vec3 high = low + vec3(float(cloud_tile_columns) * cloud_level.scale, tallest, float(cloud_tile_columns) * cloud_level.scale);
+            draws = boxInFrustum(view, low, high) && !((view.flags & view_occlusion) != 0u && hizOccluded(view, low, high));
+        }
+        s_draws = draws;
+    }
+    barrier();
+    EmitMeshTasksEXT(s_draws ? cloud_tile_columns : 0u, 1u, 1u);
+}

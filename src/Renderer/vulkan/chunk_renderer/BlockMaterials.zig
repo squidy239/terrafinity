@@ -45,6 +45,8 @@ const BlockMaterialsZon = blk: {
 };
 
 comptime {
+    // `recordUpdate` writes every material with one vkCmdUpdateBuffer, which takes at most 65536 bytes.
+    std.debug.assert(std.enums.EnumIndexer(World.Block).count * @sizeOf(BlockMaterial) <= 65536);
     // GLSL std430 layout of the material array.
     std.debug.assert(@sizeOf(BlockMaterial) == 48 and @offsetOf(BlockMaterial, "reflectance") == 4 and @offsetOf(BlockMaterial, "waves") == 8 and @offsetOf(BlockMaterial, "grass_height") == 12 and @offsetOf(BlockMaterial, "volume_color") == 16 and @offsetOf(BlockMaterial, "caustics") == 28 and @offsetOf(BlockMaterial, "refraction_index") == 32 and @offsetOf(BlockMaterial, "grass_color") == 36);
 }
@@ -115,12 +117,26 @@ pub const BlockMaterials = struct {
         return self.materials.deviceAddress(self.memory, self.dev);
     }
 
-    /// The materials as loaded, indexed by `materialIndex`. Empty before `load`.
+    /// The materials as loaded and as settings changed them, indexed by `materialIndex`. Empty before `load`.
     pub fn hostMaterials(self: *const BlockMaterials) []const BlockMaterial {
         return std.mem.bytesAsSlice(BlockMaterial, self.materials.host);
     }
 
-    /// The blocks whose loaded material grows grass. Only `load` writes the host materials, so any thread may call it.
+    /// Sets `block`'s density, which a setting owns instead of materials.zon. The next `recordUpdate` sends it to the
+    /// shaders. Call it on the frame thread.
+    pub fn setDensity(self: *BlockMaterials, block: World.Block, density: f32) void {
+        std.mem.bytesAsSlice(BlockMaterial, self.materials.host)[materialIndex(block)].density = density;
+    }
+
+    /// Rewrites the device copy from the host materials inside the frame's command buffer. `cmdUpdateBuffer` copies
+    /// the data into the command buffer as it records, so no submitted frame reads host memory the frame thread writes.
+    /// The caller orders it after earlier reads of the device copy and before this frame's reads.
+    pub fn recordUpdate(self: *const BlockMaterials, cmd: vk.CommandBuffer) void {
+        const location = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, self.materials.device.ptr);
+        self.dev.cmdUpdateBuffer(cmd, location.buffer, location.offset, self.materials.host.len, self.materials.host.ptr);
+    }
+
+    /// The blocks whose loaded material grows grass. Only `load` writes their grass fields, so any thread may call it.
     pub fn grassBlocks(self: *const BlockMaterials) std.EnumSet(World.Block) {
         const materials = self.hostMaterials();
         var blocks: std.EnumSet(World.Block) = .empty;

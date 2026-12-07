@@ -1167,6 +1167,84 @@ pub const GrassParams = extern struct {
     wind: u64 = 0,
 };
 
+/// The voxel cloud levels of detail: each level is a square of cube columns, drawn by clouds.task in tiles of
+/// `cloud_tile_columns` columns per side. The most levels match the grass's. Must equal meshlet.glsl.
+pub const cloud_max_levels = 16;
+pub const cloud_tile_columns: u32 = 8;
+/// The most tiles one draw can launch: the guaranteed-minimum task dispatch total.
+pub const cloud_max_tiles: u32 = 1 << 22;
+/// Workgroups per row of a clouds.comp or clouds.task dispatch, which spreads a large one over two dimensions.
+pub const cloud_dispatch_row: u32 = 1024;
+/// The most noise lattice points, so the shaders' u32 point indices and the lattice dispatch stay in range.
+pub const cloud_max_lattice_points: u32 = 1 << 30;
+
+/// One cloud level: the low corner of its first column in blocks from the camera's whole block, at the band's base (a
+/// whole number of cubes along x and z, so exact in f32), its cube width in blocks, its columns per side, its first tile
+/// in the draw, and its own slice of the heightfield lattice.
+pub const CloudLevel = extern struct {
+    low: [3]f32 = @splat(0),
+    scale: f32 = 0,
+    columns: u32 = 0,
+    first_tile: u32 = 0,
+    /// The lattice over world x and z: the drifting lattice index of its first point and its points per side.
+    lattice_origin: [2]i32 = @splat(0),
+    lattice_size: [2]u32 = @splat(0),
+    /// The camera's whole block in lattice points from the first point, and the blocks between points.
+    lattice_shift: [2]f32 = @splat(0),
+    lattice_spacing: f32 = 0,
+    /// Lattice points per side of a base noise cell, the noise octaves the spacing resolves, and the level's first
+    /// point in the lattice buffer.
+    noise_cells: u32 = 0,
+    octaves: u32 = 0,
+    first_point: u32 = 0,
+};
+
+/// This frame's voxel clouds (chunk_renderer/clouds.zig `params`). Mirrors `CloudParams` in meshlet.glsl.
+pub const CloudParams = extern struct {
+    levels: [cloud_max_levels]CloudLevel = @splat(.{}),
+    /// The band's base, where every cloud starts, in blocks above the camera's whole block, and the height the thickest
+    /// clouds reach above it.
+    base: f32 = 0,
+    height: f32 = 0,
+    /// Zero draws no clouds.
+    level_count: u32 = 0,
+    /// Tiles every level holds together.
+    tile_count: u32 = 0,
+    /// Lattice points every level holds together, and the octaves the nearest level resolves, which every level's noise
+    /// normalizes by, so a level that drops its finest octaves keeps the same scale.
+    lattice_points: u32 = 0,
+    octaves: u32 = 0,
+    /// The noise's current time, in time steps of Morph Seconds: the whole step and how far past it.
+    time_step: i32 = 0,
+    time_fraction: f32 = 0,
+    coverage: f32 = 0,
+    radius: f32 = 0,
+    /// `BlockMaterials.materialIndex(.cloud)`.
+    material: u32 = 0,
+    /// The extinction per block of cloud along the sun ray, scaled by the shadow strength. Zero casts no shadow.
+    shadow_extinction: f32 = 0,
+    /// The longest ray from the camera to any cloud face, which the sky-backed volume reference must reach so far
+    /// entry and exit pairs still integrate (water.glsl `skyReach`).
+    reach: f32 = 0,
+    /// The flow noise's cell in lattice points, a power of two: `flow_size` of each level's own voxels, so coarser
+    /// levels get coarser eddies.
+    flow_shift: u32 = 0,
+    /// The heightfield lattice's device address, which ChunkRenderer fills in.
+    lattice: u64 = 0,
+    /// The flow's speed, in blocks per second per unit of the flow noise's curl.
+    flow_speed: f32 = 0,
+    flow_octaves: u32 = 0,
+    /// The flow noise's current time, in its own time steps: the whole step and how far past it.
+    flow_time_step: i32 = 0,
+    flow_time_fraction: f32 = 0,
+    /// Seconds per flow noise time step, seconds per trace cycle, and how far through its cycle the first trace is.
+    flow_seconds: f32 = 0,
+    flow_cycle: f32 = 0,
+    flow_phase: f32 = 0,
+    /// Keeps `Globals` a multiple of the `View` alignment that follows it.
+    _pad: u32 = 0,
+};
+
 /// The medium in the camera's column (chunk_renderer/water.zig `eyeMedium`). Mirrors `EyeMedium` in meshlet.glsl.
 pub const EyeMedium = extern struct {
     /// `BlockMaterials.materialIndex` of the medium the camera sits in, or `none` outside every medium.
@@ -1202,6 +1280,7 @@ pub const Globals = extern struct {
     sky: u64,
     water: WaterParams = .{},
     grass: GrassParams = .{},
+    clouds: CloudParams = .{},
 
     /// Debug views the shaders apply. Mirrors the `debug_*` constants in meshlet.glsl.
     pub const DebugFlags = packed struct(u32) {
@@ -1347,7 +1426,9 @@ comptime {
         .{ View, 272, .{ .{ "projview", 0 }, .{ "planes", 64 }, .{ "eye", 160 }, .{ "pyramid_size", 176 }, .{ "mip_count", 184 }, .{ "flags", 188 }, .{ "direction_mask", 192 }, .{ "visibility_bit", 196 }, .{ "lists", 200 }, .{ "eye_fraction", 212 }, .{ "ray_x", 224 }, .{ "ray_y", 240 }, .{ "ray_origin", 256 } } },
         .{ ListState, 32, .{ .{ "group_x", 0 }, .{ "group_y", 4 }, .{ "group_z", 8 }, .{ "count", 12 }, .{ "base", 16 }, .{ "capacity", 20 }, .{ "dropped", 24 }, .{ "_pad", 28 } } },
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
-        .{ Globals, 336, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 }, .{ "grass", 240 } } },
+        .{ Globals, 1456, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 }, .{ "grass", 240 }, .{ "clouds", 336 } } },
+        .{ CloudLevel, 64, .{ .{ "low", 0 }, .{ "scale", 12 }, .{ "columns", 16 }, .{ "first_tile", 20 }, .{ "lattice_origin", 24 }, .{ "lattice_size", 32 }, .{ "lattice_shift", 40 }, .{ "lattice_spacing", 48 }, .{ "noise_cells", 52 }, .{ "octaves", 56 }, .{ "first_point", 60 } } },
+        .{ CloudParams, 1120, .{ .{ "levels", 0 }, .{ "base", 1024 }, .{ "height", 1028 }, .{ "level_count", 1032 }, .{ "tile_count", 1036 }, .{ "lattice_points", 1040 }, .{ "octaves", 1044 }, .{ "time_step", 1048 }, .{ "time_fraction", 1052 }, .{ "coverage", 1056 }, .{ "radius", 1060 }, .{ "material", 1064 }, .{ "shadow_extinction", 1068 }, .{ "reach", 1072 }, .{ "flow_shift", 1076 }, .{ "lattice", 1080 }, .{ "flow_speed", 1088 }, .{ "flow_octaves", 1092 }, .{ "flow_time_step", 1096 }, .{ "flow_time_fraction", 1100 }, .{ "flow_seconds", 1104 }, .{ "flow_cycle", 1108 }, .{ "flow_phase", 1112 }, .{ "_pad", 1116 } } },
         .{ WaterParams, 144, .{ .{ "eye_block", 0 }, .{ "time", 8 }, .{ "layer_count", 12 }, .{ "octave_gain", 16 }, .{ "warp_reach", 20 }, .{ "warp_phase", 24 }, .{ "_pad", 28 }, .{ "layers", 32 }, .{ "eye", 128 } } },
         .{ EyeMedium, 16, .{ .{ "material", 0 }, .{ "surface_material", 4 }, .{ "height", 8 }, .{ "_pad", 12 } } },
         .{ GrassParams, 96, .{ .{ "radius", 0 }, .{ "sway", 4 }, .{ "density", 8 }, .{ "shift", 12 }, .{ "turn_frequency", 16 }, .{ "turn_speed", 20 }, .{ "gust_frequency", 24 }, .{ "gust_speed", 28 }, .{ "gust_strength", 32 }, .{ "octaves", 36 }, .{ "lod_near_radius", 40 }, .{ "lod_lambda", 44 }, .{ "underwater_wind", 48 }, .{ "side_grass", 52 }, .{ "side_droop", 56 }, .{ "height", 60 }, .{ "max_height", 64 }, .{ "end_shift", 68 }, .{ "sway_radius", 72 }, .{ "block_sway_radius", 76 }, .{ "wind_size", 80 }, .{ "wind_shift", 84 }, .{ "wind", 88 } } },
@@ -1742,6 +1823,7 @@ pub const MeshletScene = struct {
         sky: u64,
         water: WaterParams,
         grass: GrassParams,
+        clouds: CloudParams,
     };
 
     pub fn writeGlobals(self: *MeshletScene, frame_idx: u32, inputs: GlobalsInputs) void {
@@ -1765,6 +1847,7 @@ pub const MeshletScene = struct {
             .sky = inputs.sky,
             .water = inputs.water,
             .grass = inputs.grass,
+            .clouds = inputs.clouds,
         };
         @memcpy(frame.globals.host[0..@sizeOf(Globals)], std.mem.asBytes(&globals));
     }

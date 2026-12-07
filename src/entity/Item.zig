@@ -134,9 +134,10 @@ pub const UseContext = struct {
 };
 
 /// Whether `block` has an item form: every textured block and fluid source, so full water (`water_16`) and
-/// `water_source` but not the lower water levels, which exist only as the fluid simulation leaves them.
+/// `water_source` but not the lower water levels, which exist only as the fluid simulation leaves them, nor the
+/// render-only blocks.
 fn isPlaceable(block: Block) bool {
-    return block.isTextured() or block.isFluidSource();
+    return (block.isTextured() and !block.isRenderOnly()) or block.isFluidSource();
 }
 
 /// Placeable blocks in declaration order. `BlockItemType` holds one variant per entry.

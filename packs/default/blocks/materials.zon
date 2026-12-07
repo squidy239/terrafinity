@@ -29,6 +29,10 @@
         .caustics = 0.3,
         .refraction_index = 1.33,
     },
+    // The Clouds settings page sets the cloud density.
+    .cloud = .{
+        .volume_color = .{ 0.92, 0.93, 0.95 },
+    },
     .leaves = .{
         .density = 0.0,
         .volume_color = .{ 0.125, 0.25, 0.0 },

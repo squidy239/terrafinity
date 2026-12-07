@@ -41,6 +41,50 @@ const composite_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @em
 const grass_task_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("grass_task_spv")));
 const grass_mesh_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("grass_mesh_spv")));
 const grass_wind_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("grass_wind_spv")));
+const clouds_comp_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("clouds_comp_spv")));
+const clouds_task_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("clouds_task_spv")));
+const clouds_mesh_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("clouds_mesh_spv")));
+
+/// The voxel clouds' heightfield lattice in device memory (clouds.glsl), which clouds.comp rewrites every frame before
+/// any read. Like `GrassWind`, one buffer serves every frame slot. It grows to what the frame's clouds need
+/// (`ensureCloudCapacity`).
+const CloudBuffers = struct {
+    memory: *gpu.GpuMemory,
+    lattice: []u32,
+    /// Set once a growth failed for lack of memory, so the warning shows once.
+    warned_out_of_memory: bool = false,
+
+    /// The lattice points the buffer starts with, which the default clouds fit.
+    const initial_points = 1 << 16;
+
+    fn init(memory: *gpu.GpuMemory) !CloudBuffers {
+        return .{ .memory = memory, .lattice = try memory.gpuOnly().alloc(u32, initial_points) };
+    }
+
+    fn deinit(self: CloudBuffers) void {
+        self.memory.gpuOnly().free(self.lattice);
+    }
+
+    /// Grows the lattice to hold `params`, with half again as much to spare, once every submitted frame finished with
+    /// the old one. Call it on the frame thread before recording.
+    fn ensureCapacity(self: *CloudBuffers, vk_ctx: *VulkanContext, params: gpu.CloudParams) !void {
+        const points: usize = params.lattice_points;
+        if (points <= self.lattice.len) return;
+        const alloc = self.memory.gpuOnly();
+        const lattice = try alloc.alloc(u32, points + points / 2);
+        errdefer alloc.free(lattice);
+        try vk_ctx.waitSubmittedFrames();
+        alloc.free(self.lattice);
+        self.lattice = lattice;
+    }
+
+    /// Fills in the buffer addresses of the frame's `params`.
+    fn address(self: CloudBuffers, dev: DeviceProxy, params: gpu.CloudParams) gpu.CloudParams {
+        var result = params;
+        result.lattice = self.memory.deviceAddress(dev, .gpu_only, self.lattice.ptr);
+        return result;
+    }
+};
 
 /// The grass wind grid in device memory, which grass_wind.comp writes and grass.mesh reads later in the same frame. One
 /// buffer serves every frame slot: the frame reset's barriers order the previous frame's reads before the next write.
@@ -143,8 +187,12 @@ const Pipelines = struct {
     voxelize: vk.Pipeline = .null_handle,
     /// Fills the grass wind grid each frame.
     grass_wind: vk.Pipeline = .null_handle,
+    /// Builds the voxel clouds' heightfield lattice each frame.
+    clouds_build: vk.Pipeline = .null_handle,
     @"opaque": vk.Pipeline = .null_handle,
     transparent: vk.Pipeline = .null_handle,
+    /// Draws the voxel clouds' volumes in the transparent pass.
+    clouds: vk.Pipeline = .null_handle,
     /// Draws the grass list's voxel blades in the final opaque pass.
     grass: vk.Pipeline = .null_handle,
     /// Composes the opaque scene, the OIT targets, and the camera's medium into the swapchain image.
@@ -175,6 +223,8 @@ pub const PassContext = struct {
     water: gpu.WaterParams,
     /// A zero radius draws no grass.
     grass: gpu.GrassParams,
+    /// From `clouds.params`; a zero level count draws no clouds.
+    clouds: gpu.CloudParams,
     /// `SkyRenderer.paramsAddress` for this frame slot.
     sky_params: u64,
     output_image: vk.Image,
@@ -200,6 +250,7 @@ texture_manager: textures.TextureManager,
 block_materials: BlockMaterials,
 voxel_objects: VoxelObjects,
 grass_wind: GrassWind,
+cloud_buffers: CloudBuffers,
 pipelines: Pipelines = .{},
 meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
 pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
@@ -258,6 +309,7 @@ pub fn init(
         .block_materials = undefined,
         .voxel_objects = undefined,
         .grass_wind = undefined,
+        .cloud_buffers = undefined,
     };
 
     self.pending_uploads_queue = std.Io.Queue(PendingMeshUpload).init(&self.pending_uploads_queue_buffer);
@@ -281,6 +333,9 @@ pub fn init(
 
     self.grass_wind = try .init(memory, vk_ctx.dev);
     errdefer self.grass_wind.deinit();
+
+    self.cloud_buffers = try .init(memory);
+    errdefer self.cloud_buffers.deinit();
 
     try self.createLayoutAndComputePipelines();
 }
@@ -326,6 +381,7 @@ pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
 
     self.destroyPipelines();
 
+    self.cloud_buffers.deinit();
     self.grass_wind.deinit();
     self.voxel_objects.deinit();
     self.block_materials.deinit();
@@ -349,7 +405,7 @@ fn destroyPipelines(self: *ChunkRenderer) void {
     const vkalloc = &self.vk_ctx.vkalloc;
     if (self.pipelines.shadow) |*shadow| core.destroyIfValid(self.dev, &shadow.pipeline, vkalloc);
     self.pipelines.shadow = null;
-    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.grass, &self.pipelines.composite, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize, &self.pipelines.grass_wind }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
+    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.grass, &self.pipelines.composite, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize, &self.pipelines.grass_wind, &self.pipelines.clouds_build, &self.pipelines.clouds }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.layout, vkalloc);
     core.destroyIfValid(self.dev, &self.pipelines.frame_set_layout, vkalloc);
 }
@@ -965,6 +1021,7 @@ fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
     self.pipelines.list_finalize = try self.createComputePipeline(list_finalize_spv);
     self.pipelines.voxelize = try self.createComputePipeline(voxelize_spv);
     self.pipelines.grass_wind = try self.createComputePipeline(grass_wind_spv);
+    self.pipelines.clouds_build = try self.createComputePipeline(clouds_comp_spv);
 }
 
 /// Keeps the posed `objects` inside the camera-relative view `projview` and gives their bricks scene slots, then grows
@@ -1024,6 +1081,45 @@ fn recordGrassWind(self: *ChunkRenderer, ctx: *const PassContext) void {
         self.dev.cmdDispatch(cmd, groups, groups, 1);
     }
     core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .mesh_shader_ext = true }, .{ .shader_read = true });
+}
+
+/// Invocations in a clouds.comp workgroup.
+const clouds_workgroup_size: u32 = 64;
+
+/// A dispatch of `groups` workgroups spread over rows of `cloud_dispatch_row` (clouds.glsl `cloudWorkgroupIndex`),
+/// so a large one stays within the per-dimension limit. The shaders skip the last row's spare workgroups.
+fn cloudDispatch(groups: u32) [2]u32 {
+    return .{ @min(groups, gpu.cloud_dispatch_row), std.math.divCeil(u32, groups, gpu.cloud_dispatch_row) catch unreachable };
+}
+
+/// Grows the cloud buffers to this frame's `clouds`. Without the memory for them, it warns once and draws no clouds.
+/// Call it on the frame thread before recording.
+pub fn ensureCloudCapacity(self: *ChunkRenderer, clouds: *gpu.CloudParams) !void {
+    if (clouds.level_count == 0) return;
+    self.cloud_buffers.ensureCapacity(self.vk_ctx, clouds.*) catch |err| switch (err) {
+        error.OutOfMemory => {
+            if (!self.cloud_buffers.warned_out_of_memory) std.log.warn("ChunkRenderer: no memory for {d} cloud lattice points; drawing no clouds. This warns once", .{clouds.lattice_points});
+            self.cloud_buffers.warned_out_of_memory = true;
+            clouds.* = .{};
+        },
+        else => |other| return other,
+    };
+}
+
+/// Builds the clouds' heightfield lattice for every later reader: the opaque pass's shadow, the cloud draw, and the
+/// transparent and composite passes' camera medium. Like the grass wind, it runs after the frame reset, whose barriers
+/// order the previous frame's reads before these writes.
+fn recordClouds(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const clouds = ctx.clouds;
+    if (clouds.level_count == 0) return;
+    const cmd = ctx.cmd_buffer;
+    const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "clouds" });
+    defer gpu_zone.end();
+    self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.clouds_build);
+    self.pushConstants(ctx, gpu.main_view, .early);
+    const groups = cloudDispatch(std.math.divCeil(u32, clouds.lattice_points, clouds_workgroup_size) catch unreachable);
+    self.dev.cmdDispatch(cmd, groups[0], groups[1], 1);
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .task_shader_ext = true, .mesh_shader_ext = true, .fragment_shader = true }, .{ .shader_read = true });
 }
 
 fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
@@ -1159,6 +1255,7 @@ fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
     self.scene.recordGlobalsUpload(cmd, ctx.frame_idx, shadowViewIndex(shadow_tiles));
     self.shadow.recordParamsUpload(cmd, ctx.frame_idx);
     self.voxel_objects.recordUploadAndReset(cmd, ctx.frame_idx);
+    self.block_materials.recordUpdate(cmd);
     const frame_number = self.vk_ctx.frame_number.load(.acquire);
     self.scene.recordInstanceUpload(cmd, ctx.frame_idx);
     // The full clear covers the history copy too. A fill and an overlapping copy would race.
@@ -1267,6 +1364,7 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
         .depth_test = true,
         .layout = self.pipelines.layout,
     });
+    try self.createCloudPipeline(transparent_frag, &formats, &blend_attachments, depth_format);
 
     // The composite shares the chunk layout, so it reads the globals, the frame set, and the shadows.
     core.destroyIfValid(self.dev, &self.pipelines.composite, &self.vk_ctx.vkalloc);
@@ -1308,6 +1406,24 @@ fn createGrassPipeline(self: *ChunkRenderer, opaque_frag: vk.ShaderModule, depth
         .depth_test = true,
         .layout = self.pipelines.layout,
         .samples = samples,
+    });
+}
+
+/// Builds the cloud pipeline: the cloud cubes' faces, shaded by the transparent fragment stage like any water face.
+fn createCloudPipeline(self: *ChunkRenderer, transparent_frag: vk.ShaderModule, formats: []const vk.Format, blend_attachments: []const vk.PipelineColorBlendAttachmentState, depth_format: vk.Format) !void {
+    core.destroyIfValid(self.dev, &self.pipelines.clouds, &self.vk_ctx.vkalloc);
+    const task = try core.createShaderModule(self.vk_ctx, clouds_task_spv);
+    defer self.dev.destroyShaderModule(task, &self.vk_ctx.vkalloc);
+    const mesh = try core.createShaderModule(self.vk_ctx, clouds_mesh_spv);
+    defer self.dev.destroyShaderModule(mesh, &self.vk_ctx.vkalloc);
+    self.pipelines.clouds = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = .{ .mesh = .{ .task_module = task, .mesh_module = mesh } },
+        .frag_module = transparent_frag,
+        .color_formats = formats,
+        .blend_attachments = blend_attachments,
+        .depth_format = depth_format,
+        .depth_test = true,
+        .layout = self.pipelines.layout,
     });
 }
 
@@ -1366,6 +1482,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     }
     self.recordVoxelize(ctx, voxel_work);
     self.recordGrassWind(ctx);
+    self.recordClouds(ctx);
 
     const main_lists = gpu.mainLists();
     {
@@ -1451,6 +1568,7 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
         .sky = ctx.sky_params,
         .water = ctx.water,
         .grass = grass,
+        .clouds = self.cloud_buffers.address(self.dev, ctx.clouds),
     });
     const eye_block: [3]f32 = ctx.eye.block;
     const eye_fraction: [3]f32 = ctx.eye.fraction;
@@ -1675,6 +1793,14 @@ fn recordTransparentPass(self: *ChunkRenderer, ctx: *const PassContext, list: u3
 
     self.pushFrameSet(ctx, .graphics, self.pyramid.main, .opaque_scene);
     self.recordDraw(ctx, gpu.main_view, .transparent, list);
+    if (ctx.clouds.level_count != 0) {
+        // One task workgroup per tile of every level; each culls itself against the view and the frame set's depth
+        // pyramid. The dynamic state carries over.
+        self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.clouds);
+        self.pushConstants(ctx, gpu.main_view, .transparent);
+        const groups = cloudDispatch(ctx.clouds.tile_count);
+        self.dev.cmdDrawMeshTasksEXT(ctx.cmd_buffer, groups[0], groups[1], 1);
+    }
 
     self.dev.cmdEndRendering(ctx.cmd_buffer);
 }

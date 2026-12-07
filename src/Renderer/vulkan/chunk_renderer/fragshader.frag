@@ -4,6 +4,7 @@
 
 #include "meshlet.glsl"
 #include "shadow.glsl"
+#include "clouds.glsl"
 
 layout(early_fragment_tests) in;
 
@@ -52,5 +53,7 @@ void main()
             if (ndl > 0.0) ambient *= mix(1.0, shadow, sun_day);
         }
     }
+    // A cloud's shadow dims only the sun: the open sky around the cloud still lights the ground.
+    if (direct > 0.0) direct *= cloudSunlight(frag_pos, eyeFraction(pc.globals.views[pc.view]));
     frag_color = vec4((ambient + direct) * frag_color.rgb, frag_color.a);
 }

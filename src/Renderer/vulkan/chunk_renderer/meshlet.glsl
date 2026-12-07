@@ -177,6 +177,53 @@ struct GrassParams {
     uvec2 wind;
 };
 
+// Mirrors gpu.cloud_*: the cloud levels' layout (clouds.glsl).
+const uint cloud_max_levels = 16u, cloud_tile_columns = 8u, cloud_dispatch_row = 1024u;
+
+// Mirrors gpu.CloudLevel: the low corner of the level's first column at the band's base in blocks from the camera's
+// whole block, its cube width in blocks, its columns per side, its first tile in the draw, and its lattice slice.
+struct CloudLevel {
+    vec3 low;
+    float scale;
+    uint columns;
+    uint first_tile;
+    ivec2 lattice_origin;
+    uvec2 lattice_size;
+    vec2 lattice_shift;
+    float lattice_spacing;
+    uint noise_cells;
+    uint octaves;
+    uint first_point;
+};
+
+// Mirrors gpu.CloudParams (clouds.zig `params` documents every field).
+struct CloudParams {
+    CloudLevel levels[cloud_max_levels];
+    float base;
+    float height;
+    uint level_count;
+    uint tile_count;
+    uint lattice_points;
+    uint octaves;
+    int time_step;
+    float time_fraction;
+    float coverage;
+    float radius;
+    uint material;
+    float shadow_extinction;
+    float reach;
+    uint flow_shift;
+    uvec2 lattice;
+    float flow_speed;
+    uint flow_octaves;
+    int flow_time_step;
+    float flow_time_fraction;
+    float flow_seconds;
+    float flow_cycle;
+    float flow_phase;
+    uint _pad;
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer MaterialBuffer {
     Material items[];
 };
@@ -205,7 +252,6 @@ struct EyeMedium {
 };
 
 const uint eye_material_none = 0xFFFFFFFFu;
-
 // Mirrors gpu.WaterParams: the camera's whole block along world x and z, the pattern clock in seconds, the wind's
 // octave gain, warp reach in blocks, and warp drift phase, the wave layers, and the camera's medium.
 struct WaterParams {
@@ -267,6 +313,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Gl
     uvec2 sky;
     WaterParams water;
     GrassParams grass;
+    CloudParams clouds;
     View views[];
 };
 

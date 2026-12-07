@@ -31,6 +31,9 @@ pub const Block = enum(Tag) {
     /// Full water that never drains: the fluid simulation takes as much from it as flows away and gives it none back.
     /// It draws and moves bodies like `water_16`.
     water_source = water_level_start - 1,
+    /// A volume with no surface that only the renderer's clouds draw. No generator writes it and it has no item, so it
+    /// never exists in the world.
+    cloud = invis_end,
 
     air = invis_end - 1,
     null = invis_end - 2,
@@ -93,6 +96,11 @@ pub const Block = enum(Tag) {
     /// Visible blocks with their own texture and material: every visible block but the fluid levels and sources.
     pub inline fn isTextured(self: Block) bool {
         return self.isVisible() and self.base() == self;
+    }
+
+    /// Whether only the renderer draws `self`, so it never exists in the world.
+    pub inline fn isRenderOnly(self: Block) bool {
+        return self == .cloud;
     }
 
     pub fn isTransparent(self: Block) bool {

@@ -17,6 +17,7 @@ const RenderOptions = @import("Renderer.zig").RenderOptions;
 const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const WindOptions = @import("Renderer.zig").WindOptions;
 const GrassOptions = @import("Renderer.zig").GrassOptions;
+const CloudOptions = @import("Renderer.zig").CloudOptions;
 const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
 const WorldSpawn = @import("WorldSpawn.zig");
@@ -568,6 +569,7 @@ const SettingsGroup = enum {
     sky,
     wind,
     grass,
+    clouds,
     shadows,
     screenshots,
     world_streaming,
@@ -586,7 +588,7 @@ const SettingsGroup = enum {
 /// The group list's headings and their buttons, in page order.
 const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
     .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player, .entities } },
-    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .grass, .shadows, .screenshots } },
+    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .grass, .clouds, .shadows, .screenshots } },
     .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
 };
 
@@ -1099,6 +1101,7 @@ fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, option
         .sky => self.drawSkySettings(render_options),
         .wind => drawWindSettings(&render_options.wind),
         .grass => drawGrassSettings(&render_options.grass),
+        .clouds => drawCloudSettings(&render_options.clouds),
         .shadows => self.drawShadowSettings(&render_options.shadow),
         .screenshots => {
             settingsEnums(render_options, settings_root_id, "screenshots.", .{.{ "Screenshot Resolution", "screenshot_resolution" }});
@@ -1260,6 +1263,35 @@ fn drawWindSettings(wind: *WindOptions) void {
         .{ "Wave Speed", "wave_speed", 0, 4 },
         .{ "Turbulence (blocks the waves bend)", "turbulence", 0, 6 },
     });
+}
+
+fn drawCloudSettings(clouds: *CloudOptions) void {
+    settingsToggles(clouds, settings_root_id, "clouds.", .{ .{ "Enabled", "enabled" }, .{ "Shadows (clouds dim the sunlight below)", "shadows" } });
+    settingsNumbers(clouds, settings_root_id, "clouds.", .{
+        .{ "Base Altitude (blocks)", "base_altitude", null, null },
+        .{ "Top Altitude (blocks)", "top_altitude", null, null },
+        .{ "Density (how thick the cloud volume is)", "density", 0, null },
+        .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
+        .{ "Feature Size (blocks)", "feature_size", 1, null },
+        .{ "Lattice Spacing (cubes of each level between interpolated noise points)", "lattice_spacing", 0.001, null },
+        .{ "Noise Octaves (finer detail)", "octaves", 1, CloudOptions.max_octaves },
+        .{ "Morph Time (seconds per noise time step; higher changes shape slower)", "morph_seconds", 0.1, null },
+        .{ "Flow Eddy Size (voxels of each level)", "flow_size", 1, null },
+        .{ "Flow Speed (blocks per second)", "flow_speed", 0, null },
+        .{ "Flow Change Time (seconds per flow time step)", "flow_seconds", 0.1, null },
+        .{ "Flow Trace Cycle (seconds clouds follow the flow before blending into a fresh trace)", "flow_cycle_seconds", 0.1, null },
+        .{ "Flow Octaves (finer eddies)", "flow_octaves", 1, CloudOptions.max_octaves },
+        .{ "Shadow Strength (0 none, higher is darker)", "shadow_strength", 0, null },
+    });
+    settingsSliders(clouds, settings_root_id, "clouds.", .{.{ "Coverage", "coverage", 0, 1 }});
+
+    settingsSubheading("Detail Levels (one fewer subdivision each, down to the end level)", settingsId("clouds.lod"));
+    settingsNumbers(clouds, settings_root_id, "clouds.", .{
+        .{ "End Level (subdivisions of the farthest level; -1 = 2-block cubes)", "end_subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
+        .{ "Nearest Level Radius (blocks)", "lod_near_radius", 0, null },
+        .{ "Cloud Distance (blocks, end of the last level)", "radius", 0, null },
+    });
+    settingsSliders(clouds, settings_root_id, "clouds.", .{.{ "Split Lambda (0 even, 1 logarithmic)", "lod_lambda", 0, 1 }});
 }
 
 fn drawGrassSettings(grass: *GrassOptions) void {

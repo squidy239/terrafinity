@@ -1,0 +1,97 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "clouds.glsl"
+
+// Draws one row of a tile's columns, one lane per column face: its top, its bottom, and its walls on the low x and z
+// edges. A wall spans between the two columns' heights and faces away from the taller one. Every level's tiles reach
+// one column past its last, which owns the walls on the level's high edges. Across a level's edge the walls meet the
+// coarser level's columns (cloudColumnHeight), and the coarser level draws no wall into the finer square, so all
+// levels together form one closed surface, with no two faces on one plane, whose entry and exit faces pair up in the
+// volume integral (transparent_frag.frag), as water's faces do.
+
+// Top, bottom, low-x wall, low-z wall.
+const uint face_kinds = 4u;
+
+layout(local_size_x = cloud_tile_columns * face_kinds) in;
+layout(triangles, max_vertices = 4 * cloud_tile_columns * face_kinds, max_primitives = 2 * cloud_tile_columns * face_kinds) out;
+
+taskPayloadSharedEXT CloudTilePayload payload;
+
+layout(location = 2) perprimitiveEXT flat out uint out_face_info[];
+
+// Direction order +x,-x,+y,-y,+z,-z. Swap the in-plane axes on a left-handed basis to keep winding, as chunk.mesh.
+const bool face_swap[6] = bool[](true, false, false, true, true, false);
+
+shared uint s_face_count;
+
+// The cloud height above the base of the tile's column at `local` (column -1 is the one before the tile).
+float tileHeight(ivec2 local) {
+    return payload.heights[(local.y + 1) * int(cloud_tile_apron) + local.x + 1];
+}
+
+// Writes face `slot`: the `direction` face whose low corner is `low` (blocks from the camera's whole block), `size`
+// blocks along each axis and none along its normal.
+void emitFace(uint slot, uint direction, vec3 low, vec3 size, vec3 eye_fraction, mat4 projview, uint scale_shift) {
+    uvec3 axes = directionAxes(direction);
+    uvec2 uv_axes = face_swap[direction] ? axes.zy : axes.yz;
+    for (uint corner = 0u; corner < 4u; corner++) {
+        vec3 offset = vec3(0.0);
+        offset[uv_axes.x] = float(corner & 1u) * size[uv_axes.x];
+        offset[uv_axes.y] = float(corner >> 1u) * size[uv_axes.y];
+        // Exact up to the fraction, so neighboring faces round a shared corner to the same position.
+        precise vec3 position = (low + offset) - eye_fraction;
+        gl_MeshVerticesEXT[slot * 4u + corner].gl_Position = projview * vec4(position, 1.0);
+    }
+    uint base = slot * 4u;
+    gl_PrimitiveTriangleIndicesEXT[slot * 2u] = uvec3(base, base + 1u, base + 2u);
+    gl_PrimitiveTriangleIndicesEXT[slot * 2u + 1u] = uvec3(base + 2u, base + 1u, base + 3u);
+    uint face_info = packFaceInfo(pc.globals.clouds.material, direction, scale_shift, 0u);
+    out_face_info[slot * 2u] = face_info;
+    out_face_info[slot * 2u + 1u] = face_info;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) s_face_count = 0u;
+    barrier();
+
+    CloudLevel cloud_level = pc.globals.clouds.levels[payload.level];
+    float scale = cloud_level.scale;
+    ivec2 local = ivec2(gl_LocalInvocationIndex % cloud_tile_columns, gl_WorkGroupID.x);
+    uint kind = gl_LocalInvocationIndex / cloud_tile_columns;
+    ivec2 column = payload.first + local;
+    bool in_level = cloudColumnInLevel(payload.level, column);
+    float height = tileHeight(local);
+    // The column's low corner at the band's base.
+    vec3 low = cloud_level.low + vec3(column.x, 0, column.y) * scale;
+    vec3 size = vec3(scale, 0.0, scale);
+    uint direction;
+    bool emits;
+    if (kind < 2u) {
+        // Only this level's own columns have tops and bottoms; columns past its edge belong to the coarser level.
+        direction = 2u + kind;
+        emits = in_level && height > 0.0;
+        if (kind == 0u) low.y += height;
+    } else {
+        // The wall toward the column before along x (kind 2) or z (kind 3). A wall touching a column inside the finer
+        // level belongs to that level, which meets this one's columns across its edge; one between two columns past
+        // this level's edge belongs to the coarser level.
+        ivec2 before_local = local - (kind == 2u ? ivec2(1, 0) : ivec2(0, 1));
+        float before = tileHeight(before_local);
+        bool owned = in_level || cloudColumnInLevel(payload.level, payload.first + before_local);
+        emits = owned && height != cloud_not_drawn && before != cloud_not_drawn && before != height;
+        uint axis = kind == 2u ? 0u : 2u;
+        // Outward from the taller column: toward the low side when this one is taller.
+        direction = (axis == 0u ? 0u : 4u) + (height > before ? 1u : 0u);
+        low.y += min(before, height);
+        size = vec3(0.0, abs(height - before), 0.0);
+        size[2u - axis] = scale;
+    }
+    uint slot = emits ? atomicAdd(s_face_count, 1u) : 0u;
+    barrier();
+    SetMeshOutputsEXT(s_face_count * 4u, s_face_count * 2u);
+    if (emits) {
+        View view = pc.globals.views[pc.view];
+        emitFace(slot, direction, low, size, eyeFraction(view), view.projview, scaleShift(scale));
+    }
+}
