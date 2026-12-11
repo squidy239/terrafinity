@@ -350,8 +350,10 @@ fn resetCascades(self: *ShadowRenderer, grid: Grid, view_pos: Csm.Vec3d) void {
 }
 
 /// Updates the cached cascades, schedules the dirty tiles the budget allows, and writes the frame's params.
-/// It reads `config_applied`, so the frame always matches the live image even when a `recreate` wait failed.
-pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, sun_dir: Csm.Vec3f, occlusion_culling: bool) void {
+/// `light` points toward the one light the cascades serve this frame, or is null while that light is off, which
+/// draws no cascades. It reads `config_applied`, so the frame always matches the live image even when a `recreate`
+/// wait failed.
+pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, light: ?Csm.Vec3f, occlusion_culling: bool) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_prepareFrame" });
     defer zone.end();
     defer self.frame_number +%= 1;
@@ -361,13 +363,14 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, sun_dir
 
     const view_pos = eye.position;
     const config = self.config_applied;
-    const light_changed = self.latchLight(sun_dir);
-    const active = config.enabled and self.image != .null_handle and Csm.sunDayFromSunDir(sun_dir) > 0.0;
+    const active = config.enabled and self.image != .null_handle and light != null;
     defer self.writeParams(frame_idx, view_pos, active);
     if (!active) {
         self.grid = null;
         return;
     }
+    // An inactive frame clears the grid, so the cascades reset on the next active one whatever the light did meanwhile.
+    const light_changed = self.latchLight(light.?);
 
     const grid: Grid = .of(config);
     const grid_changed = if (self.grid) |current| !std.meta.eql(current, grid) else true;
@@ -378,8 +381,8 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, sun_dir
 
 /// Steps the frozen light basis in `light_step_texels` increments so redrawn tiles land on an
 /// identical texel grid. Returns whether the change is large enough to rebuild every cascade.
-fn latchLight(self: *ShadowRenderer, sun_dir: Csm.Vec3f) bool {
-    const new_light_dir = Csm.lightDirFromSunDir(Csm.clampSunElevation(sun_dir, self.config_applied.min_sun_elevation_deg));
+fn latchLight(self: *ShadowRenderer, light_dir: Csm.Vec3f) bool {
+    const new_light_dir = Csm.lightDirFromSunDir(Csm.clampSunElevation(light_dir, self.config_applied.min_sun_elevation_deg));
     const old_light_dir = self.light_dir;
     if (Csm.shouldStepLight(old_light_dir, new_light_dir, self.lightStepCos())) self.light_dir = new_light_dir;
     return Csm.dot3f(old_light_dir, new_light_dir) < light_change_cos_threshold;

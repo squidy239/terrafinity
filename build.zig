@@ -51,10 +51,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "instance_cull", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
         .{ .name = "list_finalize", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
         .{ .name = "voxelize", .src = "src/Renderer/vulkan/chunk_renderer/voxelize.comp", .deps = &.{meshlet_glsl} },
-        .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl, clouds_glsl } },
+        .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl, clouds_glsl, sky_glsl } },
         .{ .name = "trans_frag", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, sky_glsl, water_glsl, clouds_glsl } },
         .{ .name = "comp_vert", .src = "src/Renderer/vulkan/composite_vert.vert" },
-        .{ .name = "comp_frag", .src = "src/Renderer/vulkan/composite_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, water_glsl, clouds_glsl } },
+        .{ .name = "comp_frag", .src = "src/Renderer/vulkan/composite_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, sky_glsl, water_glsl, clouds_glsl } },
         .{ .name = "depth_pyramid", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
         .{ .name = "sky_vert", .src = "src/Renderer/vulkan/sky/sky.vert" },
         .{ .name = "sky_frag", .src = "src/Renderer/vulkan/sky/sky.frag", .deps = &.{sky_glsl} },
@@ -129,6 +129,11 @@ pub fn build(b: *std.Build) void {
     models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.glb"));
     models_options.addOption([]const u8, "player", @embedFile("packs/default/models/player.glb"));
     exe.root_module.addOptions("models", models_options);
+
+    // The default pack's moon texture, written to disk when missing.
+    const sky_assets_options: *std.Build.Step.Options = .create(b);
+    sky_assets_options.addOption([]const u8, "moon", @embedFile("packs/default/moon.png"));
+    exe.root_module.addOptions("sky_assets", sky_assets_options);
 
     const build_options: *std.Build.Step.Options = .create(b);
     build_options.addOption(?u32, "test_play", test_play);

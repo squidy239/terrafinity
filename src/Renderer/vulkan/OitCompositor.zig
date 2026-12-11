@@ -11,9 +11,9 @@ const RenderTarget = core.RenderTarget;
 /// Every OIT target and the composite output share the color aspect.
 const color_aspect: vk.ImageAspectFlags = .{ .color = true };
 
-/// Weighted-blended order-independent transparency (accumulate / reveal / volume weight) render targets, and the
-/// barriers around the composition into the swapchain. The composite pipeline itself shares the chunk pipeline layout
-/// (`ChunkRenderer.recordComposition`), so it reads the targets through the frame set.
+/// Weighted-blended order-independent transparency (accumulate / reveal / optical depth and light-weighted depth)
+/// render targets, and the barriers around the composition into the swapchain. The composite pipeline itself shares
+/// the chunk pipeline layout (`ChunkRenderer.recordComposition`), so it reads the targets through the frame set.
 pub const OitCompositor = struct {
     dev: DeviceProxy,
     vk_ctx: *VulkanContext,
@@ -43,7 +43,7 @@ pub const OitCompositor = struct {
     pub fn recreate(self: *OitCompositor, extent: vk.Extent2D) !void {
         self.destroyTargets();
         const oit_usage: vk.ImageUsageFlags = .{ .color_attachment = true, .sampled = true };
-        const oit_formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16_sfloat };
+        const oit_formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16g16_sfloat };
         errdefer self.destroyTargets();
         for (self.oitTargets(), oit_formats) |target, format| {
             target.* = try core.createImageWithMemory(self.vk_ctx, extent, format, oit_usage, color_aspect, .{ .@"1" = true });

@@ -14,7 +14,6 @@ const Key = @import("Key.zig");
 const utils = @import("libs/utils.zig");
 const Csm = @import("Renderer/vulkan/shadow/Csm.zig");
 const RenderOptions = @import("Renderer.zig").RenderOptions;
-const SkyConfig = @import("Renderer/vulkan/sky/SkyRenderer.zig").SkyConfig;
 const WindOptions = @import("Renderer.zig").WindOptions;
 const GrassOptions = @import("Renderer.zig").GrassOptions;
 const CloudOptions = @import("Renderer.zig").CloudOptions;
@@ -569,7 +568,6 @@ const SettingsGroup = enum {
     sky,
     wind,
     grass,
-    clouds,
     shadows,
     screenshots,
     world_streaming,
@@ -588,7 +586,7 @@ const SettingsGroup = enum {
 /// The group list's headings and their buttons, in page order.
 const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
     .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player, .entities } },
-    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .grass, .clouds, .shadows, .screenshots } },
+    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .grass, .shadows, .screenshots } },
     .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
 };
 
@@ -831,46 +829,6 @@ fn colorByte(channel: f32) u8 {
     return @intFromFloat(@round(std.math.clamp(channel, 0, 1) * 255));
 }
 
-fn settingsVector(label: []const u8, vector: *[4]f32, id: usize) void {
-    const axis_names: [3][]const u8 = .{ "X", "Y", "Z" };
-    for (vector[0..3], axis_names) |*value, name| {
-        var label_buffer: [96]u8 = undefined;
-        const component_label = std.mem.print(&label_buffer, "{s} {s}", .{ label, name }) catch unreachable;
-        settingsNumber(f32, component_label, value, -1, 1, configId(id, name));
-    }
-}
-
-fn drawAdvancedSkySettings(sky: *SkyConfig, root_id: usize) void {
-    settingsSubheading("Sky Colors", configId(root_id, "colors"));
-    settingsColors(sky, root_id, "", .{
-        .{ "Sun", "sun_color" },
-        .{ "Sun Glow", "sun_glow_color" },
-        .{ "Moon", "moon_color" },
-        .{ "Zenith", "zenith_color" },
-        .{ "Horizon", "horizon_color" },
-        .{ "Ground", "ground_color" },
-        .{ "Sun Scattering", "sun_scatter" },
-    });
-
-    settingsSubheading("Moon", configId(root_id, "moon"));
-    settingsNumbers(sky, root_id, "", .{.{ "Size (radians)", "moon_angular_radius", 0, 0.2 }});
-    settingsSliders(sky, root_id, "", .{.{ "Phase", "moon_phase", 0, 1 }});
-
-    settingsSubheading("Distant Planets", configId(root_id, "planets"));
-    for (&sky.planet_dirs, &sky.planet_colors, &sky.planet_radii, 0..) |*direction, *color, *radius, i| {
-        const planet_id = configIndexId(configId(root_id, "planet"), i);
-        var label_buffer: [32]u8 = undefined;
-        const label = std.mem.print(&label_buffer, "Planet {d}", .{i + 1}) catch unreachable;
-        settingsSubheading(label, planet_id);
-        settingsVector("Direction", direction, configId(planet_id, "direction"));
-        settingsColor("Color", color, configId(planet_id, "color"));
-        settingsNumber(f32, "Size (radians)", radius, 0, 0.2, configId(planet_id, "radius"));
-    }
-
-    settingsSubheading("Star Field", configId(root_id, "stars"));
-    settingsNumbers(sky, root_id, "", .{.{ "Star Pattern Seed", "star_seed", 0, null }});
-}
-
 fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
     settingsSubheading("Cascade Distribution", configId(root_id, "distribution"));
     settingsEnums(shadow, root_id, "", .{.{ "Depth Format", "depth_format" }});
@@ -1101,7 +1059,6 @@ fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, option
         .sky => self.drawSkySettings(render_options),
         .wind => drawWindSettings(&render_options.wind),
         .grass => drawGrassSettings(&render_options.grass),
-        .clouds => drawCloudSettings(&render_options.clouds),
         .shadows => self.drawShadowSettings(&render_options.shadow),
         .screenshots => {
             settingsEnums(render_options, settings_root_id, "screenshots.", .{.{ "Screenshot Resolution", "screenshot_resolution" }});
@@ -1223,33 +1180,69 @@ fn drawRenderingSettings(io: std.Io, allocator: std.mem.Allocator, render_option
     });
 }
 
+fn skySection(self: *Ui, comptime name: []const u8, default_open: bool) ?*dvui.BoxWidget {
+    return self.collapsibleSection(@src(), comptime itemName(name), settingsId("sky." ++ name), default_open, 8);
+}
+
 fn drawSkySettings(self: *Ui, render_options: *RenderOptions) void {
     const sky = &render_options.sky;
-    settingsSubheading("Sun", settingsId("sky.sun"));
-    settingsNumbers(render_options, settings_root_id, "sky.", .{.{ "Day/Night Cycle Length (seconds)", "day_length_sec", 0.001, null }});
-    settingsSliders(sky, settings_root_id, "sky.", .{.{ "Sun Brightness", "sun_intensity", 0, 10 }});
-    settingsNumbers(sky, settings_root_id, "sky.", .{
-        .{ "Sun Glow Strength", "sun_glow_power", 0, 1000 },
-        .{ "Sun Size (radians)", "sun_angular_radius", 0, 0.2 },
-    });
+    if (self.skySection("sun", true)) |box| {
+        defer box.deinit();
+        settingsNumbers(render_options, settings_root_id, "sky.", .{.{ "Day/Night Cycle Length (seconds)", "day_length_sec", 0.001, null }});
+        settingsSliders(sky, settings_root_id, "sky.", .{.{ "Sun Disc Brightness (sky only)", "sun_intensity", 0, 10 }});
+        settingsNumbers(sky, settings_root_id, "sky.", .{
+            .{ "Sun Glow Strength", "sun_glow_power", 0, 1000 },
+            .{ "Sun Size (radians)", "sun_angular_radius", 0, 0.2 },
+            .{ "Sun Resolution (pixels across)", "sun_pixels", 1, 256 },
+        });
+        settingsColors(sky, settings_root_id, "sky.", .{ .{ "Sun", "sun_color" }, .{ "Sun Glow", "sun_glow_color" } });
+    }
 
-    settingsSubheading("Atmosphere", settingsId("sky.atmosphere"));
-    settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Horizon Transition", "transition_power", 0, 8 }});
-    settingsSliders(sky, settings_root_id, "sky.", .{.{ "Exposure", "exposure", 0, 4 }});
+    if (self.skySection("moon", false)) |box| {
+        defer box.deinit();
+        settingsSliders(sky, settings_root_id, "sky.", .{
+            .{ "Moon Size (radians)", "moon_angular_radius", 0, 0.2 },
+            .{ "Moon Phase (lit fraction)", "moon_phase", 0, 1 },
+        });
+        settingsColors(sky, settings_root_id, "sky.", .{.{ "Moon", "moon_color" }});
+    }
 
-    settingsSubheading("Night Sky", settingsId("sky.night"));
-    settingsNumbers(sky, settings_root_id, "sky.", .{
-        .{ "Distant Planet Count", "planet_count", 0, 4 },
-        .{ "Star Density", "star_density", 0, 200 },
-    });
-    settingsSliders(sky, settings_root_id, "sky.", .{
-        .{ "Star Brightness Minimum", "star_brightness_min", Config.star_brightness_range.min, Config.star_brightness_range.max },
-        .{ "Star Brightness Maximum", "star_brightness_max", Config.star_brightness_range.min, Config.star_brightness_range.max },
-    });
+    if (self.skySection("light", false)) |box| {
+        defer box.deinit();
+        settingsSliders(sky, settings_root_id, "sky.", .{
+            .{ "Ambient (light in shadow)", "ambient", 0, 3 },
+            .{ "Sun Brightness", "sun_brightness", 0, 10 },
+            .{ "Moon Brightness", "moon_brightness", 0, 10 },
+        });
+    }
 
-    if (self.collapsibleSection(@src(), "Colors and Details", settingsId("sky.advanced"), false, 8)) |advanced| {
-        defer advanced.deinit();
-        drawAdvancedSkySettings(sky, settingsId("sky.advanced"));
+    if (self.skySection("atmosphere", false)) |box| {
+        defer box.deinit();
+        settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Horizon Transition", "transition_power", 0, 8 }});
+        settingsColors(sky, settings_root_id, "sky.", .{
+            .{ "Zenith", "zenith_color" },
+            .{ "Horizon", "horizon_color" },
+            .{ "Ground", "ground_color" },
+            .{ "Sun Scattering", "sun_scatter" },
+        });
+    }
+
+    if (self.skySection("stars", false)) |box| {
+        const star_range = Config.star_brightness_range;
+        defer box.deinit();
+        settingsNumbers(sky, settings_root_id, "sky.", .{
+            .{ "Star Density", "star_density", 0, 200 },
+            .{ "Star Pattern Seed", "star_seed", 0, null },
+        });
+        settingsSliders(sky, settings_root_id, "sky.", .{
+            .{ "Star Brightness Minimum", "star_brightness_min", star_range.min, star_range.max },
+            .{ "Star Brightness Maximum", "star_brightness_max", star_range.min, star_range.max },
+        });
+    }
+
+    if (self.skySection("clouds", false)) |box| {
+        defer box.deinit();
+        drawCloudSettings(&render_options.clouds);
     }
 }
 
@@ -1270,6 +1263,8 @@ fn drawCloudSettings(clouds: *CloudOptions) void {
     settingsNumbers(clouds, settings_root_id, "clouds.", .{
         .{ "Base Altitude (blocks)", "base_altitude", null, null },
         .{ "Top Altitude (blocks)", "top_altitude", null, null },
+        .{ "Bottom Extension (multiple of each column's noise height)", "bottom_extension", 0, null },
+        .{ "Bottom Darkness (extinction per block below the top)", "bottom_darkness", 0, null },
         .{ "Density (how thick the cloud volume is)", "density", 0, null },
         .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
         .{ "Feature Size (blocks)", "feature_size", 1, null },
@@ -1283,7 +1278,10 @@ fn drawCloudSettings(clouds: *CloudOptions) void {
         .{ "Flow Octaves (finer eddies)", "flow_octaves", 1, CloudOptions.max_octaves },
         .{ "Shadow Strength (0 none, higher is darker)", "shadow_strength", 0, null },
     });
-    settingsSliders(clouds, settings_root_id, "clouds.", .{.{ "Coverage", "coverage", 0, 1 }});
+    settingsSliders(clouds, settings_root_id, "clouds.", .{
+        .{ "Coverage", "coverage", 0, 1 },
+        .{ "Light Through Clouds (0 none gets through, 1 all)", "light_transmission", 0, 1 },
+    });
 
     settingsSubheading("Detail Levels (one fewer subdivision each, down to the end level)", settingsId("clouds.lod"));
     settingsNumbers(clouds, settings_root_id, "clouds.", .{

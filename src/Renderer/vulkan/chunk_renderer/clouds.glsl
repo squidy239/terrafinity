@@ -2,10 +2,10 @@
 #define CLOUDS_GLSL
 
 // Voxel clouds (clouds.comp, clouds.task, clouds.mesh): cubes of the render-only cloud block in one altitude band.
-// A cloud column's cubes run from the band's base up to the height the noise gives its world x and z
-// (cloudThickness), so a level is a square of columns, each one run of cubes, and the clouds' surface is each
-// column's top and bottom plus one wall per column edge, between the two columns' heights. Like the grass, the levels
-// of detail split the distance from `lod_near_radius` out to the radius, and each level farther out has one
+// A cloud column's cubes run up from the band's base to the height the noise gives its world x and z
+// (cloudThickness), and down below it by `bottom_extension` of that height. So a level is a square of columns, each
+// one run of cubes, and the clouds' surface is each column's top and bottom plus, per column edge, one wall between
+// the two columns' tops and one between their bottoms. Like the grass, the levels of detail split the distance from `lod_near_radius` out to the radius, and each level farther out has one
 // subdivision fewer (clouds.zig `placeLevels`). A level holds no columns inside the next finer level's square, and
 // every level's cubes start at the band's base, so across a level's border its columns meet the coarser level's.
 
@@ -20,7 +20,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer CloudLattice
 // 3D gradient noise stays roughly within +-0.8, so this scale spreads it over the full [0, 1].
 const float cloud_noise_spread = 0.65;
 // Below this sun height the clouds cast no shadow: the ray toward the sun runs too far through the band.
-const float cloud_shadow_min_sun = 0.02;
+const float cloud_shadow_min_elevation = 0.02;
 // The height of a column inside the next finer level's square, which this level does not draw.
 const float cloud_not_drawn = -1.0;
 
@@ -124,9 +124,10 @@ float cloudColumnHeight(uint level, ivec2 column) {
 bool cloudHoldsCamera(out float above) {
     vec3 eye = eyeFraction(pc.globals.views[pc.view]);
     CloudLevel nearest = pc.globals.clouds.levels[0];
-    float top = nearest.low.y + cloudOwnHeight(0u, ivec2(floor((eye.xz - nearest.low.xz) / nearest.scale)));
+    float height = cloudOwnHeight(0u, ivec2(floor((eye.xz - nearest.low.xz) / nearest.scale)));
+    float top = nearest.low.y + height;
     above = top - eye.y;
-    return eye.y >= nearest.low.y && eye.y < top;
+    return eye.y >= nearest.low.y - height * pc.globals.clouds.bottom_extension && eye.y < top;
 }
 
 // The finest level whose square holds `eye_relative` (world x and z), or level_count when none does.
@@ -138,16 +139,31 @@ uint cloudLevelAt(vec2 eye_relative) {
     return pc.globals.clouds.level_count;
 }
 
-// The share of the sunlight that reaches camera-relative `frag_pos` through the clouds: the cloud's thickness where the
-// ray toward the sun crosses the band's base, along that slanted ray.
-float cloudSunlight(vec3 frag_pos, vec3 eye_fraction) {
-    float extinction = pc.globals.clouds.shadow_extinction;
-    if (pc.globals.clouds.level_count == 0u || extinction <= 0.0 || pc.sun.y <= cloud_shadow_min_sun) return 1.0;
-    float run = max(pc.globals.clouds.base - eye_fraction.y - frag_pos.y, 0.0) / pc.sun.y;
-    vec2 crossing = frag_pos.xz + pc.sun.xz * run + eye_fraction.xz;
+// The blocks of cloud above height `y` (from the camera's whole block) in the column at `crossing` (world x and z from
+// that block): from `y` up to the column's top, but never more than the column holds, so the air under a cloud does
+// not count. None where no level holds the crossing or past the radius.
+float cloudAbove(vec2 crossing, float y) {
     uint level = cloudLevelAt(crossing);
-    if (level == pc.globals.clouds.level_count || length(crossing) > pc.globals.clouds.radius) return 1.0;
-    return exp(-cloudThickness(level, crossing) / pc.sun.y * extinction);
+    if (level == pc.globals.clouds.level_count || length(crossing) > pc.globals.clouds.radius) return 0.0;
+    float height = cloudThickness(level, crossing);
+    return clamp(pc.globals.clouds.base + height - y, 0.0, height * (1.0 + pc.globals.clouds.bottom_extension));
+}
+
+// The share of direct light from unit `to_light` (toward the sun or the moon) that reaches camera-relative
+// `frag_pos` through the cloud above it, in the column where the ray toward the light crosses the band's base.
+float cloudDirectLight(vec3 to_light, vec3 frag_pos, vec3 eye_fraction) {
+    float extinction = pc.globals.clouds.shadow_extinction;
+    if (pc.globals.clouds.level_count == 0u || extinction <= 0.0 || to_light.y <= cloud_shadow_min_elevation) return 1.0;
+    float y = eye_fraction.y + frag_pos.y;
+    vec2 crossing = frag_pos.xz + eye_fraction.xz + to_light.xz * (max(pc.globals.clouds.base - y, 0.0) / to_light.y);
+    // The transmission setting blends the shadowed share toward fully lit: that fraction always gets through.
+    return mix(exp(-cloudAbove(crossing, y) / to_light.y * extinction), 1.0, pc.globals.clouds.light_transmission);
+}
+
+// Direct light remaining at camera-relative `frag_pos`, from its depth below the cloud top. Cloud faces integrate this
+// over the view ray, so only lower parts of the volume darken.
+float cloudBottomLight(vec3 frag_pos, vec3 eye_fraction) {
+    return exp(-cloudAbove(frag_pos.xz + eye_fraction.xz, eye_fraction.y + frag_pos.y) * pc.globals.clouds.bottom_darkness);
 }
 
 #endif

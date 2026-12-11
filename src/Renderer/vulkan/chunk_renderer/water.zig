@@ -148,7 +148,8 @@ test "each wind setting changes its own part of the waves" {
     // The wave size resizes the layers, and the other settings reach the shader unchanged in size.
     const large = params(.{ .wave_size = 12 }, frame);
     try std.testing.expect(large.layers[0].frequency < breeze.layers[0].frequency);
-    const choppy = params(.{ .choppiness = 0.9, .turbulence = 4 }, frame);
+    const defaults: Renderer.WindOptions = .{};
+    const choppy = params(.{ .choppiness = defaults.choppiness + 0.05, .turbulence = defaults.turbulence + 1 }, frame);
     try std.testing.expectEqual(breeze.layers[0].frequency, choppy.layers[0].frequency);
     try std.testing.expect(choppy.octave_gain > breeze.octave_gain and choppy.warp_reach > breeze.warp_reach);
     // At wave speed 0 the pattern stands still.

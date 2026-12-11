@@ -3,15 +3,16 @@
 
 #include "clouds.glsl"
 
-// Draws one row of a tile's columns, one lane per column face: its top, its bottom, and its walls on the low x and z
-// edges. A wall spans between the two columns' heights and faces away from the taller one. Every level's tiles reach
-// one column past its last, which owns the walls on the level's high edges. Across a level's edge the walls meet the
-// coarser level's columns (cloudColumnHeight), and the coarser level draws no wall into the finer square, so all
-// levels together form one closed surface, with no two faces on one plane, whose entry and exit faces pair up in the
-// volume integral (transparent_frag.frag), as water's faces do.
+// Draws one row of a tile's columns, one lane per column face: its top and its walls on the low x and z edges between
+// the column tops, then its bottom and the same walls between the column bottoms. A wall faces away from the taller
+// column, which also reaches lower. Every level's tiles reach one column past its last, which owns the walls on the
+// level's high edges. Across a level's edge the walls meet the coarser level's columns (cloudColumnHeight), and the
+// coarser level draws no wall into the finer square, so all levels together form one closed surface, with no two
+// faces on one plane, whose entry and exit faces pair up in the volume integral (transparent_frag.frag), as water's
+// faces do.
 
-// Top, bottom, low-x wall, low-z wall.
-const uint face_kinds = 4u;
+// Top, low-x wall, low-z wall, each once at the tops and once at the bottoms.
+const uint face_kinds = 6u;
 
 layout(local_size_x = cloud_tile_columns * face_kinds) in;
 layout(triangles, max_vertices = 4 * cloud_tile_columns * face_kinds, max_primitives = 2 * cloud_tile_columns * face_kinds) out;
@@ -62,29 +63,34 @@ void main() {
     ivec2 column = payload.first + local;
     bool in_level = cloudColumnInLevel(payload.level, column);
     float height = tileHeight(local);
+    // Tops lie a column's height above the band's base and bottoms the extension's share of it below, so every height
+    // on this lane's side scales by `stretch`.
+    bool bottom_side = kind >= 3u;
+    float stretch = bottom_side ? -pc.globals.clouds.bottom_extension : 1.0;
     // The column's low corner at the band's base.
     vec3 low = cloud_level.low + vec3(column.x, 0, column.y) * scale;
     vec3 size = vec3(scale, 0.0, scale);
     uint direction;
     bool emits;
-    if (kind < 2u) {
+    if (kind % 3u == 0u) {
         // Only this level's own columns have tops and bottoms; columns past its edge belong to the coarser level.
-        direction = 2u + kind;
+        direction = bottom_side ? 3u : 2u;
         emits = in_level && height > 0.0;
-        if (kind == 0u) low.y += height;
+        low.y += height * stretch;
     } else {
-        // The wall toward the column before along x (kind 2) or z (kind 3). A wall touching a column inside the finer
-        // level belongs to that level, which meets this one's columns across its edge; one between two columns past
-        // this level's edge belongs to the coarser level.
-        ivec2 before_local = local - (kind == 2u ? ivec2(1, 0) : ivec2(0, 1));
+        // The wall toward the column before along x (kinds 1 and 4) or z (kinds 2 and 5). A wall touching a column
+        // inside the finer level belongs to that level, which meets this one's columns across its edge; one between
+        // two columns past this level's edge belongs to the coarser level. Without an extension the bottoms all lie
+        // on the base and need no walls.
+        uint axis = kind % 3u == 1u ? 0u : 2u;
+        ivec2 before_local = local - (axis == 0u ? ivec2(1, 0) : ivec2(0, 1));
         float before = tileHeight(before_local);
         bool owned = in_level || cloudColumnInLevel(payload.level, payload.first + before_local);
-        emits = owned && height != cloud_not_drawn && before != cloud_not_drawn && before != height;
-        uint axis = kind == 2u ? 0u : 2u;
+        emits = owned && height != cloud_not_drawn && before != cloud_not_drawn && before != height && stretch != 0.0;
         // Outward from the taller column: toward the low side when this one is taller.
         direction = (axis == 0u ? 0u : 4u) + (height > before ? 1u : 0u);
-        low.y += min(before, height);
-        size = vec3(0.0, abs(height - before), 0.0);
+        low.y += min(height * stretch, before * stretch);
+        size = vec3(0.0, abs((height - before) * stretch), 0.0);
         size[2u - axis] = scale;
     }
     uint slot = emits ? atomicAdd(s_face_count, 1u) : 0u;

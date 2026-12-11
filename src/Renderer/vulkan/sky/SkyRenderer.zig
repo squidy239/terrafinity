@@ -8,80 +8,47 @@ const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
 const core = @import("../core.zig");
 const gpu = @import("../gpu.zig");
 const Csm = @import("../shadow/Csm.zig");
+pub const MoonTexture = @import("MoonTexture.zig");
 
 const sky_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_vert_spv")));
 const sky_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_frag_spv")));
 
 const Vec3f = Csm.Vec3f;
 
-pub const max_planets: usize = 4;
-
 const min_day_length_sec: f32 = 0.001;
 
 /// Tunable sky values stored in RenderOptions. Plain arrays (no vectors) so the config can
-/// be serialized to zon and edited through the struct_ui without layout concerns.
+/// be serialized to zon and edited through the struct_ui without layout concerns. Every field has a declaration
+/// default, so configs saved before a field existed still parse.
 pub const SkyConfig = struct {
-    sun_color: [4]f32,
-    sun_glow_color: [4]f32,
-    sun_angular_radius: f32,
-    sun_glow_power: f32,
-    sun_intensity: f32,
-    moon_color: [4]f32,
-    moon_angular_radius: f32,
-    moon_phase: f32,
-    planet_dirs: [max_planets][4]f32,
-    planet_colors: [max_planets][4]f32,
-    planet_radii: [max_planets]f32,
-    planet_count: f32,
-    star_density: f32,
-    star_seed: f32,
-    star_brightness_min: f32,
-    star_brightness_max: f32,
-    zenith_color: [4]f32,
-    horizon_color: [4]f32,
-    ground_color: [4]f32,
-    sun_scatter: [4]f32,
-    transition_power: f32,
-    exposure: f32,
-
-    pub fn default() SkyConfig {
-        return .{
-            .sun_color = .{ 1.0, 0.95, 0.85, 0.0 },
-            .sun_glow_color = .{ 1.0, 0.6, 0.3, 0.0 },
-            .sun_angular_radius = 0.1,
-            .sun_glow_power = 400.0,
-            .sun_intensity = 1.07,
-            .moon_color = .{ 0.9, 0.9, 0.95, 0.0 },
-            .moon_angular_radius = std.math.degreesToRadians(1.4),
-            .moon_phase = 1.0,
-            .planet_dirs = .{
-                .{ 0.7, 0.2, 0.4, 0.0 },
-                .{ -0.6, 0.35, -0.2, 0.0 },
-                .{ 0.1, -0.4, 0.8, 0.0 },
-                .{ 0.5, 0.0, -0.7, 0.0 },
-            },
-            .planet_colors = .{
-                .{ 0.8, 0.6, 0.4, 0.0 },
-                .{ 0.5, 0.7, 0.9, 0.0 },
-                .{ 0.9, 0.5, 0.5, 0.0 },
-                .{ 0.6, 0.8, 0.6, 0.0 },
-            },
-            .planet_radii = .{ std.math.degreesToRadians(0.6), std.math.degreesToRadians(0.4), std.math.degreesToRadians(0.5), std.math.degreesToRadians(0.3) },
-            .planet_count = 0,
-            .star_density = 55.0,
-            .star_seed = 1.0,
-            .star_brightness_min = 0.02,
-            .star_brightness_max = 0.9,
-            // The sky writes these colors directly to the UNORM swapchain, so they are
-            // display-ready (not linear). Keep them saturated so the day sky reads blue.
-            .zenith_color = .{ 0.1, 0.32, 0.85, 0.0 },
-            .horizon_color = .{ 0.35, 0.58, 0.9, 0.0 },
-            .ground_color = .{ 0.35, 0.32, 0.3, 0.0 },
-            .sun_scatter = .{ 0.9, 0.5, 0.2, 0.0 },
-            .transition_power = 1.0,
-            .exposure = 1.43,
-        };
-    }
+    sun_color: [4]f32 = .{ 1.0, 0.95, 0.85, 0.0 },
+    sun_glow_color: [4]f32 = .{ 1.0, 0.6, 0.3, 0.0 },
+    sun_angular_radius: f32 = 0.1,
+    sun_glow_power: f32 = 400.0,
+    sun_intensity: f32 = 1.07,
+    /// Pixels across the sun's disc. The disc and its glow are drawn in pixels of this size.
+    sun_pixels: f32 = 16,
+    moon_color: [4]f32 = .{ 0.9, 0.9, 0.95, 0.0 },
+    moon_angular_radius: f32 = std.math.degreesToRadians(1.4),
+    /// The lit fraction of the moon's disc: 0 is new, 0.5 half, 1 full.
+    moon_phase: f32 = 1.0,
+    /// The light in shadow on terrain and volumes: 0 is pitch black, 1 is the texture at full brightness.
+    ambient: f32 = 0.25,
+    /// Direct sunlight brightness on terrain, before the elevation ramp and facing term.
+    sun_brightness: f32 = 1.25,
+    /// Direct moonlight brightness on terrain, on the same terms as the sun: equal values look like day.
+    moon_brightness: f32 = 0.3,
+    star_density: f32 = 55.0,
+    star_seed: f32 = 1.0,
+    star_brightness_min: f32 = 0.02,
+    star_brightness_max: f32 = 0.9,
+    // The sky writes these colors directly to the UNORM swapchain, so they are
+    // display-ready (not linear). Keep them saturated so the day sky reads blue.
+    zenith_color: [4]f32 = .{ 0.1, 0.32, 0.85, 0.0 },
+    horizon_color: [4]f32 = .{ 0.35, 0.58, 0.9, 0.0 },
+    ground_color: [4]f32 = .{ 0.35, 0.32, 0.3, 0.0 },
+    sun_scatter: [4]f32 = .{ 0.9, 0.5, 0.2, 0.0 },
+    transition_power: f32 = 1.0,
 };
 
 /// std430 storage-block layout mirrored by sky.frag: all vector members are vec4s, so Zig and GLSL agree on
@@ -98,14 +65,12 @@ pub const SkyParams = extern struct {
     sun_angular_radius: f32,
     sun_glow_power: f32,
     sun_intensity: f32,
+    sun_pixels: f32,
     moon_dir: [4]f32 align(16),
     moon_color: [4]f32 align(16),
     moon_angular_radius: f32,
     moon_phase: f32,
-    planet_dirs: [max_planets][4]f32 align(16),
-    planet_colors: [max_planets][4]f32 align(16),
-    planet_radii: [max_planets]f32,
-    planet_count: f32,
+    ambient: f32,
     star_density: f32,
     star_seed: f32,
     star_brightness_min: f32,
@@ -115,21 +80,29 @@ pub const SkyParams = extern struct {
     ground_color: [4]f32 align(16),
     sun_scatter: [4]f32 align(16),
     transition_power: f32,
-    exposure: f32,
-    /// Frame-constant values `assembleParams` derives so the fragment shader does not
-    /// recompute them per pixel. The formulas are the same f32 ones the shader used.
-    sun_above_horizon: f32,
-    moon_above_horizon: f32,
+    /// How much daylight the sun gives, from `Csm.sunDayFromSunDir`.
     day_factor: f32,
-    moon_lit_bias: f32,
-    moon_sun_side: [4]f32 align(16),
+    /// The direct sun and moon terms on terrain and volumes: each brightness times its own daylight ramp.
+    sun_light: f32,
+    moon_light: f32,
+    moon_texels: u64,
+    moon_size: u32,
 
-    /// GPU-side params from the user config: `SkyParams` mirrors every `SkyConfig` field, so this copies each by
-    /// name and leaves the per-frame fields undefined until `assembleParams` writes them.
+    /// GPU-side params from the user config: every `SkyParams` field that `SkyConfig` also has is copied by name, and
+    /// the per-frame fields stay undefined until `assembleParams` writes them.
     fn fromConfig(cfg: SkyConfig) SkyParams {
         var params: SkyParams = undefined;
-        inline for (@typeInfo(SkyConfig).@"struct".field_names) |name| @field(params, name) = @field(cfg, name);
+        inline for (@typeInfo(SkyParams).@"struct".field_names) |name| {
+            if (@hasField(SkyConfig, name)) @field(params, name) = @field(cfg, name);
+        }
         return params;
+    }
+
+    /// The direction toward the one light the shadow cascades serve: the brighter of sun and moon, or null while both
+    /// are off. `moonShadows` in sky.glsl makes the same choice for the fragment stages.
+    pub fn shadowLight(self: SkyParams) ?Vec3f {
+        if (@max(self.sun_light, self.moon_light) <= 0) return null;
+        return (if (self.moon_light > self.sun_light) self.moon_dir else self.sun_dir)[0..3].*;
     }
 };
 
@@ -153,27 +126,13 @@ pub fn assembleParams(
     aspect: f32,
     fov_radians: f32,
 ) SkyParams {
-    const moon_dir = -sun_dir;
+    // The moon sits opposite the sun. `computeSunDirection` returns a unit direction, which the shader relies on.
     var params = SkyParams.fromConfig(cfg);
     params.sun_dir = direction4(sun_dir);
-    params.moon_dir = direction4(moon_dir);
-    // The shader relies on unit-length directions, so normalize the planets here instead of
-    // once per pixel. `computeSunDirection` already returns unit sun/moon directions.
-    for (&params.planet_dirs) |*dir| dir.* = direction4(normalize3(dir[0..3].*));
-
-    // Frame constants the shader would otherwise rebuild for every pixel. The sun never depends
-    // on the camera, and the moon is exactly antipodal, so its lit fraction and the sun direction
-    // across its disc (`sun_side`) are constants too.
-    const sun_elev = sun_dir[1];
-    params.sun_above_horizon = smoothstep(-0.01, 0.02, sun_elev);
-    params.moon_above_horizon = smoothstep(-0.01, 0.02, -sun_elev);
+    params.moon_dir = direction4(-sun_dir);
     params.day_factor = Csm.sunDayFromSunDir(sun_dir);
-
-    const phase = std.math.clamp(-Csm.dot3f(moon_dir, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-    const to_sun = sun_dir - moon_dir * @as(Vec3f, @splat(Csm.dot3f(sun_dir, moon_dir)));
-    const sun_side = to_sun / @as(Vec3f, @splat(@max(@sqrt(Csm.dot3f(to_sun, to_sun)), 1e-6)));
-    params.moon_sun_side = direction4(sun_side);
-    params.moon_lit_bias = 2.0 * phase - 1.0;
+    params.sun_light = cfg.sun_brightness * params.day_factor;
+    params.moon_light = cfg.moon_brightness * Csm.sunDayFromSunDir(-sun_dir);
 
     // Matches `core.computeViewProjection`, so the sky turns with the scene at any pitch.
     const side = normalize3(cross3(camera_front, Csm.world_up));
@@ -205,12 +164,6 @@ fn direction4(v: Vec3f) [4]f32 {
     return .{ v[0], v[1], v[2], 0.0 };
 }
 
-/// GLSL `smoothstep`, so the host and sky.frag agree on the frame-constant horizon ramps.
-fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
-    const t = std.math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
 comptime {
     // Asserts the std430 layout sky.frag reads: a field aligns to its declared alignment, else to the larger of its
     // natural alignment and size, capped at 16. The size term catches a dropped `align(16)` on a vec4 member before
@@ -226,8 +179,8 @@ comptime {
     if (@sizeOf(SkyParams) != std.mem.alignForward(usize, offset, 16)) @compileError("SkyParams size mismatch");
 }
 
-/// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based stars)
-/// as one fullscreen pass into the scene's color target, without a depth attachment or allocations.
+/// Renders the sky (atmosphere gradient, sun, the pack's moon texture, hash-based stars)
+/// as one fullscreen pass into the scene's color target, without a depth attachment or per-frame allocations.
 pub const SkyRenderer = @This();
 
 vk_ctx: *VulkanContext,
@@ -238,12 +191,15 @@ pipeline: vk.Pipeline = .null_handle,
 pipeline_layout: vk.PipelineLayout = .null_handle,
 /// Per-frame `SkyParams`. Every sky pixel reads them, so shaders reach the device copy (`paramsAddress`).
 params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
+/// The moon image, uploaded once at init.
+moon: MoonTexture,
 
-pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !SkyRenderer {
+pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, assets: MoonTexture.Assets) !SkyRenderer {
     var self: SkyRenderer = .{
         .vk_ctx = vk_ctx,
         .dev = vk_ctx.dev,
         .memory = memory,
+        .moon = try .init(vk_ctx.dev, memory, assets),
     };
     errdefer self.deinit();
 
@@ -262,6 +218,7 @@ pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !SkyRenderer {
 }
 
 pub fn deinit(self: *SkyRenderer) void {
+    self.moon.deinit(self.memory);
     for (&self.params) |*params| {
         params.deinit(self.memory);
         params.* = .{};
@@ -298,12 +255,15 @@ pub fn createPipelines(self: *SkyRenderer, samples: vk.SampleCountFlags) !void {
 
 /// Uploads `params` to frame slot `frame_idx`, then records the sky into `targets` and leaves the depth
 /// targets in attachment layout for the opaque pass's clear.
-pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, extent: vk.Extent2D, targets: *const core.SceneTargets, params: *const SkyParams) void {
+pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, extent: vk.Extent2D, targets: *const core.SceneTargets, frame_params: SkyParams) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordSky" });
     defer zone.end();
     const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(cmd_buffer, frame_idx, .{ .src = @src(), .name = "sky" });
     defer gpu_zone.end();
-    @memcpy(self.params[frame_idx].host[0..@sizeOf(SkyParams)], std.mem.asBytes(params));
+    var params = frame_params;
+    params.moon_texels = self.moon.address(self.dev, self.memory);
+    params.moon_size = self.moon.size();
+    @memcpy(self.params[frame_idx].host[0..@sizeOf(SkyParams)], std.mem.asBytes(&params));
     core.memoryBarrier(cmd_buffer, self.dev, .{ .fragment_shader = true }, .{ .shader_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true });
     self.params[frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
     core.memoryBarrier(cmd_buffer, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true });
@@ -369,7 +329,13 @@ test "assembleParams ray matches the inverse view-projection" {
     const sun_dir = computeSunDirection(std.testing.io, 300.0);
     for (fronts) |front| {
         const front_n = normalize3(front);
-        const params = assembleParams(SkyConfig.default(), sun_dir, front_n, aspect, fov);
+        const params = assembleParams(
+            SkyConfig{},
+            sun_dir,
+            front_n,
+            aspect,
+            fov,
+        );
 
         const proj: zm.Mat4f = .{ .data = .{
             .{ inv_tan / aspect, 0.0, 0.0, 0.0 },

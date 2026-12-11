@@ -131,7 +131,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     self.oit = .init(vk_ctx);
     errdefer self.oit.deinit();
 
-    self.sky = try .init(vk_ctx, &self.memory);
+    self.sky = try .init(vk_ctx, &self.memory, .{ .io = io, .allocator = allocator, .single_time = &self.single_time, .selected_pack = options.selected_pack });
     errdefer self.sky.deinit();
 
     try self.chunk.init(io, allocator, vk_ctx, &self.memory, &self.single_time, &self.uploader, &self.scene, &self.oit, &self.shadow, &self.pyramid, options.selected_pack);
@@ -328,7 +328,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     const sun_dir = SkyRenderer.computeSunDirection(io, options.day_length_sec);
     const sky_params = SkyRenderer.assembleParams(options.sky, sun_dir, view_front, aspect, fov);
 
-    self.shadow.prepareFrame(current_frame, eye, sun_dir, options.occlusion_culling);
+    self.shadow.prepareFrame(current_frame, eye, sky_params.shadowLight(), options.occlusion_culling);
 
     self.readCullStats(current_frame);
 
@@ -368,7 +368,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
         .targets = &self.targets,
         .face = self.uploader.faceBinding(),
     };
-    self.sky.record(frame_ctx.cmd_buffer, current_frame, extent, &self.targets, &sky_params);
+    self.sky.record(frame_ctx.cmd_buffer, current_frame, extent, &self.targets, sky_params);
 
     self.chunk.recordPasses(&pass_ctx);
     frame_ctx.swapchain_image_layout.* = .present_src_khr;

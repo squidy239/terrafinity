@@ -45,63 +45,73 @@ vec3 drawStars(vec3 dir) {
     return starColor(hash13(c * 9.0)) * disc * disc * brightness;
 }
 
+// The axis the sun and moon orbit around (`computeSunDirection` moves them in the YZ plane). Both discs keep it as their
+// right edge, so their textures stay upright relative to the orbit.
+const vec3 orbit_axis = vec3(1.0, 0.0, 0.0);
+
+// The ray's position on the plane facing the body in unit direction `body`: the sines of its offsets along `orbit_axis`
+// and the disc's up, so right × up points at the viewer.
+// The far hemisphere projects onto the same plane, so callers draw only rays toward the body.
+vec2 discPlane(vec3 dir, vec3 body) {
+    return vec2(dot(dir, orbit_axis), dot(dir, cross(orbit_axis, body)));
+}
+
 vec3 drawSun(vec3 dir) {
     // The sun term is a product of a frame-constant horizon factor, so a below-horizon sun
     // contributes nothing: skip the disc and the (expensive) glow exponent for those pixels.
-    float above_horizon = sky.sun_above_horizon;
-    if (above_horizon <= 0.0) return vec3(0.0);
-    float cos_a = dot(dir, sky.sun_dir.xyz);
-    float ang = acos(clamp(cos_a, -1.0, 1.0));
-    float disc = 1.0 - smoothstep(sky.sun_angular_radius * 0.9, sky.sun_angular_radius, ang);
-    float glow = pow(max(cos_a, 0.0), max(sky.sun_glow_power, 1.0));
+    float above_horizon = bodyAboveHorizon(sky.sun_dir.xyz);
+    if (above_horizon <= 0.0 || dot(dir, sky.sun_dir.xyz) <= 0.0) return vec3(0.0);
+    // Every ray in a cell of a grid `sun_pixels` cells across the disc takes the cell center's disc and glow, so
+    // both step in whole pixels. Offsetting by half the count puts the disc's edge on cell edges for odd counts too.
+    float extent = sin(sky.sun_angular_radius);
+    float pixels = max(round(sky.sun_pixels), 1.0);
+    float cell = max(2.0 * extent / pixels, 1e-6);
+    float half_count = 0.5 * pixels;
+    vec2 center = (floor(discPlane(dir, sky.sun_dir.xyz) / cell + half_count) + 0.5 - half_count) * cell;
+    float center_sin2 = dot(center, center);
+    float disc = center_sin2 < extent * extent ? 1.0 : 0.0;
+    // cos^power of the center's angle, with the cosine's square root folded into the exponent.
+    float glow = pow(max(1.0 - center_sin2, 0.0), 0.5 * max(sky.sun_glow_power, 1.0));
     return (sky.sun_color.xyz * disc + sky.sun_glow_color.xyz * glow) * sky.sun_intensity * above_horizon;
 }
 
-vec3 drawMoon(vec3 dir) {
-    vec3 mdir = sky.moon_dir.xyz;
-    float above_horizon = sky.moon_above_horizon;
-    if (above_horizon <= 0.0) return vec3(0.0);
-    float cos_a = clamp(dot(dir, mdir), -1.0, 1.0);
-    // Off the disc the moon adds nothing, so skip the angle and the lighting.
-    if (cos_a <= cos(sky.moon_angular_radius)) return vec3(0.0);
-    float disc = 1.0 - smoothstep(sky.moon_angular_radius * 0.9, sky.moon_angular_radius, acos(cos_a));
-
-    // The moon is antipodal to the sun, so its lit fraction and the sun direction seen across
-    // its disc stay fixed for the frame. Only the pixel's offset on the disc varies.
-    vec3 disc_offset = dir - mdir * cos_a;
-    float offset_length = length(disc_offset);
-    float facing = offset_length > 1e-6 ? dot(disc_offset / offset_length, sky.moon_sun_side.xyz) : 0.0;
-    float lit = clamp(facing + sky.moon_lit_bias, 0.0, 1.0);
-    return sky.moon_color.xyz * disc * lit * sky.moon_phase * above_horizon;
+// The direction the moon's light comes from in its disc frame (right, up, toward the viewer). A sphere lit from angle
+// `a` off the viewer has a lit fraction of (1 + cos a) / 2, so the phase sets cos a. Lit from the right, a phase
+// under one half is a crescent and over one half gibbous.
+vec3 moonLightDirection() {
+    float light_cos = 2.0 * clamp(sky.moon_phase, 0.0, 1.0) - 1.0;
+    return vec3(sqrt(1.0 - light_cos * light_cos), 0.0, light_cos);
 }
 
-vec3 drawPlanets(vec3 dir) {
-    vec3 col = vec3(0.0);
-    int n = min(int(sky.planet_count), 4);
-    for (int i = 0; i < n; i++) {
-        vec3 pdir = sky.planet_dirs[i].xyz;
-        // The planet contributes nothing below the horizon. The horizon factor stays fixed
-        // for the frame, so this branch is uniform and only skips the disc test.
-        float above_horizon = smoothstep(-0.01, 0.02, pdir.y);
-        if (above_horizon <= 0.0) continue;
-        float ang = acos(clamp(dot(dir, pdir), -1.0, 1.0));
-        float disc = 1.0 - smoothstep(sky.planet_radii[i] * 0.9, sky.planet_radii[i], ang);
-        float illum = clamp(dot(pdir, sky.sun_dir.xyz) * 0.5 + 0.5, 0.0, 1.0);
-        col += sky.planet_colors[i].xyz * disc * (0.2 + 0.8 * illum) * above_horizon;
-    }
-    return col;
-}
+// The moon's color and coverage. Every ray in a texel takes that texel's color and the lighting at the texel
+// center's point on the sphere, so the phase's terminator steps along texel edges.
+vec4 drawMoon(vec3 dir) {
+    float above_horizon = bodyAboveHorizon(sky.moon_dir.xyz);
+    if (above_horizon <= 0.0 || dot(dir, sky.moon_dir.xyz) <= 0.0) return vec4(0.0);
+    // The texture's square spans the disc, in units of its radius with y down like the texture's rows.
+    vec2 square = discPlane(dir, sky.moon_dir.xyz) * vec2(1.0, -1.0) / max(sin(sky.moon_angular_radius), 1e-6);
+    if (max(abs(square.x), abs(square.y)) >= 1.0) return vec4(0.0);
+    uint size = sky.moon_size;
+    uvec2 texel = min(uvec2((square * 0.5 + 0.5) * float(size)), uvec2(size - 1u));
+    vec4 color = unpackUnorm4x8(sky.moon_texels.texels[texel.y * size + texel.x]);
 
+    // The sphere point under the texel center, in the disc frame (right, up, toward the viewer).
+    vec2 center = ((vec2(texel) + 0.5) / float(size) * 2.0 - 1.0) * vec2(1.0, -1.0);
+    vec3 normal = vec3(center, sqrt(max(1.0 - dot(center, center), 0.0)));
+    float lit = dot(normal, moonLightDirection()) > 0.0 ? 1.0 : 0.0;
+    float coverage = color.a * above_horizon;
+    return vec4(color.rgb * sky.moon_color.xyz * lit * coverage, coverage);
+}
 
 void main() {
     vec3 dir = normalize(sky.camera_front.xyz + sky.camera_side.xyz * (out_ndc.x * sky.tan_factor) - sky.camera_up.xyz * (out_ndc.y * sky.tan_half));
 
     vec3 col = skyGradient(sky, dir);
-    if (sky.day_factor < 1.0) col += drawStars(dir) * (1.0 - sky.day_factor);
+    // The moon's dark side still hides the stars behind it.
+    vec4 moon = drawMoon(dir);
+    if (sky.day_factor < 1.0) col += drawStars(dir) * (1.0 - sky.day_factor) * (1.0 - moon.a);
     col += drawSun(dir);
-    col += drawMoon(dir);
-    col += drawPlanets(dir);
+    col += moon.rgb;
 
-    col *= sky.exposure;
     out_color = vec4(col, 1.0);
 }

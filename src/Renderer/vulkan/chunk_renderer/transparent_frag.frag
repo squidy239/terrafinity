@@ -15,7 +15,7 @@ layout(early_fragment_tests) in;
 
 layout(location = 0) out vec4 out_accum;
 layout(location = 1) out vec4 out_reveal;
-layout(location = 2) out float out_volume;
+layout(location = 2) out vec2 out_volume;
 
 layout(location = 2) perprimitiveEXT flat in uint face_info;
 layout(set = 0, binding = 0) uniform sampler2D textures[];
@@ -102,9 +102,14 @@ vec4 sceneReflection(vec3 origin, vec3 direction, float spread, out float distan
     return vec4(0.0);
 }
 
-// The sun's light, shadowed by `sun_shadow`.
-vec3 sunLight(SkyParams sky_params, float sun_shadow) {
-    return sky_params.sun_color.rgb * (sky_params.sun_intensity * sky_params.sun_above_horizon * sky_params.exposure * sun_shadow);
+// The share of the light from unit `to_light` (the sun or the moon) that reaches a face at camera-relative `frag_pos`
+// with inward `normal`: none on a face without a surface, turned away, or while that light is off, else the cascades'
+// shadow when they serve that light, dimmed by the clouds. The cascade debug view tints instead of shadowing.
+float lightShadow(vec3 to_light, float strength, bool served, bool has_surface, vec3 frag_pos, vec3 normal) {
+    float ndl = dot(normal, -to_light);
+    if (strength <= 0.0 || ndl <= 0.0 || !has_surface) return 0.0;
+    float shadow = served && shadow_params.debug_colors == 0u ? sampleShadow(frag_pos, normal, ndl) : 1.0;
+    return shadow * cloudDirectLight(to_light, frag_pos, eyeFraction(pc.globals.views[pc.view]));
 }
 
 // `variance`, the slope variance of the waves too fine to draw, capped: those waves are no steeper than the drawn ones
@@ -132,7 +137,7 @@ vec3 blurredSky(SkyParams sky_params, vec3 direction, float spread) {
         vec3 tilted = normalize(direction + vec3(0.0, float(tap) * spread, 0.0));
         color += (tap == 0 ? 0.5 : 0.25) * skyGradient(sky_params, vec3(tilted.x, max(tilted.y, 0.0), tilted.z));
     }
-    return color * sky_params.exposure;
+    return color;
 }
 
 // The frame is not tone mapped, so a hard cap clips every glinting pixel to flat white; a glint rolls off toward
@@ -156,35 +161,39 @@ vec3 rayColor(vec3 origin, vec3 direction, float spread, bool in_eye_medium) {
     return mix(blurredSky(SkyParams(pc.globals.sky), direction, spread), scene.rgb, scene.a);
 }
 
+// The Beckmann glint of unit `to_light` (toward the sun or the moon) off outward `normal`, rolled off.
+float directGlint(vec3 to_light, vec3 to_eye, vec3 normal, float roughness, float fresnel, float n_dot_v) {
+    if (dot(normal, to_light) <= 0.0) return 0.0;
+    float n_dot_h = max(dot(normal, normalize(to_light + to_eye)), 1e-3);
+    float n_dot_h2 = n_dot_h * n_dot_h;
+    float beckmann = exp((n_dot_h2 - 1.0) / (n_dot_h2 * roughness)) / (wave_pi * roughness * n_dot_h2 * n_dot_h2);
+    return rollOffGlint(beckmann * fresnel / (4.0 * n_dot_v));
+}
+
 // A reflective surface's premultiplied color and its coverage at camera-relative `frag_pos` with outward `normal`:
-// Schlick Fresnel from `f0` times what the reflected ray meets, plus the sun's glint, shadowed by `sun_shadow`, with
-// `variance` the slope variance of the waves too fine to draw.
-vec4 reflectiveColor(vec3 frag_pos, float frag_len, vec3 normal, float variance, float f0, float sun_shadow) {
+// Schlick Fresnel from `f0` times what the reflected ray meets, plus the glints of the shadowed direct `sun` and `moon`
+// light, with `variance` the slope variance of the waves too fine to draw.
+vec4 reflectiveColor(vec3 frag_pos, float frag_len, vec3 normal, float variance, float f0, float sun, float moon) {
     vec3 to_eye = -frag_pos / frag_len;
     float n_dot_v = max(dot(normal, to_eye), glint_min_view);
     float fresnel = schlick(f0, n_dot_v);
     // A reflection off a steep back slope points below the horizon; it sees the horizon's color.
     vec3 reflection = rayColor(frag_pos, reflect(-to_eye, normal), reflectionSpread(variance), false);
-    SkyParams sky_params = SkyParams(pc.globals.sky);
-
-    vec3 to_sun = pc.sun.xyz;
-    vec3 half_vector = normalize(to_sun + to_eye);
-    float n_dot_h = max(dot(normal, half_vector), 1e-3);
-    float n_dot_h2 = n_dot_h * n_dot_h;
     float roughness = glintRoughness(variance);
-    float beckmann = exp((n_dot_h2 - 1.0) / (n_dot_h2 * roughness)) / (wave_pi * roughness * n_dot_h2 * n_dot_h2);
-    float glint = rollOffGlint(beckmann * fresnel / (4.0 * n_dot_v)) * step(0.0, dot(normal, to_sun));
 
     // The surface is only a reflection: the light it does not reflect goes into the block, whose color the volume
     // term gives what shows through.
-    return vec4(reflection * fresnel + sunLight(sky_params, sun_shadow) * glint, fresnel);
+    float glint = sun * directGlint(pc.sun.xyz, to_eye, normal, roughness, fresnel, n_dot_v) +
+        moon * directGlint(SkyParams(pc.globals.sky).moon_dir.xyz, to_eye, normal, roughness, fresnel, n_dot_v);
+    return vec4(reflection * fresnel + glint, fresnel);
 }
 
 // What the surface of the camera's medium shows from inside it at camera-relative `frag_pos`, with `normal` facing the
 // camera. The scene beyond comes through bent by the medium's refraction index, so the whole sky above squeezes into a
 // circle (Snell's window). Past the critical angle the surface mirrors the inside, where a ray that meets nothing sees
-// the medium's own scattered light. `variance` is the slope variance of the waves too fine to draw.
-vec3 insideSurfaceColor(vec3 frag_pos, float frag_len, vec3 normal, float variance, float sun_shadow) {
+// the medium's own scattered light. `variance` is the slope variance of the waves too fine to draw, and `sun` and
+// `moon` the shadowed direct light.
+vec3 insideSurfaceColor(vec3 frag_pos, float frag_len, vec3 normal, float variance, float sun, float moon) {
     Material mat = eyeMedium();
     vec3 view_dir = frag_pos / frag_len;
     vec3 inside_ray = reflect(view_dir, normal);
@@ -196,9 +205,11 @@ vec3 insideSurfaceColor(vec3 frag_pos, float frag_len, vec3 normal, float varian
     float fresnel = crosses ? schlick(mat.reflectance, -dot(outside_ray, normal)) : 1.0;
     vec3 inside = fresnel > inside_reflection_min ? rayColor(frag_pos, inside_ray, spread, true) : eyeMediumGlow(inside_ray);
     if (!crosses) return inside;
-    // The sun seen through the surface: a lobe around it, widened by the waves too fine to draw.
-    float sun = rollOffGlint(window_sun_gain * exp((dot(outside_ray, pc.sun.xyz) - 1.0) / glintRoughness(variance)));
-    vec3 outside = rayColor(frag_pos, outside_ray, spread, false) + sunLight(SkyParams(pc.globals.sky), sun_shadow) * sun;
+    // The sun and moon seen through the surface: lobes around them, widened by the waves too fine to draw.
+    float roughness = glintRoughness(variance);
+    sun *= rollOffGlint(window_sun_gain * exp((dot(outside_ray, pc.sun.xyz) - 1.0) / roughness));
+    moon *= rollOffGlint(window_sun_gain * exp((dot(outside_ray, SkyParams(pc.globals.sky).moon_dir.xyz) - 1.0) / roughness));
+    vec3 outside = rayColor(frag_pos, outside_ray, spread, false) + sun + moon;
     return mix(outside, inside, fresnel);
 }
 
@@ -234,33 +245,32 @@ void main() {
 
     // directionInwardNormal gives inward normals (see fragshader.frag), so Lambert uses -sun_dir.
     vec3 normal = directionInwardNormal(side);
-    float sun_day = pc.sun.w;
-    float ndl = max(dot(normal, -pc.sun.xyz), 0.0);
-    // Shadowing applies to the surface terms only; the volume absorption stays position-independent. At night or on a
-    // face turned from the sun the shadow needs no taps, and the cascade debug view tints instead of shadowing.
-    // A face of a material with no surface (a clear texture and no reflection or caustics, like a cloud) adds only its
-    // volume, so it takes no shadow taps.
+    // Shadowing applies to the surface terms only; the volume absorption stays position-independent. A face of a
+    // material with no surface (a clear texture and no reflection or caustics, like a cloud) adds only its volume, so
+    // it takes no shadow taps. Sun and moon light a face alike; the cascades serve the brighter one.
     bool has_surface = unlit_color.a > 0.0 || mat.reflectance > 0.0 || mat.caustics > 0.0;
-    bool sunlit = sun_day > 0.0 && ndl > 0.0 && has_surface;
-    float sun_shadow = sunlit && shadow_params.debug_colors == 0u ? sampleShadow(frag_pos, normal, ndl, true) : float(sunlit);
-    if (sunlit) sun_shadow *= cloudSunlight(frag_pos, eyeFraction(pc.globals.views[pc.view]));
+    SkyParams sky_params = SkyParams(pc.globals.sky);
+    float sun_shadow = lightShadow(pc.sun.xyz, sky_params.sun_light, !moonShadows(sky_params), has_surface, frag_pos, normal);
+    float moon_shadow = lightShadow(sky_params.moon_dir.xyz, sky_params.moon_light, moonShadows(sky_params), has_surface, frag_pos, normal);
+    float sun = sky_params.sun_light * sun_shadow;
+    float moon = sky_params.moon_light * moon_shadow;
     if (shadow_params.cascade_count != 0u && shadow_params.debug_colors != 0u) unlit_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
     vec4 color = vec4(0.0);
     float view_alpha = 0.0;
     // The unclamped reference keeps the surface term past sky_dist; the clamp serves only the volume integral.
     bool visible = bg_depth_linear_raw >= fragment_depth;
     if (visible && gl_FrontFacing) {
-        // A cast shadow also takes the daylight's share of the sky light, as in fragshader.frag.
-        float ambient = ambientLight() * (sunlit ? mix(1.0, sun_shadow, sun_day) : 1.0);
-        float direct = ndl * sun_day * sun_shadow;
-        color = vec4((ambient + direct) * unlit_color.rgb, unlit_color.a);
+        // Ambient plus the sun's and moon's direct terms, as in fragshader.frag; a reflective face replaces this
+        // color below.
+        float lit = sky_params.ambient + max(dot(normal, -pc.sun.xyz), 0.0) * sun + max(dot(normal, -sky_params.moon_dir.xyz), 0.0) * moon;
+        color = vec4(lit * unlit_color.rgb, unlit_color.a);
         // A face without reflectance shows its texture at the texture's own alpha. A reflective material's surface is
         // only its Fresnel reflection instead, with the waves tilting every face.
         view_alpha = color.a;
         if (mat.reflectance > 0.0 && debug_hash == 0u) {
             float variance = 0.0;
             vec3 surface_normal = mat.waves > 0.0 ? faceWaveNormal(side, wave_point, wave_footprint, mat.waves, variance) : -normal;
-            vec4 reflective = reflectiveColor(frag_pos, frag_len, surface_normal, variance, mat.reflectance, sun_shadow);
+            vec4 reflective = reflectiveColor(frag_pos, frag_len, surface_normal, variance, mat.reflectance, sun, moon);
             view_alpha = reflective.a;
             color = vec4(reflective.rgb / reflective.a, 1.0);
         }
@@ -278,7 +288,7 @@ void main() {
         float variance = 0.0;
         // The inward normal faces the camera inside the block; a wave normal points out of the face.
         vec3 surface_normal = mat.waves > 0.0 ? -faceWaveNormal(side, wave_point, wave_footprint, mat.waves, variance) : normal;
-        color = vec4(insideSurfaceColor(frag_pos, frag_len, surface_normal, variance, sun_shadow), 1.0);
+        color = vec4(insideSurfaceColor(frag_pos, frag_len, surface_normal, variance, sun, moon), 1.0);
         view_alpha = 1.0;
     }
 
@@ -295,5 +305,5 @@ void main() {
 
     out_accum = vec4(channel_optical_depth, surface_revealage);
     out_reveal = surface_accum;
-    out_volume = optical_depth;
+    out_volume = vec2(optical_depth, optical_depth * volumeLight(block_array_layer, frag_pos));
 }

@@ -52,7 +52,8 @@ void main() {
         if (draws) {
             View view = pc.globals.views[pc.view];
             vec3 low = cloud_level.low + vec3(first.x, 0, first.y) * cloud_level.scale - eyeFraction(view);
-            vec3 high = low + vec3(float(cloud_tile_columns) * cloud_level.scale, tallest, float(cloud_tile_columns) * cloud_level.scale);
+            low.y -= tallest * pc.globals.clouds.bottom_extension;
+            vec3 high = low + vec3(float(cloud_tile_columns) * cloud_level.scale, tallest * (1.0 + pc.globals.clouds.bottom_extension), float(cloud_tile_columns) * cloud_level.scale);
             draws = boxInFrustum(view, low, high) && !((view.flags & view_occlusion) != 0u && hizOccluded(view, low, high));
         }
         s_draws = draws;

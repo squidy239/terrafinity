@@ -105,7 +105,7 @@ pub const RenderOptions = struct {
     selected_pack: []const u8 = "default",
     inside_transparent: bool = false,
     occlusion_culling: bool = true,
-    sky: SkyConfig = .default(),
+    sky: SkyConfig = .{},
     shadow: Csm.ShadowConfig = .{},
     screenshot_resolution: VulkanContext.ScreenshotResolution = .@"8k",
     anti_aliasing: AntiAliasing = .msaa4x,
@@ -121,9 +121,13 @@ pub const CloudOptions = struct {
     enabled: bool = true,
     /// Blocks from the camera, along the ground, within which clouds draw: the far end of the last level of detail.
     radius: f32 = 32000,
-    /// The band's bottom, where every cloud starts, and its top, the height the thickest clouds reach, in world blocks.
+    /// The band's original bottom and the height the thickest cloud tops reach, in world blocks.
     base_altitude: i32 = 300,
     top_altitude: i32 = 640,
+    /// How far each cloud bottom extends below the original base, as a multiple of that column's noise height.
+    bottom_extension: f32 = 0.1,
+    /// Direct-light extinction per block below a cloud's top. Zero keeps every level equally bright.
+    bottom_darkness: f32 = 0.005,
     /// How much of the sky the clouds cover, from 0 (none) to 1 (overcast).
     coverage: f32 = 0.54,
     /// How thick the cloud volume is: the `cloud` material's density, which this replaces every frame.
@@ -158,11 +162,14 @@ pub const CloudOptions = struct {
     flow_seconds: f32 = 20,
     flow_cycle_seconds: f32 = 64,
     flow_octaves: u32 = 2,
-    /// Clouds dim the sunlight on everything below them.
+    /// Clouds dim direct light on everything below them.
     shadows: bool = true,
-    /// How strongly a cloud's volume dims the sunlight passing through it: 0 casts no shadow, and each step up darkens it
+    /// How strongly a cloud's volume dims the direct light passing through it: 0 casts no shadow, and each step up darkens it
     /// further, with no upper limit.
     shadow_strength: f32 = 1,
+    /// The fraction of direct light that passes through clouds regardless of thickness: 0 is the full cloud shadow,
+    /// 1 lets everything through.
+    light_transmission: f32 = 0,
 
     /// The finest and coarsest cube sizes the settings allow.
     pub const max_subdivisions = 10;

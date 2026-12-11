@@ -5,6 +5,11 @@
 
 #extension GL_EXT_buffer_reference : require
 
+// The moon's RGBA8 texels, rows top first (`SkyRenderer.loadMoon`).
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer MoonTexels {
+    uint texels[];
+};
+
 // std430 layout, mirrored exactly by SkyParams in SkyRenderer.zig. All vector members are
 // vec4, because Zig would round a vec3-sized field to 16 bytes and GLSL std430 vec3 is 12.
 // The camera block replaces an inverse view-projection, since the view is a pure rotation
@@ -21,14 +26,12 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sk
     float sun_angular_radius;
     float sun_glow_power;
     float sun_intensity;
+    float sun_pixels;
     vec4 moon_dir;
     vec4 moon_color;
     float moon_angular_radius;
     float moon_phase;
-    vec4 planet_dirs[4];
-    vec4 planet_colors[4];
-    float planet_radii[4];
-    float planet_count;
+    float ambient;
     float star_density;
     float star_seed;
     float star_brightness_min;
@@ -38,15 +41,24 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sk
     vec4 ground_color;
     vec4 sun_scatter;
     float transition_power;
-    float exposure;
-    float sun_above_horizon;
-    float moon_above_horizon;
     float day_factor;
-    float moon_lit_bias;
-    vec4 moon_sun_side;
+    float sun_light;
+    float moon_light;
+    MoonTexels moon_texels;
+    uint moon_size;
 };
 
-// The sky's color along unit `dir` without the sun, moon, planets, stars, and exposure.
+// Whether the shadow cascades serve the moon: its direct light is the brighter one (`SkyParams.shadowLight`).
+bool moonShadows(SkyParams sky) {
+    return sky.moon_light > sky.sun_light;
+}
+
+// How far a body in unit direction `dir` has risen above the horizon, as a ramp from 0 to 1.
+float bodyAboveHorizon(vec3 dir) {
+    return smoothstep(-0.01, 0.02, dir.y);
+}
+
+// The sky's color along unit `dir` without the sun, moon, and stars.
 vec3 skyGradient(SkyParams sky, vec3 dir) {
     float h = dir.y;
     float h_up = clamp(h, 0.0, 1.0);

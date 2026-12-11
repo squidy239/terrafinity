@@ -5,6 +5,7 @@
 
 #include "meshlet.glsl"
 #include "clouds.glsl"
+#include "sky.glsl"
 
 // The up face direction, whose surfaces lower and whose waves focus caustics: +y.
 const uint up_direction = 2u;
@@ -12,9 +13,6 @@ const uint up_direction = 2u;
 const float near_plane = 0.01;
 // Minimum per-channel absorption so near-white volumes still extinguish slightly.
 const float absorption_floor = 0.01;
-// Surface and volume ambient endpoints mixed by sun_day.
-const float ambient_min = 0.3;
-const float ambient_max = 0.5;
 // Sky pixels hold cleared depth 0.0 (infinite linearized); an entry/exit pair shares this reference.
 const float sky_dist = 256.0;
 // Clamp sky-referenced distances symmetrically so distant pairs cancel to zero; real backgrounds integrate their true distance.
@@ -53,6 +51,11 @@ const float caustic_reach = 96.0;
 // the rest scatters evenly, so looking toward the sun glows without the glow swamping the view.
 const float medium_forward_scatter = 0.5;
 const float medium_forward_share = 0.5;
+// The volume's shares of the ambient light and the direct sun and moon light it scatters toward the eye. The direct
+// share keeps sunlit cloud tops near white instead of clipping, while the small ambient share leaves dark shadows and
+// nights.
+const float volume_ambient_share = 0.12;
+const float volume_direct_share = 0.65;
 
 uint waveHash(ivec2 cell, uint layer, uint seed) {
     uint h = uint(cell.x) * 0x8DA6B343u ^ uint(cell.y) * 0xD8163841u ^ layer * 0xCB1AB31Fu ^ seed * 0x165667B1u;
@@ -153,15 +156,10 @@ vec2 waveSlope(vec2 p, float footprint, float strength) {
     return -normal.xz / normal.y;
 }
 
-// The sky's ambient light, by day factor.
-float ambientLight() {
-    return mix(ambient_min, ambient_max, pc.sun.w);
-}
-
-// The direction sunlight travels inside `mat` after its flat surface bends it. Call it only with the sun above the
-// horizon.
-vec3 sunInMedium(Material mat) {
-    return refract(-pc.sun.xyz, vec3(0.0, 1.0, 0.0), 1.0 / max(mat.refraction_index, 1.0));
+// The direction light from unit `to_light` (toward the sun or the moon) travels inside `mat` after its flat
+// surface bends it. Call it only with that light above the horizon.
+vec3 lightInMedium(Material mat, vec3 to_light) {
+    return refract(-to_light, vec3(0.0, 1.0, 0.0), 1.0 / max(mat.refraction_index, 1.0));
 }
 
 // How far a sky-referenced distance may run before the clamp: `sky_dist_max`, or as far as the farthest cloud face, so
@@ -182,6 +180,14 @@ float backgroundDistance(float raw, float depth, float slant) {
 // Only meaningful where `raw` is not sky.
 vec3 opaquePoint(vec3 unit_ray, float raw) {
     return unit_ray * (near_plane / raw);
+}
+
+// The direct-light share a volume face contributes to scattering. Clouds attenuate only by depth below their tops.
+float volumeLight(uint material, vec3 frag_pos) {
+    if (material == pc.globals.clouds.material && pc.globals.clouds.level_count > 0u) {
+        return cloudBottomLight(frag_pos, eyeFraction(pc.globals.views[pc.view]));
+    }
+    return 1.0;
 }
 
 // The depth the sunlight lighting `bed` crossed below a surface at camera-relative height `surface_y`. A bed takes it
@@ -216,7 +222,7 @@ bool causticsReach(Material mat, vec3 bed, float surface_y) {
 // slope's divergence, the surface's curvature. Call it only where causticsReach.
 float causticLight(vec3 bed, float surface_y, Material mat) {
     float depth = surface_y - bed.y;
-    vec3 refracted = sunInMedium(mat);
+    vec3 refracted = lightInMedium(mat, pc.sun.xyz);
     vec3 entry = bed - refracted * (depth / -refracted.y);
     vec2 p = entry.xz + eyeFraction(pc.globals.views[pc.view]).xz;
     float footprint = caustic_blur + caustic_blur_per_depth * depth;
@@ -236,9 +242,10 @@ vec3 mediumAbsorption(Material mat) {
     return max(vec3(1.0) - mat.volume_color, vec3(absorption_floor));
 }
 
-// The light the volumes scatter toward the eye: the sky's ambient plus the sun above the horizon.
-float volumeScatterLight() {
-    return ambientLight() + max(pc.sun.y, 0.0) * pc.sun.w;
+// The light volumes scatter toward the eye, from the same ambient and direct terms as the terrain.
+vec3 volumeScatterLight() {
+    SkyParams sky = SkyParams(pc.globals.sky);
+    return vec3(sky.ambient * volume_ambient_share + (sky.sun_light + sky.moon_light) * volume_direct_share);
 }
 
 // The volumes scatter light toward the camera unless `RenderOptions.inside_transparent` leaves them only absorbing.
@@ -247,13 +254,12 @@ bool volumesScatter() {
 }
 
 // The medium the camera sits in: the world's (water.zig `eyeMedium`), or else a cloud's, which only the GPU knows
-// (clouds.glsl `cloudHoldsCamera`). A cloud has no surface, so the world's open surface below a camera in a cloud is
-// dropped too, and the cloud above the camera is the medium's height.
+// (clouds.glsl `cloudHoldsCamera`). A cloud's upper boundary admits light even though it has no dielectric surface.
 EyeMedium cameraMedium() {
     EyeMedium world = pc.globals.water.eye;
     float above;
     if (world.material != eye_material_none || pc.globals.clouds.level_count == 0u || !cloudHoldsCamera(above)) return world;
-    return EyeMedium(pc.globals.clouds.material, eye_material_none, above, 0u);
+    return EyeMedium(pc.globals.clouds.material, pc.globals.clouds.material, above, 0u);
 }
 
 bool eyeInMedium() {
@@ -278,15 +284,27 @@ float mediumScatterPhase(float cos_angle) {
     return mix(1.0, (1.0 - g * g) / (spread * sqrt(spread)), medium_forward_share);
 }
 
-// The light the camera's medium scatters toward the camera along unit `view_dir`. The sun reaches it only through an
-// open surface, down its refracted direction, so looking toward that direction glows. Both the sun and the sky's
-// ambient light lose what the medium above the camera absorbs.
+// The direct light `strength` from unit `to_light` that the camera's medium `mat` scatters along unit `view_dir`, after
+// its surface bends it and its slanted path down from the surface absorbs `vertical` per block of depth crossed straight
+// down. An off light (zero strength) adds nothing whatever its refracted path.
+vec3 refractedScatter(Material mat, vec3 view_dir, vec3 to_light, float strength, vec3 vertical) {
+    vec3 refracted = lightInMedium(mat, to_light);
+    return strength * volume_direct_share * mediumScatterPhase(dot(view_dir, -refracted)) * exp(-vertical / max(-refracted.y, 1e-3));
+}
+
+// The light the camera's medium scatters toward the camera along unit `view_dir`. Dielectric media attenuate ambient
+// light vertically and sunlight along its refracted path. Surfaceless media use the outside terms directly; their local
+// attenuation is already integrated in the volume target's second channel.
 vec3 eyeMediumLight(vec3 view_dir) {
     Material mat = eyeMedium();
-    float sun = eyeSurfaceOpen() ? max(pc.sun.y, 0.0) * pc.sun.w : 0.0;
-    float phase = sun > 0.0 ? mediumScatterPhase(dot(view_dir, -sunInMedium(mat))) : 1.0;
-    vec3 dim = exp(-mediumAbsorption(mat) * mat.density * cameraMedium().height);
-    return (ambientLight() + sun * phase) * dim;
+    if (mat.reflectance <= 0.0) return volumeScatterLight();
+    SkyParams sky = SkyParams(pc.globals.sky);
+    // The extinction straight up to the boundary.
+    vec3 vertical = mediumAbsorption(mat) * mat.density * cameraMedium().height;
+    vec3 ambient = sky.ambient * volume_ambient_share * exp(-vertical);
+    if (!eyeSurfaceOpen()) return ambient;
+    return ambient + refractedScatter(mat, view_dir, pc.sun.xyz, sky.sun_light, vertical) +
+        refractedScatter(mat, view_dir, sky.moon_dir.xyz, sky.moon_light, vertical);
 }
 
 // What the camera's medium scatters toward the camera along unit `view_dir` from far away: the color its fog tends to.

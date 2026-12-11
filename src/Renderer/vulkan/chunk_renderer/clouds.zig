@@ -74,6 +74,9 @@ pub fn params(options: Renderer.CloudOptions, frame: Frame) gpu.CloudParams {
         // Whole blocks minus whole blocks, so exact in f32 near the band.
         .base = @floatCast(@as(f64, @floatFromInt(base)) - frame.eye_block[1]),
         .height = @floatFromInt(top - base),
+        .bottom_extension = @max(options.bottom_extension, 0),
+        .bottom_darkness = @max(options.bottom_darkness, 0),
+        .light_transmission = std.math.clamp(options.light_transmission, 0, 1),
         .coverage = std.math.clamp(options.coverage, 0, 1),
         .radius = @floatCast(radius),
         .material = frame.material_index,
@@ -98,7 +101,8 @@ pub fn params(options: Renderer.CloudOptions, frame: Frame) gpu.CloudParams {
     // Every cloud face lies within the radius plus a coarsest column's walls and the band's height from the camera.
     const coarsest = lod.scale(lod.count() - 1);
     const horizontal_reach = radius + 2 * coarsest;
-    const vertical_reach = @max(@abs(@as(f64, @floatFromInt(top)) - frame.eye_block[1]), @abs(@as(f64, @floatFromInt(base)) - frame.eye_block[1]));
+    const lowest = @as(f64, @floatFromInt(base)) - frame.eye_block[1] - @as(f64, @floatFromInt(top - base)) * result.bottom_extension;
+    const vertical_reach = @max(@abs(@as(f64, @floatFromInt(top)) - frame.eye_block[1]), @abs(lowest));
     result.reach = @floatCast(std.math.hypot(horizontal_reach, vertical_reach + coarsest));
     if (options.shadows) result.shadow_extinction = shadowExtinction(options.shadow_strength, frame.material);
     return result;
@@ -367,7 +371,9 @@ const ClosureModel = struct {
                 const low: [3]f32 = .{ l.low[0] + @as(f32, @floatFromInt(column[0])) * l.scale, l.low[1], l.low[2] + @as(f32, @floatFromInt(column[1])) * l.scale };
                 if (in_level and height > 0) {
                     try faces.append(alloc, .{ .axis = 1, .plane = low[1] + height, .low = low, .high = .{ low[0] + l.scale, 0, low[2] + l.scale }, .positive = true });
-                    try faces.append(alloc, .{ .axis = 1, .plane = low[1], .low = low, .high = .{ low[0] + l.scale, 0, low[2] + l.scale }, .positive = false });
+                    var bottom = low;
+                    bottom[1] -= height * model.params.bottom_extension;
+                    try faces.append(alloc, .{ .axis = 1, .plane = bottom[1], .low = bottom, .high = .{ low[0] + l.scale, 0, low[2] + l.scale }, .positive = false });
                 }
                 for ([_]usize{ 0, 2 }) |axis| {
                     var before_column = column;
@@ -377,13 +383,22 @@ const ClosureModel = struct {
                     if (!owned or height == not_drawn or before == not_drawn or before == height) continue;
                     var high = low;
                     high[2 - axis] += l.scale;
-                    var wall_low = low;
-                    wall_low[1] += @min(before, height);
-                    high[1] = low[1] + @max(before, height);
-                    try faces.append(alloc, .{ .axis = axis, .plane = low[axis], .low = wall_low, .high = high, .positive = height < before });
+                    // One wall between the tops and, with an extension, one between the bottoms, as clouds.mesh.
+                    for ([_]f32{ 1, -model.params.bottom_extension }) |stretch| {
+                        if (stretch == 0) continue;
+                        var wall_low = low;
+                        wall_low[1] += @min(height * stretch, before * stretch);
+                        high[1] = low[1] + @max(height * stretch, before * stretch);
+                        try faces.append(alloc, .{ .axis = axis, .plane = low[axis], .low = wall_low, .high = high, .positive = height < before });
+                    }
                 }
             };
         }
+    }
+
+    fn faceBefore(_: void, a: Face, b: Face) bool {
+        if (a.axis != b.axis) return a.axis < b.axis;
+        return a.plane < b.plane;
     }
 
     /// Entries minus exits along the ray from `origin` toward `direction`.
@@ -407,7 +422,9 @@ const ClosureModel = struct {
 };
 
 test "the cloud faces of every level close one surface" {
-    const options: Renderer.CloudOptions = .{};
+    // A small radius keeps several levels and their seams while the face count stays small: every ray tests every
+    // face, so the default radius took minutes.
+    const options: Renderer.CloudOptions = .{ .radius = 2048, .lod_near_radius = 128 };
     const result = params(options, testFrame(.{ 1003, 70, -2005 }));
     const model: ClosureModel = .{ .params = result, .band = result.height };
     var faces: std.ArrayList(ClosureModel.Face) = .empty;
@@ -427,18 +444,23 @@ test "the cloud faces of every level close one surface" {
     }
     try std.testing.expectEqual(0, open);
 
-    // No two faces may overlap on one plane: the integral would count both.
+    // No two faces may overlap on one plane: the integral would count both. Sorting keeps the comparisons within
+    // each plane, so adding the lower wall segments does not make this quadratic over every face in the volume.
+    std.mem.sort(ClosureModel.Face, faces.items, {}, ClosureModel.faceBefore);
     var overlaps: u32 = 0;
-    for (faces.items, 0..) |a, index| for (faces.items[index + 1 ..]) |b| {
-        if (a.axis != b.axis or a.plane != b.plane) continue;
-        var area = true;
-        for (0..3) |axis| {
-            if (axis == a.axis) continue;
-            area = area and @min(a.high[axis], b.high[axis]) > @max(a.low[axis], b.low[axis]);
+    for (faces.items, 0..) |a, index| {
+        var next = index + 1;
+        while (next < faces.items.len and faces.items[next].axis == a.axis and faces.items[next].plane == a.plane) : (next += 1) {
+            const b = faces.items[next];
+            var area = true;
+            for (0..3) |axis| {
+                if (axis == a.axis) continue;
+                area = area and @min(a.high[axis], b.high[axis]) > @max(a.low[axis], b.low[axis]);
+            }
+            if (!area) continue;
+            overlaps += 1;
+            if (overlaps <= 5) std.debug.print("overlap {any}\n   with {any}\n", .{ a, b });
         }
-        if (!area) continue;
-        overlaps += 1;
-        if (overlaps <= 5) std.debug.print("overlap {any}\n   with {any}\n", .{ a, b });
-    };
+    }
     try std.testing.expectEqual(0, overlaps);
 }

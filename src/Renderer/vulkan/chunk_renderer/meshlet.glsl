@@ -221,6 +221,9 @@ struct CloudParams {
     float flow_seconds;
     float flow_cycle;
     float flow_phase;
+    float bottom_extension;
+    float bottom_darkness;
+    float light_transmission;
     uint _pad;
 };
 
@@ -241,9 +244,9 @@ struct WaveLayer {
     uint pad0, pad1;
 };
 
-// Mirrors gpu.EyeMedium: the material of the medium the camera sits in, the material of the nearest open surface in
-// the camera's column (each eye_material_none when there is none), and the height above the camera where that medium
-// ends (negative when the camera is above it).
+// Mirrors gpu.EyeMedium: the material of the medium the camera sits in, the material at its open upper boundary
+// (each eye_material_none when there is none), and the height above the camera where that medium ends (negative when
+// the camera is above it). A surfaceless boundary can admit light without reflection or refraction.
 struct EyeMedium {
     uint material;
     uint surface_material;

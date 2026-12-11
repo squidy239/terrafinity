@@ -1352,9 +1352,9 @@ pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: v
     const blend_attachments: [3]vk.PipelineColorBlendAttachmentState = .{
         .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .zero, .dst_alpha_blend_factor = .one_minus_src_alpha, .alpha_blend_op = .add, .color_write_mask = write_all_color },
         .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = write_all_color },
-        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = false, .b = false, .a = false } },
+        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = true, .b = false, .a = false } },
     };
-    const formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16_sfloat };
+    const formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16g16_sfloat };
     self.pipelines.transparent = try core.buildGraphicsPipeline(self.vk_ctx, .{
         .geometry = stages.geometry(),
         .frag_module = transparent_frag,
@@ -1392,7 +1392,7 @@ fn createGrassPipeline(self: *ChunkRenderer, opaque_frag: vk.ShaderModule, depth
     defer self.dev.destroyShaderModule(task, &self.vk_ctx.vkalloc);
     const mesh = try core.createShaderModule(self.vk_ctx, grass_mesh_spv);
     defer self.dev.destroyShaderModule(mesh, &self.vk_ctx.vkalloc);
-    // fragshader.frag's `grass_faces` (constant_id 0) skips the texture fetch and filters no shadow.
+    // fragshader.frag's `grass_faces` (constant_id 0) skips the texture fetch.
     const grass_faces: vk.Bool32 = .true;
     const entry: vk.SpecializationMapEntry = .{ .constant_id = 0, .offset = 0, .size = @sizeOf(vk.Bool32) };
     const specialization: vk.SpecializationInfo = .{ .map_entry_count = 1, .p_map_entries = (&entry)[0..1], .data_size = @sizeOf(vk.Bool32), .p_data = &grass_faces };

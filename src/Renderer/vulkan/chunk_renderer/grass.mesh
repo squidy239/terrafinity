@@ -15,6 +15,9 @@ layout(triangles, max_vertices = 126, max_primitives = 108) out;
 
 // A blade's base is this share of its tip's color, like light lost deeper in the grass.
 const float grass_base_shade = 0.6;
+// A fixed shade per box face axis (x, y, z). Faces light and shadow as the ground face their blade grows from, so this
+// alone keeps the boxes reading as 3D, and it never changes with the camera.
+const vec3 grass_axis_shade = vec3(0.8, 1.0, 0.9);
 // Odd, so coprime with every sub-cell count (a power of 4): consecutive blades step through every sub-cell of the face,
 // edges included, before any repeats.
 const uint grass_sub_cell_step = 13u;
@@ -27,7 +30,7 @@ layout(location = 2) perprimitiveEXT flat out uint out_face_info[];
 
 // The workgroup's boxes, relative to the cell's block center, in the order their first cubes claim them.
 shared vec3 s_box_min[grass_group_boxes], s_box_size[grass_group_boxes];
-shared uint s_box_color[grass_group_boxes];
+shared vec3 s_box_color[grass_group_boxes];
 shared uint s_box_count;
 // Each cube lane's cube_exists and cube_starts_box bits.
 shared uint s_cube_flags[grass_group_boxes];
@@ -254,7 +257,7 @@ void main() {
         size[blade.axes.x] = float(last - lane + 1u) * blade_cell.voxel;
         s_box_size[box] = size;
         float rise = float(last_segment + 1u) / float(blade.segments);
-        s_box_color[box] = packColor(blade.color * mix(grass_base_shade, 1.0, rise));
+        s_box_color[box] = blade.color * mix(grass_base_shade, 1.0, rise);
     }
     barrier();
 
@@ -283,8 +286,6 @@ void main() {
         gl_PrimitiveTriangleIndicesEXT[primitive] = (primitive & 1u) == 0u
             ? uvec3(base, base + ring.x, base + ring.y)
             : uvec3(base, base + ring.y, base + ring.z);
-        bool near_max = block_whole[axis] - eye_fraction[axis] + s_box_min[box][axis] + 0.5 * s_box_size[box][axis] < 0.0;
-        uint face_direction = axis * 2u + (near_max ? 0u : 1u);
-        out_face_info[primitive] = packColoredFaceInfo(s_box_color[box], face_direction, scale_shift);
+        out_face_info[primitive] = packColoredFaceInfo(packColor(s_box_color[box] * grass_axis_shade[axis]), direction, scale_shift);
     }
 }
