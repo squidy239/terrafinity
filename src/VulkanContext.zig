@@ -43,7 +43,7 @@ pub const ScreenshotResolution = enum {
         };
     }
 
-    pub fn targetExtent(self: @This(), native: vk.Extent2D) vk.Extent2D {
+    fn targetExtent(self: @This(), native: vk.Extent2D) vk.Extent2D {
         return switch (self) {
             .native => native,
             .@"720p" => .{ .width = 1280, .height = 720 },
@@ -69,10 +69,9 @@ debug_callback: vk.DebugUtilsMessengerEXT = .null_handle,
 pdev: vk.PhysicalDevice = undefined,
 props: vk.PhysicalDeviceProperties = undefined,
 mem_props: vk.PhysicalDeviceMemoryProperties = undefined,
-sampler_anisotropy: bool = false,
+/// The optional features the device supports and `init` enables.
+features: vk.PhysicalDeviceFeatures = .{},
 pipeline_creation_feedback: bool = false,
-depth_clamp: bool = false,
-depth_bias_clamp: bool = false,
 mesh_workgroup_size: u32 = min_mesh_workgroup_size,
 
 dev: vk.DeviceProxy = undefined,
@@ -98,6 +97,7 @@ suboptimal_recreate_requested: bool = false,
 
 transfer_queue: vk.Queue = undefined,
 transfer_queue_family_index: u32 = undefined,
+// Separate from `command_pool`: opening a game recreates the swapchain, which resets that pool while the UI buffer records.
 ui_command_pool: vk.CommandPool = .null_handle,
 transfer_semaphore: vk.Semaphore = .null_handle,
 transfer_semaphore_value: std.atomic.Value(u64) = .init(0),
@@ -117,15 +117,14 @@ vkalloc: vk.AllocationCallbacks,
 screenshot_staging: ?ScreenshotStaging = null,
 /// Set by `requestScreenshot`. The next UI pass records the copy.
 screenshot_request: ?ScreenshotResolution = null,
-/// Set when a frame records the copy. `startPendingScreenshotSave` hands it to `screenshot_save`.
-pending_screenshot: ?PendingScreenshot = null,
-/// The background PNG save. The frame thread owns it and `pollScreenshotSave` reaps it.
-screenshot_save: ?std.Io.Future(bool) = null,
+/// The frame thread owns it. `startPendingScreenshotSave` turns a recorded copy into a save, and
+/// `pollScreenshotSave` reaps that.
+screenshot: union(enum) { idle, copying: ScreenshotResolution, saving: std.Io.Future(bool) } = .idle,
 /// Set by the save task as it finishes, so the frame thread reaps it without blocking.
 screenshot_save_done: std.atomic.Value(bool) = .init(false),
 
 /// One swapchain image and the resources indexed by its image index.
-pub const SwapchainImage = struct {
+const SwapchainImage = struct {
     image: vk.Image,
     view: vk.ImageView,
     layout: vk.ImageLayout,
@@ -140,11 +139,8 @@ const ScreenshotStaging = struct {
     size: vk.DeviceSize,
 };
 
-const PendingScreenshot = struct {
-    extent: vk.Extent2D,
-    resolution: ScreenshotResolution,
-    bytes_per_texel: u32,
-};
+/// `writeScreenshot` swizzles BGRA and hands RGBA straight to zignal, so only 8-bit RGBA/BGRA swapchain formats work.
+const screenshot_texel_bytes = 4;
 
 fn getProcAddr(instance: ?vk.Instance, procname: [*:0]const u8) ?*const fn () void {
     return @ptrCast(wio.vkGetInstanceProcAddr(@intFromPtr(instance), procname));
@@ -235,9 +231,11 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
             best_score = score;
             selected_pdev = pdev;
             self.props = props;
-            self.sampler_anisotropy = features2.features.sampler_anisotropy == .true;
-            self.depth_clamp = features2.features.depth_clamp == .true;
-            self.depth_bias_clamp = features2.features.depth_bias_clamp == .true;
+            self.features = .{
+                .sampler_anisotropy = features2.features.sampler_anisotropy,
+                .depth_clamp = features2.features.depth_clamp,
+                .depth_bias_clamp = features2.features.depth_bias_clamp,
+            };
             self.mesh_workgroup_size = self.preferredMeshWorkgroupSize(pdev);
             self.queue_family_index = families.graphics;
             self.present_queue_family_index = families.present;
@@ -460,9 +458,9 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         .features = .{
             .shader_int_64 = .true,
             .independent_blend = .true,
-            .sampler_anisotropy = if (self.sampler_anisotropy) .true else .false,
-            .depth_clamp = if (self.depth_clamp) .true else .false,
-            .depth_bias_clamp = if (self.depth_bias_clamp) .true else .false,
+            .sampler_anisotropy = self.features.sampler_anisotropy,
+            .depth_clamp = self.features.depth_clamp,
+            .depth_bias_clamp = self.features.depth_bias_clamp,
         },
         .p_next = @ptrCast(&features12),
     };
@@ -1009,16 +1007,6 @@ fn destroyScreenshotStaging(self: *VulkanContext) void {
     self.screenshot_staging = null;
 }
 
-/// Bytes per texel of the swapchain formats the screenshot path can save, or null.
-/// `writeScreenshot` swizzles BGRA and hands RGBA straight to zignal, so only 8-bit
-/// RGBA/BGRA formats work.
-fn screenshotBytesPerTexel(format: vk.Format) ?u32 {
-    return switch (format) {
-        .b8g8r8a8_srgb, .b8g8r8a8_unorm, .r8g8b8a8_srgb, .r8g8b8a8_unorm => 4,
-        else => null,
-    };
-}
-
 /// Records the requested screenshot copy of `image`, a current swapchain image, which also moves `image` to present
 /// layout. Returns false when no request is pending or the previous screenshot still saves.
 pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image) !bool {
@@ -1026,57 +1014,62 @@ pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, im
     const resolution = self.screenshot_request orelse return false;
     self.screenshot_request = null;
     // The running save reads the staging buffer, so a second shot would overwrite it.
-    if (self.screenshot_save != null or self.pending_screenshot != null) {
+    if (self.screenshot != .idle) {
         std.log.warn("Screenshot skipped: the previous screenshot is still saving", .{});
         return false;
     }
-    const bytes_per_texel = screenshotBytesPerTexel(self.swapchain_format) orelse {
-        std.log.err("Screenshot unsupported for swapchain format {s}", .{@tagName(self.swapchain_format)});
-        return error.UnsupportedScreenshotFormat;
-    };
-    const buffer = try self.ensureScreenshotStaging(@as(vk.DeviceSize, extent.width) * extent.height * bytes_per_texel);
+    switch (self.swapchain_format) {
+        .b8g8r8a8_srgb, .b8g8r8a8_unorm, .r8g8b8a8_srgb, .r8g8b8a8_unorm => {},
+        else => {
+            std.log.err("Screenshot unsupported for swapchain format {s}", .{@tagName(self.swapchain_format)});
+            return error.UnsupportedScreenshotFormat;
+        },
+    }
+    const buffer = try self.ensureScreenshotStaging(@as(vk.DeviceSize, extent.width) * extent.height * screenshot_texel_bytes);
     const to_transfer = core.makeImageBarrier2(image, .color_attachment_optimal, .transfer_src_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .copy = true }, .{ .transfer_read = true }, .{ .color = true });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&to_transfer)[0..1]);
     const region: vk.BufferImageCopy = .{ .buffer_offset = 0, .buffer_row_length = 0, .buffer_image_height = 0, .image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 }, .image_offset = .{ .x = 0, .y = 0, .z = 0 }, .image_extent = .{ .width = extent.width, .height = extent.height, .depth = 1 } };
     self.dev.cmdCopyImageToBuffer(cmd, image, .transfer_src_optimal, buffer, (&region)[0..1]);
     const to_present = core.makeImageBarrier2(image, .transfer_src_optimal, .present_src_khr, .{ .copy = true }, .{ .transfer_read = true }, .{ .bottom_of_pipe = true }, .{}, .{ .color = true });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&to_present)[0..1]);
-    self.pending_screenshot = .{ .extent = extent, .resolution = resolution, .bytes_per_texel = bytes_per_texel };
+    self.screenshot = .{ .copying = resolution };
     return true;
 }
 
 /// Hands the pending screenshot to a background save task, after submission of the copy's frame:
 /// the frame thread never waits for a GPU copy or encode that takes seconds at 8K in Debug.
 pub fn startPendingScreenshotSave(self: *VulkanContext, io: std.Io, allocator: std.mem.Allocator) void {
-    const pending = self.pending_screenshot orelse return;
-    self.pending_screenshot = null;
-    const native = pending.extent;
+    const resolution = switch (self.screenshot) {
+        .copying => |resolution| resolution,
+        else => return,
+    };
+    const native = self.swapchain_extent;
     const job: ScreenshotJob = .{
         .vk_ctx = self,
         .allocator = allocator,
         .frame_number = self.frame_number.load(.acquire),
-        .pixels = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * pending.bytes_per_texel],
+        .pixels = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * screenshot_texel_bytes],
         .bgra = self.swapchain_format == .b8g8r8a8_srgb or self.swapchain_format == .b8g8r8a8_unorm,
         .native = native,
-        .target = pending.resolution.targetExtent(native),
+        .target = resolution.targetExtent(native),
     };
     self.screenshot_save_done.store(false, .monotonic);
-    self.screenshot_save = io.concurrent(saveScreenshot, .{ io, job }) catch io.async(saveScreenshot, .{ io, job });
+    self.screenshot = .{ .saving = io.concurrent(saveScreenshot, .{ io, job }) catch io.async(saveScreenshot, .{ io, job }) };
 }
 
 /// Reaps a finished save task without blocking. Returns true once per successfully written screenshot.
 pub fn pollScreenshotSave(self: *VulkanContext, io: std.Io) bool {
     if (!self.screenshot_save_done.load(.acquire)) return false;
-    var future = self.screenshot_save orelse return false;
-    self.screenshot_save = null;
-    return future.await(io);
+    if (self.screenshot != .saving) return false;
+    defer self.screenshot = .idle;
+    return self.screenshot.saving.await(io);
 }
 
 /// Cancels and awaits a running save task, which reads the staging buffer.
 fn stopScreenshotSave(self: *VulkanContext, io: std.Io) void {
-    var future = self.screenshot_save orelse return;
-    self.screenshot_save = null;
-    _ = future.cancel(io);
+    if (self.screenshot != .saving) return;
+    defer self.screenshot = .idle;
+    _ = self.screenshot.saving.cancel(io);
 }
 
 /// What the save task needs, copied on the frame thread. `pixels` points into the staging
@@ -1123,7 +1116,7 @@ fn writeScreenshot(io: std.Io, job: ScreenshotJob) !void {
     if (std.meta.eql(job.target, job.native)) {
         try src_img.save(io, job.allocator, path);
     } else {
-        const dst_bytes = try job.allocator.alloc(u8, @as(usize, job.target.width) * job.target.height * 4);
+        const dst_bytes = try job.allocator.alloc(u8, @as(usize, job.target.width) * job.target.height * screenshot_texel_bytes);
         defer job.allocator.free(dst_bytes);
         const dst_img: Image = .initFromBytes(job.target.height, job.target.width, dst_bytes);
         src_img.resize(io, job.allocator, dst_img, .bilinear);

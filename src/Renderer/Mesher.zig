@@ -119,12 +119,7 @@ fn meshUniform(
             row.* = openMaskWithBase(block_base, neighbor_row);
             if (!block.isFluid() or direction == .yplus or direction == .yminus) continue;
             for (@as([ChunkSize]Block.Tag, neighbor_row), 0..) |tag, v| {
-                const neighbor: Block = @fromBackingInt(tag);
-                if (!neighbor.isSameFluid(block)) continue;
-                const lower = neighbor.fluidLevel().?;
-                if (lower >= block.fluidLevel().?) continue;
-                var entry = normal_entry;
-                entry.rise = lower;
+                const entry = stepEntry(block, @fromBackingInt(tag)) orelse continue;
                 try groups.getPtr(.transparent)[@backingInt(direction)].append(allocator, cellRecord(direction, entry, cellPosition(direction, boundaryLayer(direction), u, v)));
             }
         }
@@ -569,12 +564,16 @@ fn appendFluidFaces(allocator: std.mem.Allocator, blocks: Blocks, candidates: *c
 fn appendStepFaces(allocator: std.mem.Allocator, blocks: Blocks, position: Position, groups: *Groups) !void {
     const cell = blocks.at(position).?;
     for (side_directions) |direction| {
-        const neighbor = blocks.next(position, direction);
-        if (!neighbor.isSameFluid(cell)) continue;
-        const lower = neighbor.fluidLevel().?;
-        if (lower >= cell.fluidLevel().?) continue;
-        try groups[@backingInt(direction)].append(allocator, cellRecord(direction, paletteEntry(cell, lower), position));
+        const entry = stepEntry(cell, blocks.next(position, direction)) orelse continue;
+        try groups[@backingInt(direction)].append(allocator, cellRecord(direction, entry, position));
     }
+}
+
+/// The wall of fluid `cell` over a lower level of the same fluid in `neighbor`, spanning the gap, or null.
+fn stepEntry(cell: Block, neighbor: Block) ?meshlet.PaletteEntry {
+    if (!neighbor.isSameFluid(cell)) return null;
+    const lower = neighbor.fluidLevel().?;
+    return if (lower < cell.fluidLevel().?) paletteEntry(cell, lower) else null;
 }
 
 fn hasFilm(blocks: Blocks, position: Position, wall: Direction) bool {

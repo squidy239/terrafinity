@@ -13,15 +13,15 @@ const std = @import("std");
 
 const Renderer = @import("../../../Renderer.zig");
 const gpu = @import("../gpu.zig");
-const BlockMaterial = @import("BlockMaterials.zig").BlockMaterial;
+const BlockMaterials = @import("BlockMaterials.zig");
+const BlockMaterial = BlockMaterials.BlockMaterial;
 
 /// What a frame's clouds depend on besides the options.
 pub const Frame = struct {
     time_s: f64,
     /// The camera's whole world block (`gpu.Eye.wholePosition`).
     eye_block: [3]f64,
-    /// `BlockMaterials.materialIndex(.cloud)` and its loaded material.
-    material_index: u32,
+    /// The loaded material of `Block.cloud`.
     material: BlockMaterial,
 };
 
@@ -75,7 +75,7 @@ pub fn params(options: Renderer.CloudOptions, frame: Frame) gpu.CloudParams {
         .light_transmission = std.math.clamp(options.light_transmission, 0, 1),
         .coverage = std.math.clamp(options.coverage, 0, 1),
         .radius = @floatCast(radius),
-        .material = frame.material_index,
+        .material = BlockMaterials.materialIndex(.cloud),
     };
     const shift = std.math.clamp(options.subdivisions, Options.min_subdivisions, Options.max_subdivisions);
     var lod: Lod = .{
@@ -223,7 +223,7 @@ fn shadowExtinction(strength: f32, material: BlockMaterial) f32 {
 }
 
 fn testFrame(eye: [3]f64) Frame {
-    return .{ .time_s = 12345.6, .eye_block = eye, .material_index = 7, .material = .{ .density = 0.5 } };
+    return .{ .time_s = 12345.6, .eye_block = eye, .material = .{ .density = 0.5 } };
 }
 
 /// A level's width in blocks along x and z.

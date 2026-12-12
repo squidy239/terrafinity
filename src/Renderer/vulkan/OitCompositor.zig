@@ -76,7 +76,7 @@ pub const OitCompositor = struct {
     /// Ends the composition and moves `output_image` to the present layout.
     pub fn endComposition(self: *OitCompositor, cmd: vk.CommandBuffer, output_image: vk.Image) void {
         self.vk_ctx.dev.cmdEndRendering(cmd);
-        core.pipelineBarrier(cmd, self.vk_ctx.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(output_image, .color_attachment_optimal, .present_src_khr, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color_attachment_output = true }, .{}, color_aspect))[0..1]);
+        core.imageBarrier(cmd, self.vk_ctx.dev, core.makeImageBarrier2(output_image, .color_attachment_optimal, .present_src_khr, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color_attachment_output = true }, .{}, color_aspect));
     }
 };
 

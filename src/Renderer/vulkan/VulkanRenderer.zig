@@ -20,7 +20,6 @@ const SkyRenderer = @import("sky/SkyRenderer.zig").SkyRenderer;
 const water = @import("chunk_renderer/water.zig");
 const clouds = @import("chunk_renderer/clouds.zig");
 const BlockMaterials = @import("chunk_renderer/BlockMaterials.zig");
-const BlockMaterial = BlockMaterials.BlockMaterial;
 
 /// Starting sizes of the scene's instance slots and batch lists. Both grow on demand.
 const initial_scene_instances: u32 = 32768;
@@ -145,8 +144,8 @@ pub fn deinit(self: *VulkanRenderer, io: std.Io) void {
     std.log.info("VulkanRenderer.deinit: Flushing pending uploads and waiting for device idle...", .{});
 
     // The drain submits on the transfer queue, so it must stop before the idle wait.
-    self.chunk.stopDrain(io);
-    self.chunk.flushPendingUploads(io) catch {
+    self.chunk.publisher.stopDrain(io);
+    self.chunk.publisher.flushPendingUploads(io) catch {
         @panic("VulkanRenderer.deinit: failed to flush submission batch - GPU state may be inconsistent");
     };
     {
@@ -293,12 +292,12 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     const dev = self.vk_ctx.dev;
 
     // The drain runs on a background task: publish before starting the next pass, or a pass
-    // first holds `retire_mutex` while the publish waits for it.
-    self.chunk.publishPending(io);
-    try self.chunk.restartDrain(io);
+    // first can hold `retirer_mutex` for milliseconds, which the frame never takes; the order only keeps the take cheap.
+    self.chunk.publisher.publishPending(io);
+    try self.chunk.publisher.restartDrain(io);
     const medium = water.eyeMedium(&scene.camera_column, view_pos[1], self.chunk.block_materials.hostMaterials());
     // This frame's camera-relative positions start at `eye.position`, which the GPU reproduces exactly.
-    const eye = self.chunk.rebase(io, view_pos);
+    const eye = self.chunk.publisher.rebase(io, view_pos);
 
     const extent = self.vk_ctx.swapchain_extent;
 
@@ -339,7 +338,6 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     var cloud_params = clouds.params(options.clouds, .{
         .time_s = time_s,
         .eye_block = eye.wholePosition(),
-        .material_index = cloud_material,
         .material = self.chunk.block_materials.hostMaterials()[cloud_material],
     });
     try self.chunk.ensureCloudCapacity(&cloud_params);
@@ -351,7 +349,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
         .eye = eye,
         .projview = projview,
         // `computeSunDirection` returns a unit vector, so xyz needs no normalization and w carries the day factor.
-        .sun = .{ sun_dir[0], sun_dir[1], sun_dir[2], Renderer.Csm.sunDayFromSunDir(sun_dir) },
+        .sun = .{ sun_dir[0], sun_dir[1], sun_dir[2], sky_params.day_factor },
         .inside_transparent = options.inside_transparent,
         .occlusion_culling = options.occlusion_culling,
         .debug_overlay = scene.debug_overlay,
@@ -361,7 +359,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
             .eye = eye,
             .medium = medium,
         }),
-        .grass = grassParams(options.grass, self.chunk.block_materials.hostMaterials()),
+        .grass = grassParams(options.grass, self.chunk.block_materials.tallest_grass),
         .clouds = cloud_params,
         .output_image = frame_ctx.output_image,
         .output_view = frame_ctx.output_view,
@@ -380,12 +378,10 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
 
 /// The grass shaders' inputs from the saved options and the loaded block `materials`, with every value in the range the
 /// shaders expect.
-fn grassParams(options: Renderer.GrassOptions, materials: []const BlockMaterial) gpu.GrassParams {
+fn grassParams(options: Renderer.GrassOptions, tallest: f32) gpu.GrassParams {
     if (!options.enabled) return .{};
     // @max turns a NaN from a hand-edited config into 0; height and sway have no upper limit.
     const height = @max(options.height, 0);
-    var tallest: f32 = 0;
-    for (materials) |material| tallest = @max(tallest, material.grass_height);
     const radius = @max(options.radius, 0);
     const sway_radius = @max(options.sway_radius, 0);
     const wind = windGrid(sway_radius);
@@ -476,13 +472,13 @@ fn publishFrameStats(self: *VulkanRenderer, io: std.Io, view_pos: @Vector(3, f64
         view_pos,
         view_front,
         frame_end_ns -| frame_start_ns,
-        @intCast(self.chunk.meshes.count(io)),
+        @intCast(self.chunk.publisher.meshes.count(io)),
     );
 }
 
 fn vtableAddChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) (std.Io.Cancelable || error{AddChunkFailed})!void {
     const self = rendererFrom(user_data);
-    self.chunk.addChunk(io, chunk_pos, encoding, neighbor_faces) catch |err| switch (err) {
+    self.chunk.publisher.addChunk(io, chunk_pos, encoding, neighbor_faces, self.chunk.block_materials.grass_blocks) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.AddChunkFailed,
     };
@@ -490,22 +486,19 @@ fn vtableAddChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: Ch
 
 fn vtableRemoveChunk(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos) (std.Io.Cancelable || error{RemoveChunkFailed})!void {
     const self = rendererFrom(user_data);
-    self.chunk.removeChunk(io, chunk_pos) catch |err| switch (err) {
+    self.chunk.publisher.removeChunk(io, chunk_pos) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.RemoveChunkFailed,
     };
 }
 
 fn vtableHasMesh(user_data: *Renderer.Implementation, io: std.Io, chunk_pos: ChunkPos) bool {
-    return rendererFrom(user_data).chunk.hasMesh(io, chunk_pos);
+    return rendererFrom(user_data).chunk.publisher.hasMesh(io, chunk_pos);
 }
 
 fn vtableDraw(user_data: *Renderer.Implementation, io: std.Io, frame_ctx: FrameDrawContext, scene: Renderer.DrawScene, view_pos: @Vector(3, f64), view_front: @Vector(3, f32)) (std.Io.Cancelable || error{DrawFailed})!void {
     const self = rendererFrom(user_data);
-    self.draw(io, frame_ctx, scene, view_pos, view_front) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return error.DrawFailed,
-    };
+    self.draw(io, frame_ctx, scene, view_pos, view_front) catch return error.DrawFailed;
 }
 
 fn vtableRecreateSwapchain(user_data: *Renderer.Implementation, io: std.Io) !void {

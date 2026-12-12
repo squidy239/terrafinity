@@ -115,7 +115,7 @@ comptime {
 }
 
 /// Which chunk axis each face coordinate runs along, as indices into xyz.
-pub const Axes = struct { normal: u2, u: u2, v: u2 };
+const Axes = struct { normal: u2, u: u2, v: u2 };
 
 pub fn axes(direction: Direction) Axes {
     return switch (direction) {

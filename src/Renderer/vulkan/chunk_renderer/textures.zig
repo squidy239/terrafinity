@@ -55,7 +55,7 @@ fn stageAccess(layout: vk.ImageLayout) StageAccess {
 }
 
 /// Vulkan objects the texture manager borrows.
-pub const Services = struct {
+const Services = struct {
     dev: DeviceProxy,
     vk_ctx: *VulkanContext,
     memory: *gpu.GpuMemory,
@@ -111,7 +111,7 @@ pub const TextureManager = struct {
             .mag_filter = .nearest,
             .min_filter = .linear,
             .address_mode = .repeat,
-            .anisotropy_enable = self.services.vk_ctx.sampler_anisotropy,
+            .anisotropy_enable = self.services.vk_ctx.features.sampler_anisotropy == .true,
             .max_anisotropy = 16.0,
             .max_lod = vk.LOD_CLAMP_NONE,
             .border_color = .int_opaque_black,

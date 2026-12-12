@@ -190,37 +190,15 @@ pub const MemoryPool = enum {
 
 /// A direct backing allocator: one VkBuffer per allocation, destroyed on free, no reuse.
 pub const VulkanBackingAllocator = struct {
-    dev: vk.DeviceProxy,
-    mem_props: vk.PhysicalDeviceMemoryProperties,
+    vk_ctx: *const VulkanContext,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
-
-    graphics_queue_family: u32,
-    transfer_queue_family: u32,
-
-    vkalloc: vk.AllocationCallbacks,
 
     blocks: std.enums.EnumArray(MemoryPool, std.AutoHashMapUnmanaged(usize, GpuBlock)) = .initFill(.empty),
     meta_allocator: std.mem.Allocator,
 
-    pub fn init(
-        dev: vk.DeviceProxy,
-        mem_props: vk.PhysicalDeviceMemoryProperties,
-        io: std.Io,
-        hashmap_allocator: std.mem.Allocator,
-        graphics_queue_family: u32,
-        transfer_queue_family: u32,
-        vkalloc: vk.AllocationCallbacks,
-    ) VulkanBackingAllocator {
-        return .{
-            .dev = dev,
-            .mem_props = mem_props,
-            .io = io,
-            .meta_allocator = hashmap_allocator,
-            .graphics_queue_family = graphics_queue_family,
-            .transfer_queue_family = transfer_queue_family,
-            .vkalloc = vkalloc,
-        };
+    pub fn init(vk_ctx: *const VulkanContext, io: std.Io, hashmap_allocator: std.mem.Allocator) VulkanBackingAllocator {
+        return .{ .vk_ctx = vk_ctx, .io = io, .meta_allocator = hashmap_allocator };
     }
 
     pub fn deinit(self: *VulkanBackingAllocator) void {
@@ -265,17 +243,18 @@ pub const VulkanBackingAllocator = struct {
 
         // The padding lets the aligned base fit inside the block.
         const alloc_len = len + alignment.toByteUnits() - 1;
+        const dev = self.vk_ctx.dev;
         const buffer, const memory, const mem_size = try self.createBufferWithMemory(pool, alloc_len);
-        errdefer self.dev.freeMemory(memory, &self.vkalloc);
-        errdefer self.dev.destroyBuffer(buffer, &self.vkalloc);
+        errdefer dev.freeMemory(memory, &self.vk_ctx.vkalloc);
+        errdefer dev.destroyBuffer(buffer, &self.vk_ctx.vkalloc);
 
         const raw_cpu: []u8 = if (pool == .cpu_to_gpu)
-            (@as([*]u8, @ptrCast(try self.dev.mapMemory(memory, 0, mem_size, .{}))))[0..mem_size]
+            (@as([*]u8, @ptrCast(try dev.mapMemory(memory, 0, mem_size, .{}))))[0..mem_size]
         else
             // A gpu_only block's CPU range only supplies unique addresses. `rawAlloc` skips the safety fill, so its
             // untouched pages stay uncommitted.
             (self.meta_allocator.rawAlloc(mem_size, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..mem_size];
-        errdefer if (pool == .cpu_to_gpu) self.dev.unmapMemory(memory) else self.meta_allocator.rawFree(raw_cpu, .@"1", @returnAddress());
+        errdefer if (pool == .cpu_to_gpu) dev.unmapMemory(memory) else self.meta_allocator.rawFree(raw_cpu, .@"1", @returnAddress());
 
         const raw_addr = @intFromPtr(raw_cpu.ptr);
         const aligned_addr = alignment.forward(raw_addr);
@@ -294,8 +273,10 @@ pub const VulkanBackingAllocator = struct {
     }
 
     fn createBufferWithMemory(self: *VulkanBackingAllocator, pool: MemoryPool, len: usize) !struct { vk.Buffer, vk.DeviceMemory, usize } {
-        const queue_family_indices: [2]u32 = .{ self.graphics_queue_family, self.transfer_queue_family };
-        const is_concurrent = self.graphics_queue_family != self.transfer_queue_family;
+        const dev = self.vk_ctx.dev;
+        const vkalloc = &self.vk_ctx.vkalloc;
+        const queue_family_indices: [2]u32 = .{ self.vk_ctx.queue_family_index, self.vk_ctx.transfer_queue_family_index };
+        const is_concurrent = queue_family_indices[0] != queue_family_indices[1];
 
         const buffer_info: vk.BufferCreateInfo = .{
             .size = len,
@@ -312,26 +293,26 @@ pub const VulkanBackingAllocator = struct {
             .p_queue_family_indices = if (is_concurrent) &queue_family_indices else null,
         };
 
-        const buffer = try self.dev.createBuffer(&buffer_info, &self.vkalloc);
-        errdefer self.dev.destroyBuffer(buffer, &self.vkalloc);
+        const buffer = try dev.createBuffer(&buffer_info, vkalloc);
+        errdefer dev.destroyBuffer(buffer, vkalloc);
 
         var requirements: vk.MemoryRequirements2 = .{ .memory_requirements = undefined };
-        self.dev.getDeviceBufferMemoryRequirements(&.{ .p_create_info = &buffer_info }, &requirements);
+        dev.getDeviceBufferMemoryRequirements(&.{ .p_create_info = &buffer_info }, &requirements);
         const memory_requirements = requirements.memory_requirements;
 
         const required_flags = switch (pool) {
             .gpu_only => vk.MemoryPropertyFlags{ .device_local = true },
             .cpu_to_gpu => vk.MemoryPropertyFlags{ .host_visible = true, .host_coherent = true },
         };
-        const memory_type = try findMemoryType(self.mem_props, memory_requirements.memory_type_bits, required_flags);
+        const memory_type = try findMemoryType(self.vk_ctx.mem_props, memory_requirements.memory_type_bits, required_flags);
 
-        const memory = try self.dev.allocateMemory(&.{
+        const memory = try dev.allocateMemory(&.{
             .allocation_size = memory_requirements.size,
             .memory_type_index = memory_type,
             .p_next = @ptrCast(&vk.MemoryAllocateFlagsInfo{ .flags = .{ .device_address = true }, .device_mask = 0 }),
-        }, &self.vkalloc);
-        errdefer self.dev.freeMemory(memory, &self.vkalloc);
-        try self.dev.bindBufferMemory(buffer, memory, 0);
+        }, vkalloc);
+        errdefer dev.freeMemory(memory, vkalloc);
+        try dev.bindBufferMemory(buffer, memory, 0);
 
         return .{ buffer, memory, memory_requirements.size };
     }
@@ -344,9 +325,10 @@ pub const VulkanBackingAllocator = struct {
         const removed = self.blocks.getPtr(pool).fetchRemove(@intFromPtr(buf.ptr));
         self.mutex.unlock(self.io);
         const block = (removed orelse std.debug.panic("VulkanBackingAllocator.freeBlock: Double-free or invalid pointer free detected on: {*}", .{buf.ptr})).value;
-        self.dev.destroyBuffer(block.buffer, &self.vkalloc);
-        if (pool == .cpu_to_gpu) self.dev.unmapMemory(block.memory);
-        self.dev.freeMemory(block.memory, &self.vkalloc);
+        const dev = self.vk_ctx.dev;
+        dev.destroyBuffer(block.buffer, &self.vk_ctx.vkalloc);
+        if (pool == .cpu_to_gpu) dev.unmapMemory(block.memory);
+        dev.freeMemory(block.memory, &self.vk_ctx.vkalloc);
         if (pool == .gpu_only) self.meta_allocator.rawFree(block.raw_alloc, .@"1", @returnAddress());
     }
 };
@@ -461,6 +443,10 @@ pub fn makeBufferBarrier2(
 pub fn memoryBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, src_stage: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst_stage: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) void {
     const barrier: vk.MemoryBarrier2 = .{ .src_stage_mask = src_stage, .src_access_mask = src_access, .dst_stage_mask = dst_stage, .dst_access_mask = dst_access };
     pipelineBarrier(cmd, dev, vk.MemoryBarrier2, (&barrier)[0..1]);
+}
+
+pub fn imageBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, barrier: vk.ImageMemoryBarrier2) void {
+    pipelineBarrier(cmd, dev, vk.ImageMemoryBarrier2, (&barrier)[0..1]);
 }
 
 /// The barrier slice must outlive the cmdPipelineBarrier2 call: recording consumes it synchronously.
@@ -925,7 +911,7 @@ test "VulkanBackingAllocator alloc and free both pools" {
     const vk_ctx = try VulkanContext.init(std.testing.allocator, &window);
     defer vk_ctx.deinit(std.testing.io);
 
-    var backing = VulkanBackingAllocator.init(vk_ctx.dev, vk_ctx.mem_props, std.testing.io, std.testing.allocator, vk_ctx.queue_family_index, vk_ctx.transfer_queue_family_index, vk_ctx.vkalloc);
+    var backing = VulkanBackingAllocator.init(vk_ctx, std.testing.io, std.testing.allocator);
     defer backing.deinit();
 
     const gpu_alloc = backing.allocator(.gpu_only);

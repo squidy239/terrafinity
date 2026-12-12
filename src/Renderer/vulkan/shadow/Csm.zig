@@ -142,15 +142,6 @@ pub const LightBasis = struct {
     pub fn project(self: LightBasis, point: Vec3d) [3]f64 {
         return .{ dot3d(point, @floatCast(self.right)), dot3d(point, @floatCast(self.up)), dot3d(point, @floatCast(self.forward)) };
     }
-
-    /// The absolute world point with the given light-space coordinates.
-    pub fn unproject(self: LightBasis, coords: [3]f64) Vec3d {
-        var point: Vec3d = @splat(0.0);
-        for ([3]Vec3f{ self.right, self.up, self.forward }, coords) |axis, coord| {
-            point += @as(Vec3d, @floatCast(axis)) * @as(Vec3d, @splat(coord));
-        }
-        return point;
-    }
 };
 
 /// One light-space orthographic box for one tile. Its center stays in light space: rebuilding it as a world point
@@ -440,6 +431,14 @@ fn relativeVec(point: Vec3d, view_pos: Vec3d) [4]f32 {
     return withW(@floatCast(point - view_pos), 1.0);
 }
 
+fn unproject(basis: LightBasis, coords: [3]f64) Vec3d {
+    var point: Vec3d = @splat(0.0);
+    for ([3]Vec3f{ basis.right, basis.up, basis.forward }, coords) |axis, coord| {
+        point += @as(Vec3d, @floatCast(axis)) * @as(Vec3d, @splat(coord));
+    }
+    return point;
+}
+
 fn testBox() OrthoBox {
     const basis = buildLightBasis(lightDirFromSunDir(normalize3f(.{ 0.3, 0.8, 0.2 })), world_up);
     return .{ .center_light = .{ 1000.0, -250.0, 40.0 }, .radius = 32.0, .near_plane = -512.0, .far_plane = 512.0, .basis = basis };
@@ -451,14 +450,14 @@ test "viewProjAtOrigin maps corners, stays origin-independent and holds far out"
     const center = box.center_light;
     const matrix = viewProjAtOrigin(box, view_pos);
 
-    const corner = box.basis.unproject(.{ center[0] + 32.0, center[1] - 32.0, center[2] + box.near_plane });
+    const corner = unproject(box.basis, .{ center[0] + 32.0, center[1] - 32.0, center[2] + box.near_plane });
     const corner_clip = mulVec(matrix, relativeVec(corner, view_pos));
     try testing.expectApproxEqAbs(@as(f32, 1.0), corner_clip[0], 1e-3);
     try testing.expectApproxEqAbs(@as(f32, -1.0), corner_clip[1], 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 0.0), corner_clip[2], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 1.0), corner_clip[3], 1e-5);
 
-    const far = box.basis.unproject(.{ center[0], center[1], center[2] + box.far_plane });
+    const far = unproject(box.basis, .{ center[0], center[1], center[2] + box.far_plane });
     try testing.expectApproxEqAbs(@as(f32, 1.0), mulVec(matrix, relativeVec(far, view_pos))[2], 1e-4);
 
     // Rebuilding at another eye reproduces the same clip coordinates.
@@ -486,8 +485,8 @@ test "cull planes accept the box center and reject points past each face" {
     const view_pos: Vec3d = .{ 900.0, 100.0, 900.0 };
     const planes = cullPlanes(box, view_pos);
     const center = box.center_light;
-    const inside = box.basis.unproject(.{ center[0], center[1], center[2] + 10.0 });
-    const outside = box.basis.unproject(.{ center[0] + 40.0, center[1], center[2] });
+    const inside = unproject(box.basis, .{ center[0], center[1], center[2] + 10.0 });
+    const outside = unproject(box.basis, .{ center[0] + 40.0, center[1], center[2] });
     const inside_rel: Vec3f = @floatCast(inside - view_pos);
     const outside_rel: Vec3f = @floatCast(outside - view_pos);
     for (planes) |plane| try testing.expect(dot3f(.{ plane[0], plane[1], plane[2] }, inside_rel) + plane[3] >= 0.0);

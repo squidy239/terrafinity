@@ -121,7 +121,6 @@ const Grid = struct {
 
 /// A tile the frame redraws, with the view that renders it.
 pub const ScheduledTile = struct {
-    cascade: u32,
     /// The state slot this tile draws from: the cascade's own, or the spare slot during a re-latch.
     state_index: u32,
     layer: u32,
@@ -160,10 +159,8 @@ format: vk.Format = .undefined,
 tile_pyramid: DepthPyramid.Mips = .{},
 /// Bumped on depth format or bias change, so the chunk renderer rebuilds its shadow pipeline.
 pipeline_version: u32 = 0,
-config_applied: Csm.ShadowConfig = .{},
-/// The config whose image last failed to allocate. `recreate` skips it until the config
-/// changes, so a failed allocation does not stall and retry every frame.
-config_failed: ?Csm.ShadowConfig = null,
+/// Disabled until the first `recreate`, so an enabled first config is never mistaken for a failed one.
+config_applied: Csm.ShadowConfig = .{ .enabled = false },
 
 compare_sampler: vk.Sampler = .null_handle,
 /// Per-frame `ShadowParams`. Every lit fragment reads them, so shaders bind the device copy.
@@ -234,8 +231,8 @@ pub fn recreate(self: *ShadowRenderer, config: Csm.ShadowConfig) !void {
     defer zone.end();
     // Commit first, so `markValidTilesDirty` sees the last recording's tiles and a reset cannot get them.
     self.commitDrawnTiles();
-    if (self.config_failed) |failed| if (std.meta.eql(failed, config)) return;
-    self.config_failed = null;
+    // An enabled config already applied with no image failed to allocate; retry only once the config changes.
+    if (self.image == .null_handle and config.enabled and std.meta.eql(self.config_applied, config)) return;
     const grid = config.tileGrid();
     const applied = self.config_applied;
 
@@ -267,10 +264,7 @@ pub fn recreate(self: *ShadowRenderer, config: Csm.ShadowConfig) !void {
     self.pipeline_version +%= 1;
     if (!config.enabled) return;
 
-    errdefer {
-        self.destroyShadowImage();
-        self.config_failed = config;
-    }
+    errdefer self.destroyShadowImage();
     try self.createShadowImage(grid.mapTexels(), config.cascade_count + 1);
     self.tile_pyramid = try self.pyramid.createMips(.{ .width = grid.tile_texels, .height = grid.tile_texels }, .max);
 }
@@ -363,7 +357,7 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, light: 
     const view_pos = eye.position;
     const config = self.config_applied;
     const active = config.enabled and self.image != .null_handle and light != null;
-    defer self.writeParams(frame_idx, view_pos, active);
+    defer self.writeParams(frame_idx, view_pos);
     if (!active) {
         self.grid = null;
         return;
@@ -613,7 +607,6 @@ fn scheduledTile(self: *ShadowRenderer, grid: Grid, candidate: TileCandidate, ey
     };
     const lists = gpu.shadowLists(self.frame_tile_count);
     return .{
-        .cascade = candidate.cascade,
         .state_index = candidate.state_index,
         .layer = state.layer,
         .layer_tile = candidate.layer_tile,
@@ -641,10 +634,10 @@ pub fn frameTiles(self: *const ShadowRenderer) []const ScheduledTile {
 }
 
 /// Writes every cascade's params into the frame's buffer. A cascade without valid depth falls back to a coarser one in the shader.
-fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, active: bool) void {
+fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d) void {
     const config = self.config_applied;
     var params: ShadowParams = .{};
-    if (active) if (self.grid) |grid| {
+    if (self.grid) |grid| {
         const tiles = grid.tile.tiles_per_side;
         params.cascade_count = grid.count;
         params.map_texels = grid.tile.mapTexels();
@@ -673,7 +666,7 @@ fn writeParams(self: *ShadowRenderer, frame_idx: u32, view_pos: Csm.Vec3d, activ
         params.shadow_strength = config.shadow_strength;
         params.debug_colors = @intFromBool(config.debug_cascade_colors);
         writePixelation(&params, config.shadow_pixel_size, view_pos);
-    };
+    }
     @memcpy(self.params[frame_idx].host[0..@sizeOf(ShadowParams)], std.mem.asBytes(&params));
 }
 
@@ -773,7 +766,7 @@ pub fn recordTileFinish(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer
     const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
     timings.record_ms[tile_slot] = @floatCast(@as(f64, @floatFromInt(now_ns - timings.last_record_ns)) / std.time.ns_per_ms);
     timings.last_record_ns = now_ns;
-    timings.cascades[tile_slot] = tile.cascade;
+    timings.cascades[tile_slot] = tile.view.visibility_bit - 1;
     if (tile_slot + 1 == self.frame_tile_count) timings.count = self.frame_tile_count;
 
     // The tile turns valid only in `commitDrawnTiles`, once the frame submits.

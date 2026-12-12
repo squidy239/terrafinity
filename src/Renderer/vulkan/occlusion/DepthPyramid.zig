@@ -176,7 +176,7 @@ pub fn createMips(self: *DepthPyramid, source_extent: vk.Extent2D, reduce: Reduc
     // Move every mip to shader_read_only_optimal, the layout the culls bind and every build starts from and
     // leaves behind. Contents stay undefined: an occlusion test only reads a pyramid built earlier in the frame.
     const cmd = try self.single_time.begin();
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, fullRange(mips), .undefined, .shader_read_only_optimal, .{ .top_of_pipe = true }, .{}, occlusion_readers, .{ .shader_read = true }))[0..1]);
+    core.imageBarrier(cmd, self.dev, core.imageBarrier2Range(mips.image, fullRange(mips), .undefined, .shader_read_only_optimal, .{ .top_of_pipe = true }, .{}, occlusion_readers, .{ .shader_read = true }));
     try self.single_time.end(cmd);
     return mips;
 }
@@ -206,7 +206,7 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
     // One barrier at each end of the chain replaces a per-mip read/write pair: the chain
     // waits for the culls' reads before the build and publishes its writes after it.
     const full = fullRange(mips);
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, full, .shader_read_only_optimal, .general, occlusion_readers, .{ .shader_read = true }, .{ .compute_shader = true }, .{ .shader_write = true }))[0..1]);
+    core.imageBarrier(cmd, self.dev, core.imageBarrier2Range(mips.image, full, .shader_read_only_optimal, .general, occlusion_readers, .{ .shader_read = true }, .{ .compute_shader = true }, .{ .shader_write = true }));
 
     for (mip_views, 0..) |dst_view, mip| {
         // The previous mip's write must be visible to this dispatch's read. The layout stays
@@ -228,7 +228,7 @@ pub fn recordBuild(self: *DepthPyramid, cmd: vk.CommandBuffer, mips: Mips, sourc
         self.dev.cmdDispatch(cmd, @divCeil(dst_size.width, build_workgroup_size), @divCeil(dst_size.height, build_workgroup_size), 1);
     }
 
-    core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, full, .general, .shader_read_only_optimal, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }, occlusion_readers, .{ .shader_read = true }))[0..1]);
+    core.imageBarrier(cmd, self.dev, core.imageBarrier2Range(mips.image, full, .general, .shader_read_only_optimal, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }, occlusion_readers, .{ .shader_read = true }));
 }
 
 /// The stages that sample a finished pyramid.

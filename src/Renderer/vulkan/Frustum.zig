@@ -5,10 +5,7 @@ pub const Frustum = struct {
 
     pub fn extractFrustumPlanes(mat: @Vector(16, f32)) Frustum {
         // zm matrices are row-major: row i runs from mat[i * 4] to mat[i * 4 + 3].
-        const row_x: @Vector(4, f32) = .{ mat[0], mat[1], mat[2], mat[3] };
-        const row_y: @Vector(4, f32) = .{ mat[4], mat[5], mat[6], mat[7] };
-        const row_z: @Vector(4, f32) = .{ mat[8], mat[9], mat[10], mat[11] };
-        const row_w: @Vector(4, f32) = .{ mat[12], mat[13], mat[14], mat[15] };
+        const row_x, const row_y, const row_z, const row_w = std.mem.bytesAsValue([4]@Vector(4, f32), std.mem.asBytes(&mat)).*;
 
         var planes: [6]@Vector(4, f32) = .{
             row_w + row_x, // Left

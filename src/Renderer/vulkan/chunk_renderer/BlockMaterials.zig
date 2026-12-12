@@ -59,6 +59,10 @@ pub const BlockMaterials = struct {
 
     /// The materials, indexed by block texture. Shaders read the device copy, which `load` fills once.
     materials: gpu.HostMirror = .{},
+    /// The blocks whose loaded material grows grass and the tallest such `grass_height`. Only `load` writes them, so any
+    /// thread may read them.
+    grass_blocks: std.EnumSet(World.Block) = .empty,
+    tallest_grass: f32 = 0,
 
     /// Loads the selected pack's block materials, uploads them, and creates the descriptor that binds them.
     pub fn load(self: *BlockMaterials, io: std.Io, allocator: std.mem.Allocator, single_time: *core.SingleTime, selected_pack: []const u8) !void {
@@ -106,6 +110,13 @@ pub const BlockMaterials = struct {
         try single_time.end(cmd);
 
         self.materials = materials;
+        self.grass_blocks = .empty;
+        self.tallest_grass = 0;
+        for (std.enums.values(World.Block)) |block| {
+            const grass_height = slice[materialIndex(block)].grass_height;
+            self.tallest_grass = @max(self.tallest_grass, grass_height);
+            if (block.isVisible() and grass_height > 0) self.grass_blocks.insert(block);
+        }
     }
 
     pub fn deinit(self: *BlockMaterials) void {
@@ -134,16 +145,6 @@ pub const BlockMaterials = struct {
     pub fn recordUpdate(self: *const BlockMaterials, cmd: vk.CommandBuffer) void {
         const location = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, self.materials.device.ptr);
         self.dev.cmdUpdateBuffer(cmd, location.buffer, location.offset, self.materials.host.len, self.materials.host.ptr);
-    }
-
-    /// The blocks whose loaded material grows grass. Only `load` writes their grass fields, so any thread may call it.
-    pub fn grassBlocks(self: *const BlockMaterials) std.EnumSet(World.Block) {
-        const materials = self.hostMaterials();
-        var blocks: std.EnumSet(World.Block) = .empty;
-        for (std.enums.values(World.Block)) |block| {
-            if (block.isVisible() and materials[materialIndex(block)].grass_height > 0) blocks.insert(block);
-        }
-        return blocks;
     }
 };
 

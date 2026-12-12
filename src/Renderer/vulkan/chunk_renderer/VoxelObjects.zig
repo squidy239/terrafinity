@@ -221,7 +221,6 @@ const Placement = struct {
     /// Absolute position of the center of the object's voxel (0, 0, 0).
     origin: Vec3d,
     bricks: [3]u32,
-    first_brick: u32,
 
     fn brickCount(self: Placement) u32 {
         return self.bricks[0] * self.bricks[1] * self.bricks[2];
@@ -303,11 +302,11 @@ demand: Located = .{},
 demand_readback: [frames_in_flight]Located = @splat(.{}),
 /// The visible posed objects the next frame draws, and the bricks they cover.
 drawn: std.ArrayList(Drawn) = .empty,
-/// What `drawn` fills: its objects, bricks, palette entries, and bones.
-used: Capacity = .{},
+/// The bricks `drawn` covers.
+brick_total: u32 = 0,
 /// The bones `cull` posed for every `drawn` object, in order, so a frame poses each object once.
-posed_bones: std.ArrayList(Rigs.Mat4) = .empty,
-/// Scene slot per brick index, allocated on first use and kept. The first `used.bricks` are active.
+posed_bones: std.ArrayList(BoneRows) = .empty,
+/// Scene slot per brick index, allocated on first use and kept. The first `brick_total` are active.
 slots: std.ArrayList(u32) = .empty,
 /// Whether `cull` warned that it cannot place an object, so the renderer warns once instead of every frame.
 warned_skip: bool = false,
@@ -796,11 +795,6 @@ fn uploadModels(self: *VoxelObjects, single_time: *core.SingleTime, data: *const
     try single_time.end(cmd);
 }
 
-/// Block palette entries voxelize.comp sees for an object. Zero paints it with its model's own materials.
-fn paletteCount(object: VoxelObject) u32 {
-    return @intCast(object.palette.len);
-}
-
 fn voxelSize(object: VoxelObject) f64 {
     return std.math.ldexp(@as(f64, 1), -@as(i32, object.voxel_shift));
 }
@@ -819,7 +813,7 @@ fn modelStretch(info: ModelInfo, object: VoxelObject) Vec3f {
 /// The bricks covering the posed model's `bounds` plus `brick_margin`. Snapped, voxel corners lie on the block grid
 /// subdivided by 1 / voxel, which `faceUv` needs. Unsnapped, they move with the object. Null when the object needs
 /// more than `max_bricks` bricks or its bounds are not finite.
-fn place(bounds: [2]Vec3f, object: VoxelObject, first_brick: u32) ?Placement {
+fn place(bounds: [2]Vec3f, object: VoxelObject) ?Placement {
     const voxel = voxelSize(object);
     var low: Vec3d = @splat(std.math.inf(f64));
     var high: Vec3d = @splat(-std.math.inf(f64));
@@ -845,7 +839,6 @@ fn place(bounds: [2]Vec3f, object: VoxelObject, first_brick: u32) ?Placement {
     return .{
         .origin = start * size + anchor,
         .bricks = @as(@Vector(3, u32), @intFromFloat(bricks)),
-        .first_brick = first_brick,
     };
 }
 
@@ -864,9 +857,6 @@ fn isVisible(placement: Placement, object: VoxelObject, frustum: Frustum, view_p
 /// submitted frames.
 pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelObject, frustum: Frustum, view_pos: Vec3d) !void {
     try self.drawn.ensureTotalCapacity(self.allocator, posed.len);
-    var posed_bone_count: usize = 0;
-    for (posed) |*object| posed_bone_count += self.models.get(object.model).rig.bone_count;
-    try self.posed_bones.ensureTotalCapacity(self.allocator, posed_bone_count);
     self.posed_bones.clearRetainingCapacity();
     var need: Capacity = .{};
     for (posed) |object| {
@@ -875,7 +865,7 @@ pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelO
         const object_bones = self.rigs.pose(rig, object.playbacks, &bones);
         const bounds = self.rigs.bounds(rig, object_bones);
         const stretch = modelStretch(self.models.get(object.model), object);
-        const placement = place(.{ bounds[0] * stretch, bounds[1] * stretch }, object, need.bricks) orelse {
+        const placement = place(.{ bounds[0] * stretch, bounds[1] * stretch }, object) orelse {
             self.warnSkip(object);
             continue;
         };
@@ -885,16 +875,20 @@ pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelO
             self.warnSkip(object);
             continue;
         }
-        self.posed_bones.appendSliceAssumeCapacity(object_bones);
+        for (object_bones) |matrix| {
+            var rows: BoneRows = undefined;
+            for (&rows, 0..) |*row, r| row.* = .{ matrix[0][r], matrix[1][r], matrix[2][r], matrix[3][r] };
+            try self.posed_bones.append(self.allocator, rows);
+        }
         const index = need.objects;
         if (index == self.drawn.items.len) self.drawn.appendAssumeCapacity(.{ .object = object, .placement = placement });
         self.drawn.items[index].object = object;
         self.drawn.items[index].placement = placement;
         need.objects += 1;
         need.bricks += placement.brickCount();
-        need.palette += paletteCount(object);
-        need.bones += rig.bone_count;
+        need.palette += @intCast(object.palette.len);
     }
+    need.bones = @intCast(self.posed_bones.items.len);
     self.drawn.shrinkRetainingCapacity(need.objects);
     try self.ensureFrameCapacity(need);
     try self.slots.ensureTotalCapacity(self.allocator, need.bricks);
@@ -902,10 +896,10 @@ pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelO
 
     // One of the two ranges is empty. A newly active brick starts from the CPU's stub instance, which the emit pass
     // overwrites before any cull reads it.
-    const kept = @min(need.bricks, self.used.bricks);
+    const kept = @min(need.bricks, self.brick_total);
     for (self.slots.items[kept..need.bricks]) |slot| scene.activateVoxelInstance(slot);
-    for (self.slots.items[kept..self.used.bricks]) |slot| scene.markInactive(slot);
-    self.used = need;
+    for (self.slots.items[kept..self.brick_total]) |slot| scene.markInactive(slot);
+    self.brick_total = need.bricks;
 }
 
 fn warnSkip(self: *VoxelObjects, object: VoxelObject) void {
@@ -939,9 +933,9 @@ pub fn applyFeedback(self: *VoxelObjects, scene: *gpu.MeshletScene, frame_idx: u
     // The slot holds its previous submission's demand. A frame without bricks records no copy, so after reading,
     // clear the slot rather than let those counters drive the slot's next read.
     try self.growPools(frame_idx);
-    if (self.used.bricks == 0) @memset(self.demand_readback[frame_idx].words, 0);
+    if (self.brick_total == 0) @memset(self.demand_readback[frame_idx].words, 0);
     const pool_meshlets = self.pool_buffers.pools.meshlet_words / gpu.voxel_meshlet_stride;
-    scene.reserveVoxelBatches(if (self.used.bricks == 0) 0 else pool_meshlets / gpu.batch_meshlets);
+    scene.reserveVoxelBatches(if (self.brick_total == 0) 0 else pool_meshlets / gpu.batch_meshlets);
 }
 
 fn growPools(self: *VoxelObjects, frame_idx: u32) !void {
@@ -966,15 +960,17 @@ fn growPools(self: *VoxelObjects, frame_idx: u32) !void {
 
 /// Bricks the next frame voxelizes.
 pub fn brickCount(self: *const VoxelObjects) u32 {
-    return self.used.bricks;
+    return self.brick_total;
 }
 
-/// The addresses `Globals` carries for this frame slot.
-pub fn globalsAddresses(self: *const VoxelObjects, frame_idx: u32) gpu.VoxelAddresses {
-    return .{
-        .faces = self.pool_buffers.faces.address,
-        .frame = self.frame_buffers.slots[frame_idx].objects.deviceAddress(self.memory, self.dev),
-    };
+/// The address `Globals` carries as `dynamic_faces`.
+pub fn facesAddress(self: *const VoxelObjects) u64 {
+    return self.pool_buffers.faces.address;
+}
+
+/// The address `Globals` carries as `voxel_frame` for this frame slot.
+pub fn frameAddress(self: *const VoxelObjects, frame_idx: u32) u64 {
+    return self.frame_buffers.slots[frame_idx].objects.deviceAddress(self.memory, self.dev);
 }
 
 /// Writes this frame's header, objects, bricks, palettes, and bones, and decides which objects copy last frame's
@@ -985,23 +981,22 @@ pub fn writeParams(self: *VoxelObjects, frame_idx: u32, eye_whole: Vec3d) u32 {
     const slot = &self.frame_buffers.slots[frame_idx];
     const objects_host = slot.objects.host;
     const params = std.mem.bytesAsSlice(gpu.VoxelParams, objects_host[@sizeOf(gpu.VoxelFrame)..][0 .. self.drawn.items.len * @sizeOf(gpu.VoxelParams)]);
-    const bricks = std.mem.bytesAsSlice(gpu.VoxelBrick, slot.bricks.host[0 .. @as(usize, self.used.bricks) * @sizeOf(gpu.VoxelBrick)]);
-    const palette = std.mem.bytesAsSlice(u32, slot.palette.host[0 .. @as(usize, self.used.palette) * @sizeOf(u32)]);
+    const bricks = std.mem.bytesAsSlice(gpu.VoxelBrick, slot.bricks.host[0 .. @as(usize, self.brick_total) * @sizeOf(gpu.VoxelBrick)]);
+    const palette = std.mem.bytesAsSlice(u32, slot.palette.host);
     const bone_rows = std.mem.bytesAsSlice(BoneRows, slot.bones.host);
     const indexer = std.enums.EnumIndexer(Block);
     // `cull` posed every drawn object's bones in draw order, as `first_bone` numbers them below.
-    for (bone_rows[0..self.posed_bones.items.len], self.posed_bones.items) |*rows, *matrix| {
-        for (rows, 0..) |*row, r| row.* = .{ matrix[0][r], matrix[1][r], matrix[2][r], matrix[3][r] };
-    }
+    @memcpy(bone_rows[0..self.posed_bones.items.len], self.posed_bones.items);
 
     var work: u32 = 0;
     var palette_word: u32 = 0;
     var first_bone: u32 = 0;
+    var first_brick: u32 = 0;
     for (params, self.drawn.items, 0..) |*dst, *drawn, index| {
         const object = drawn.object;
         const placement = drawn.placement;
         const info = self.models.get(object.model);
-        const palette_count = paletteCount(object);
+        const palette_count: u32 = @intCast(object.palette.len);
         for (palette[palette_word..][0..palette_count], object.palette) |*texture, block| texture.* = @intCast(indexer.indexOf(block.base()));
 
         // The other pool holds the last frame's bricks when that frame's submission used this pose.
@@ -1010,25 +1005,27 @@ pub fn writeParams(self: *VoxelObjects, frame_idx: u32, eye_whole: Vec3d) u32 {
             if (last.frame_number +% 1 == frame_number and std.meta.eql(key, last.key)) last.first_brick else null
         else
             null;
-        drawn.last = if (key) |pose| .{ .key = pose, .frame_number = frame_number, .first_brick = placement.first_brick } else null;
+        drawn.last = if (key) |pose| .{ .key = pose, .frame_number = frame_number, .first_brick = first_brick } else null;
 
         dst.* = objectParams(object, placement, .{
             .info = info,
+            .first_brick = first_brick,
             .palette_word = palette_word,
             .palette_count = palette_count,
             .work_first = work,
             .first_bone = first_bone,
         });
-        self.writeBricks(bricks, @intCast(index), object, placement, previous, eye_whole);
+        self.writeBricks(bricks, @intCast(index), object, placement, first_brick, previous, eye_whole);
         if (previous == null) work += info.triangle_count;
         palette_word += palette_count;
         first_bone += info.rig.bone_count;
+        first_brick += placement.brickCount();
     }
     std.mem.bytesAsValue(gpu.VoxelFrame, objects_host[0..@sizeOf(gpu.VoxelFrame)]).* = self.frameHeader(frame_idx, work, @truncate(frame_number));
     return work;
 }
 
-fn writeBricks(self: *const VoxelObjects, bricks: []gpu.VoxelBrick, object_index: u32, object: VoxelObject, placement: Placement, previous: ?u32, eye_whole: Vec3d) void {
+fn writeBricks(self: *const VoxelObjects, bricks: []gpu.VoxelBrick, object_index: u32, object: VoxelObject, placement: Placement, first_brick: u32, previous: ?u32, eye_whole: Vec3d) void {
     const voxel = voxelSize(object);
     var local: u32 = 0;
     for (0..placement.bricks[2]) |z| {
@@ -1037,7 +1034,7 @@ fn writeBricks(self: *const VoxelObjects, bricks: []gpu.VoxelBrick, object_index
                 const position: Vec3d = .{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) };
                 // `eye_whole` is whole blocks, so the small difference keeps the voxel lattice exactly in f32.
                 const origin: Vec3f = @floatCast(placement.origin - eye_whole + position * @as(Vec3d, @splat(voxel * gpu.voxel_brick_size)));
-                const brick = placement.first_brick + local;
+                const brick = first_brick + local;
                 bricks[brick] = .{
                     .origin_scale = .{ origin[0], origin[1], origin[2], @floatCast(voxel) },
                     .object = object_index,
@@ -1078,7 +1075,7 @@ fn frameHeader(self: *const VoxelObjects, frame_idx: u32, work: u32, pool: u1) g
         .skins = model.get(.skins).address,
         .bones = slot.bones.deviceAddress(self.memory, self.dev),
         .object_count = @intCast(self.drawn.items.len),
-        .brick_count = self.used.bricks,
+        .brick_count = self.brick_total,
         .work_count = work,
         .pool = pool,
         .bin_capacity = pools.pools.bins,
@@ -1092,21 +1089,22 @@ fn frameHeader(self: *const VoxelObjects, frame_idx: u32, work: u32, pool: u1) g
 /// Records the copy of this frame's header, objects, bricks, palettes, and bones into the device copies
 /// voxelize.comp reads, then clears the per-brick state words and the demand counters.
 pub fn recordUploadAndReset(self: *const VoxelObjects, cmd: vk.CommandBuffer, frame_idx: u32) void {
-    const used = self.used;
-    if (used.bricks == 0) return;
+    if (self.brick_total == 0) return;
     const buffers = &self.frame_buffers;
     const slot = &buffers.slots[frame_idx];
-    slot.objects.recordPrefixUpload(self.memory, self.dev, cmd, @sizeOf(gpu.VoxelFrame) + @as(usize, used.objects) * @sizeOf(gpu.VoxelParams));
-    slot.bricks.recordPrefixUpload(self.memory, self.dev, cmd, @as(usize, used.bricks) * @sizeOf(gpu.VoxelBrick));
-    slot.palette.recordPrefixUpload(self.memory, self.dev, cmd, @as(usize, used.palette) * @sizeOf(u32));
-    slot.bones.recordPrefixUpload(self.memory, self.dev, cmd, @as(usize, used.bones) * @sizeOf(BoneRows));
-    self.dev.cmdFillBuffer(cmd, buffers.state.buffer, buffers.state.offset, @as(vk.DeviceSize, used.bricks) * gpu.voxel_state_words * @sizeOf(u32), 0);
+    var palette_entries: usize = 0;
+    for (self.drawn.items) |drawn| palette_entries += drawn.object.palette.len;
+    slot.objects.recordPrefixUpload(self.memory, self.dev, cmd, @sizeOf(gpu.VoxelFrame) + self.drawn.items.len * @sizeOf(gpu.VoxelParams));
+    slot.bricks.recordPrefixUpload(self.memory, self.dev, cmd, @as(usize, self.brick_total) * @sizeOf(gpu.VoxelBrick));
+    slot.palette.recordPrefixUpload(self.memory, self.dev, cmd, palette_entries * @sizeOf(u32));
+    slot.bones.recordPrefixUpload(self.memory, self.dev, cmd, self.posed_bones.items.len * @sizeOf(BoneRows));
+    self.dev.cmdFillBuffer(cmd, buffers.state.buffer, buffers.state.offset, @as(vk.DeviceSize, self.brick_total) * gpu.voxel_state_words * @sizeOf(u32), 0);
     self.dev.cmdFillBuffer(cmd, self.demand.buffer, self.demand.offset, gpu.voxel_demand_words * @sizeOf(u32), 0);
 }
 
 /// Records the copy of the demand counters into the frame slot's readback, after the voxelize passes.
 pub fn recordDemandCopy(self: *const VoxelObjects, cmd: vk.CommandBuffer, frame_idx: u32) void {
-    if (self.used.bricks == 0) return;
+    if (self.brick_total == 0) return;
     core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .all_transfer = true }, .{ .transfer_read = true });
     const readback = self.demand_readback[frame_idx];
     self.dev.cmdCopyBuffer(cmd, self.demand.buffer, readback.buffer, (&vk.BufferCopy{ .src_offset = self.demand.offset, .dst_offset = readback.offset, .size = gpu.voxel_demand_words * @sizeOf(u32) })[0..1]);
@@ -1115,6 +1113,7 @@ pub fn recordDemandCopy(self: *const VoxelObjects, cmd: vk.CommandBuffer, frame_
 /// Where an object's data lives in the shared buffers this frame.
 const ParamsPlacement = struct {
     info: ModelInfo,
+    first_brick: u32,
     palette_word: u32,
     palette_count: u32,
     work_first: u32,
@@ -1129,7 +1128,7 @@ fn objectParams(object: VoxelObject, placement: Placement, at: ParamsPlacement) 
     var params: gpu.VoxelParams = .{
         .model_to_grid = undefined,
         .first_triangle = at.info.first_triangle,
-        .first_brick = placement.first_brick,
+        .first_brick = at.first_brick,
         .bricks = placement.bricks,
         .palette_word = at.palette_word,
         .palette_count = at.palette_count,
@@ -1154,7 +1153,7 @@ test "place covers the posed model with whole bricks and keeps voxel corners on 
     for ([_]f64{ 0, 0.3, -7.77, 100_000.123 }) |coordinate| {
         for ([_]i5{ -2, 4, 7 }) |shift| {
             const object: VoxelObject = .{ .model = .rolling_cube, .position = @splat(coordinate), .voxel_shift = shift, .palette = &.{} };
-            const placement = place(bounds, object, 0).?;
+            const placement = place(bounds, object).?;
             const voxel = voxelSize(object);
             // A voxel corner sits half a voxel below its center. Shifted by half a block, it is a whole number of voxels.
             const corner_steps = (placement.origin[0] - voxel / 2 + 0.5) / voxel;
@@ -1165,15 +1164,15 @@ test "place covers the posed model with whole bricks and keeps voxel corners on 
         }
     }
     const small: VoxelObject = .{ .model = .rolling_cube, .position = @splat(0.3), .voxel_shift = 4, .palette = &.{} };
-    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, place(bounds, small, 0).?.bricks);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, place(bounds, small).?.bricks);
     const detailed: VoxelObject = .{ .model = .rolling_cube, .position = @splat(0.3), .voxel_shift = 7, .palette = &.{} };
-    try std.testing.expectEqual([3]u32{ 5, 5, 5 }, place(bounds, detailed, 0).?.bricks);
+    try std.testing.expectEqual([3]u32{ 5, 5, 5 }, place(bounds, detailed).?.bricks);
     // A cube 52 blocks wide at 1/1024-block voxels would overflow a u32 brick count, so it gets no placement.
     const huge: VoxelObject = .{ .model = .rolling_cube, .position = @splat(0), .size = 52, .voxel_shift = 10, .palette = &.{} };
-    try std.testing.expectEqual(null, place(bounds, huge, 0));
+    try std.testing.expectEqual(null, place(bounds, huge));
     // Unsnapped, a voxel corner, half a voxel below a center, lands exactly on the object's position.
     const free: VoxelObject = .{ .model = .rolling_cube, .position = @splat(0.3), .voxel_shift = 4, .palette = &.{}, .snap_to_grid = false };
-    const steps = (place(bounds, free, 0).?.origin[0] - voxelSize(free) / 2 - 0.3) / voxelSize(free);
+    const steps = (place(bounds, free).?.origin[0] - voxelSize(free) / 2 - 0.3) / voxelSize(free);
     try std.testing.expectApproxEqAbs(@round(steps), steps, 1e-9);
 }
 
@@ -1184,8 +1183,8 @@ test "isVisible keeps objects whose bricks touch the frustum, relative to the ey
     const eye: Vec3d = .{ 1000, 0, 0 };
     const near: VoxelObject = .{ .model = .rolling_cube, .position = eye, .palette = &.{} };
     const far: VoxelObject = .{ .model = .rolling_cube, .position = eye + Vec3d{ 0, 0, 50 }, .palette = &.{} };
-    try std.testing.expect(isVisible(place(bounds, near, 0).?, near, frustum, eye));
-    try std.testing.expect(!isVisible(place(bounds, far, 0).?, far, frustum, eye));
+    try std.testing.expect(isVisible(place(bounds, near).?, near, frustum, eye));
+    try std.testing.expect(!isVisible(place(bounds, far).?, far, frustum, eye));
 }
 
 test "PoseKey compares palettes by content and keys no palette longer than it holds" {
