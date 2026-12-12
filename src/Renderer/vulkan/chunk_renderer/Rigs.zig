@@ -165,6 +165,21 @@ pub fn appendSkeleton(self: *Rigs, file: gltf_read.File) !Skeleton {
     return .{ .rig = rig, .rig_nodes = rig_nodes, .mesh_bones = mesh_bones };
 }
 
+/// Appends a rig of one bone at rest on an identity node, for a model built without glTF.
+pub fn appendStill(self: *Rigs, allocator: std.mem.Allocator) !Rig {
+    try self.nodes.ensureUnusedCapacity(allocator, 1);
+    try self.bones.ensureUnusedCapacity(allocator, 1);
+    const rig: Rig = .{
+        .first_node = @intCast(self.nodes.items.len),
+        .node_count = 1,
+        .first_bone = @intCast(self.bones.items.len),
+        .bone_count = 1,
+    };
+    self.nodes.appendAssumeCapacity(.{ .parent = null, .rest = .{ .trs = .{} } });
+    self.bones.appendAssumeCapacity(.{ .node = 0, .inverse_bind = identity });
+    return rig;
+}
+
 /// The one skin every skinned mesh node uses, or null when no node has a skin.
 fn singleSkin(data: *const Gltf.Data) !?Gltf.Skin {
     var found: ?usize = null;

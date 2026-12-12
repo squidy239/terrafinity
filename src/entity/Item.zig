@@ -81,6 +81,17 @@ pub fn moveStack(source: *?Item, dest: *?Item) void {
     std.mem.swap(?Item, source, dest);
 }
 
+/// Takes one item off the stack in `slot`, emptying it at the last. An item with per-instance data leaves whole.
+pub fn takeOne(slot: *?Item) ?Item {
+    const stack = if (slot.*) |*stack| stack else return null;
+    if (stack.amount > 1 and stack.data == null) {
+        stack.amount -= 1;
+        return .{ .item_type = stack.item_type, .amount = 1 };
+    }
+    defer slot.* = null;
+    return stack.*;
+}
+
 /// Debug cone the place-rod item digs and builds with.
 const rod_length: f32 = 100;
 const rod_radius: f32 = 10;
@@ -228,6 +239,15 @@ test "moveStack merges plain stacks and swaps the rest" {
 
     moveStack(&a, &a);
     try std.testing.expectEqual(.PlaceSphere, a.?.item_type);
+}
+
+test "takeOne splits plain stacks and empties the slot at the last item" {
+    var slot: ?Item = .{ .item_type = .PlaceRod, .amount = 2 };
+    try std.testing.expectEqual(1, takeOne(&slot).?.amount);
+    try std.testing.expectEqual(1, slot.?.amount);
+    try std.testing.expectEqual(1, takeOne(&slot).?.amount);
+    try std.testing.expectEqual(null, slot);
+    try std.testing.expectEqual(null, takeOne(&slot));
 }
 
 test "Inventory.resize keeps the overlap and deletes the rest" {

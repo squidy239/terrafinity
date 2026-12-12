@@ -4,6 +4,8 @@
 const std = @import("std");
 
 const Block = @import("../world/Block.zig").Block;
+const Item = @import("../entity/Item.zig");
+const utils = @import("../libs/utils.zig");
 
 const VoxelObject = @This();
 
@@ -16,20 +18,45 @@ pub const max_voxel_shift: i5 = 10;
 /// The coarsest voxel: 1024 blocks.
 pub const min_voxel_shift: i5 = -10;
 
-/// A closed triangle model, loaded from `models/<name>.glb` in the selected pack. Voxelization fills between surface
-/// crossings, so the mesh must be closed. Loading centers the rest pose and scales its largest extent to one model
-/// unit, and each glTF material becomes a material, numbered by first use.
-pub const Model = enum {
+/// The models entities draw, each always loaded from its `.glb`.
+pub const EntityModel = enum {
     rolling_cube,
     /// The player's third-person avatar. It faces +z.
     player,
-
-    pub fn fileName(self: Model) []const u8 {
-        return switch (self) {
-            inline else => |model| @tagName(model) ++ ".glb",
-        };
-    }
 };
+
+/// A closed triangle model, loaded from `models/<name>.glb` in the selected pack. Voxelization fills between surface
+/// crossings, so the mesh must be closed. Loading centers the rest pose and scales its largest extent to one model
+/// unit, and each glTF material becomes a material, numbered by first use. An item without a `.glb` is its icon as a
+/// flat slab, with no geometry where the icon is clear, that always voxelizes one voxel deep.
+pub const Model = utils.joinEnums(u16, &.{ EntityModel, Item.ItemType });
+
+pub fn fileName(model: Model) []const u8 {
+    return switch (model) {
+        inline else => |tag| @tagName(tag) ++ ".glb",
+    };
+}
+
+/// The model of an item, which a pack may replace with `models/<item>.glb`.
+pub fn itemModel(item_type: Item.ItemType) Model {
+    return @fromBackingInt(@as(u16, @intCast(entity_model_count)) + @backingInt(item_type));
+}
+
+/// The item a model draws, or null for an entity model.
+pub fn modelItem(model: Model) ?Item.ItemType {
+    const index = @backingInt(model);
+    if (index < entity_model_count) return null;
+    return @fromBackingInt(index - @as(u16, @intCast(entity_model_count)));
+}
+
+/// The entity model a model is, or null for an item model.
+pub fn entityModel(model: Model) ?EntityModel {
+    const index = @backingInt(model);
+    if (index >= entity_model_count) return null;
+    return @fromBackingInt(@intCast(index));
+}
+
+const entity_model_count = @typeInfo(EntityModel).@"enum".field_names.len;
 
 /// The looping animation clips a model may carry, matched by name to its glTF animations. A model without a clip
 /// holds its rest pose for that clip's share of the blend.

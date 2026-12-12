@@ -426,6 +426,7 @@ pub const Explosive = struct {
 /// at its own clock and the motion stays smooth however rarely the entity updates.
 pub const Appearance = union(enum) {
     voxel_cube: VoxelCube.Motion,
+    item_drop: ItemDrop.Motion,
 
     /// User settings that change how entities look without changing what they do.
     pub const Style = struct {
@@ -437,8 +438,9 @@ pub const Appearance = union(enum) {
         paints: Paints = .{},
 
         /// `model` posed in the world, with this style's resolution and the model's paint. `size` is the blocks its
-        /// largest extent spans.
+        /// largest extent spans. Item models always paint their own texture.
         pub fn object(self: Style, model: VoxelObject.Model, position: Vec3d, rotation: VoxelObject.Rotation, size: f64) VoxelObject {
+            const paint: Paint = if (VoxelObject.entityModel(model)) |entity_model| self.paints.get(entity_model) else .{};
             return .{
                 .model = model,
                 .position = position,
@@ -446,7 +448,7 @@ pub const Appearance = union(enum) {
                 .size = @floatCast(size),
                 .voxel_shift = self.voxel_shift,
                 .snap_to_grid = self.snap_to_grid,
-                .palette = self.paints.get(model).palette(),
+                .palette = paint.palette(),
             };
         }
     };
@@ -465,12 +467,12 @@ pub const Appearance = union(enum) {
     };
 
     /// One paint per model, as named fields so the config reads clearly and configs saved before a model existed
-    /// still parse. A test verifies there is one field per `VoxelObject.Model`.
+    /// still parse. A test verifies there is one field per `VoxelObject.EntityModel`.
     pub const Paints = struct {
         rolling_cube: Paint = .{ .textured = false },
         player: Paint = .{ .block = .wood },
 
-        pub fn get(self: Paints, model: VoxelObject.Model) Paint {
+        pub fn get(self: Paints, model: VoxelObject.EntityModel) Paint {
             return switch (model) {
                 inline else => |tag| @field(self, @tagName(tag)),
             };
@@ -480,8 +482,112 @@ pub const Appearance = union(enum) {
     /// Poses the entity at `now_ns`.
     pub fn voxelObject(self: Appearance, now_ns: u64, style: Style) VoxelObject {
         return switch (self) {
-            .voxel_cube => |motion| motion.voxelObject(now_ns, style),
+            inline else => |motion| motion.voxelObject(now_ns, style),
         };
+    }
+};
+
+/// A dropped item stack, entity type "item": it holds the stack, falls and slides to rest under body physics, and
+/// spins about the vertical axis. It draws as its item's model, by default its icon one voxel deep, which the
+/// voxelizer recasts every frame as it turns.
+pub const ItemDrop = struct {
+    /// Blocks the model's largest extent spans.
+    pub const size: f64 = 0.5;
+    /// Speed a drop leaves the player's eye at, in blocks per second.
+    pub const throw_speed: f64 = 5;
+    /// Radians per second.
+    const spin_rate: f64 = 2;
+    /// Horizontal speed lost per second on the ground, as a fraction of the speed.
+    const ground_friction: f64 = 8;
+    /// Horizontal speed below which a supported drop stops.
+    const rest_speed: f64 = 0.01;
+    const resting_poll_ms: u64 = 100;
+    /// The body box is narrower than the icon, so a drop fits through gaps, and as tall, so it stands on the ground.
+    const body_width: f64 = size / 2;
+    const rules: Physics.Body.Rules = .{ .gravity = true, .collisions = true, .zero_velocity = false };
+
+    item: Item.Item,
+    body: Physics.Body,
+    /// When the spin started, on the `EntityRegistry.nowNs` clock.
+    spin_start_ns: u64,
+
+    /// How the frame poses a drop: its body at the last update, extrapolated, and its spin.
+    pub const Motion = struct {
+        /// The frame poses the drop at most this far past the last update, so a late update cannot fling it.
+        const max_extrapolation_s: f64 = 0.1;
+
+        item_type: Item.ItemType,
+        /// Center at `at_ns`.
+        position: Vec3d,
+        velocity: Vec3d,
+        /// Downward acceleration, 0 while resting.
+        gravity: f64,
+        at_ns: u64,
+        spin_start_ns: u64,
+
+        pub fn voxelObject(self: Motion, now_ns: u64, style: Appearance.Style) VoxelObject {
+            const dt = @min(@as(f64, @floatFromInt(now_ns -| self.at_ns)) / std.time.ns_per_s, max_extrapolation_s);
+            const fall: Vec3d = .{ 0, -0.5 * self.gravity * dt * dt, 0 };
+            const spin_s = @as(f64, @floatFromInt(now_ns -| self.spin_start_ns)) / std.time.ns_per_s;
+            const angle: f32 = @floatCast(@mod(spin_s * spin_rate, std.math.tau));
+            return style.object(VoxelObject.itemModel(self.item_type), self.position + self.velocity * @as(Vec3d, @splat(dt)) + fall, VoxelObject.axisAngle(.{ 0, 1, 0 }, angle), size);
+        }
+    };
+
+    /// `item` leaving `position` at `velocity`. `spawn_ns` is on the `EntityRegistry.nowNs` clock.
+    pub fn init(io: std.Io, item: Item.Item, position: Vec3d, velocity: Vec3d, spawn_ns: u64) @This() {
+        var mover: Physics.Mover = .{ .bounding_box = Physics.Mover.boxFor(body_width, size) };
+        mover.step_height = 0;
+        return .{
+            .item = item,
+            .body = .{ .pos = position, .velocity = velocity, .mover = mover, .last_update = .now(io, .awake) },
+            .spin_start_ns = spawn_ns,
+        };
+    }
+
+    /// Moves the drop by body physics, slows it on the ground, then publishes how it looks.
+    pub fn update(ptr: *Entity.Implementation, ctx: Entity.UpdateContext) error{ Canceled, Unrecoverable, OutOfMemory }!void {
+        const zone = tracy.Zone.begin(.{ .src = @src(), .name = "updateItemDrop" });
+        defer zone.end();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var reader: World.Reader = .{ .world = ctx.world };
+        defer reader.clear(ctx.io);
+
+        const before = self.body.last_update;
+        self.body.update(ctx.io, ctx.allocator, &reader, rules) catch |err| return mapError(err);
+        const supported = self.body.velocity[1] <= 0 and
+            (self.body.mover.isSupported(ctx.io, ctx.allocator, self.body.pos, &reader) catch |err| return mapError(err));
+        if (supported) self.slide(@as(f64, @floatFromInt(before.durationTo(self.body.last_update).nanoseconds)) / std.time.ns_per_s);
+        const resting = supported and @reduce(.And, self.body.velocity == @as(Vec3d, @splat(0)));
+
+        ctx.registry.appearances.set(ctx.io, ctx.allocator, ctx.uuid, .{
+            .item_drop = .{
+                .item_type = self.item.item_type,
+                .position = self.body.pos,
+                .velocity = self.body.velocity,
+                .gravity = if (resting) 0 else self.body.gravity,
+                // Body time and `EntityRegistry.nowNs` share the awake clock.
+                .at_ns = @intCast(@max(self.body.last_update.toNanoseconds(), 0)),
+                .spin_start_ns = self.spin_start_ns,
+            },
+        }) catch std.log.warn("ItemDrop: out of memory publishing its appearance", .{});
+        ctx.reschedule(if (resting) resting_poll_ms else 0);
+    }
+
+    /// Ground friction over `dt_s` seconds. A slow drop stops, so it can rest.
+    fn slide(self: *@This(), dt_s: f64) void {
+        const velocity = &self.body.velocity;
+        velocity[1] = 0;
+        const kept = @max(0, 1 - ground_friction * @min(dt_s, Physics.Body.max_step_s));
+        velocity[0] *= kept;
+        velocity[2] *= kept;
+        if (@abs(velocity[0]) + @abs(velocity[2]) < rest_speed) velocity.* = @splat(0);
+    }
+
+    pub const unload = Entity.DestroyUnload(@This()).unload;
+
+    pub fn getInterface(_: *const @This()) Entity.Interface {
+        return .{ .unload = unload, .update = update };
     }
 };
 
@@ -749,7 +855,7 @@ test {
 
 test "Appearance.Paints has one field per model" {
     const fields = @typeInfo(Appearance.Paints).@"struct".field_names;
-    const models = @typeInfo(VoxelObject.Model).@"enum".field_names;
+    const models = @typeInfo(VoxelObject.EntityModel).@"enum".field_names;
     try std.testing.expectEqual(models.len, fields.len);
     inline for (models) |model| try std.testing.expect(@hasField(Appearance.Paints, model));
 }

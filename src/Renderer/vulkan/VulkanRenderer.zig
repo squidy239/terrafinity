@@ -236,7 +236,6 @@ fn createRenderTargets(self: *VulkanRenderer, anti_aliasing: Renderer.AntiAliasi
     const msaa_samples = core.sampleCountToFlags(sample_count);
 
     targets.color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true, .sampled = true }, .{ .color = true }, .{ .@"1" = true });
-terrafinity — zig build --zig-lib=/home…
     targets.depth = try core.createImageWithMemory(self.vk_ctx, extent, targets.depth_format, .{ .depth_stencil_attachment = true, .sampled = true }, targets.depthAspectMask(), .{ .@"1" = true });
     targets.depth_sampled_view = try self.vk_ctx.dev.createImageView(&core.imageViewCreateInfo(targets.depth.image, targets.depth_format, .{ .depth = true }), &self.vk_ctx.vkalloc);
 

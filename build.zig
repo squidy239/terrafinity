@@ -237,8 +237,7 @@ fn createDependencies(
         .enable_lz4 = true,
         .target = target,
         .optimize = switch (optimize) {
-            .debug, .safe => std.lang.Optimize.safe,
-            .fast => .fast,
+            .debug, .safe, .fast => std.lang.Optimize.fast,
             .small => .small,
         },
         .sanitize_thread = sanitize == .Full,

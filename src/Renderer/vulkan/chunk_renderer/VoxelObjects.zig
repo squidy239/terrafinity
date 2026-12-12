@@ -14,6 +14,7 @@ const Block = @import("../../../world/Block.zig").Block;
 const Gltf = @import("zgltf").Gltf;
 const zignal = @import("zignal");
 const VoxelObject = @import("../../VoxelObject.zig");
+const Item = @import("../../../entity/Item.zig");
 const Rigs = @import("Rigs.zig");
 const gltf_read = @import("gltf_read.zig");
 const core = @import("../core.zig");
@@ -27,6 +28,7 @@ const alignment = gpu.cull_buffer_alignment;
 const Aligned = []align(alignment.toByteUnits()) u32;
 const Vec3d = @Vector(3, f64);
 const Vec3f = @Vector(3, f32);
+const Vec2f = @Vector(2, f32);
 const frames_in_flight = VulkanContext.max_frames_in_flight;
 
 /// Voxels kept around a posed model: a crossing's first flipped voxel and the paint's second voxel lie up to one
@@ -49,6 +51,8 @@ const ModelInfo = struct {
     triangle_count: u32 = 0,
     first_material: u32 = 0,
     rig: Rigs.Rig = .{},
+    /// An item icon extruded one unit deep, which `modelStretch` squashes.
+    icon_slab: bool = false,
 };
 
 /// Every model's geometry, materials, and textures, gathered on the CPU for the one upload at load.
@@ -342,55 +346,251 @@ pub fn deinit(self: *VoxelObjects) void {
 /// The material number of a primitive without a material, which paints glTF's default white.
 const no_material = std.math.maxInt(usize);
 
-/// Reads, normalizes, and uploads every model. The default pack writes its built-in files when they are missing.
+/// The pack folders models load from.
+const PackDirs = struct {
+    models: utils.PackDir,
+    items: utils.PackDir,
+    blocks: utils.PackDir,
+
+    fn open(io: std.Io, allocator: std.mem.Allocator, selected_pack: []const u8) !PackDirs {
+        const models = try utils.openPackDir(io, allocator, selected_pack, "models");
+        errdefer closePackDir(io, allocator, models);
+        const items = try utils.openPackDir(io, allocator, selected_pack, "items");
+        errdefer closePackDir(io, allocator, items);
+        return .{ .models = models, .items = items, .blocks = try utils.openPackDir(io, allocator, selected_pack, "blocks") };
+    }
+
+    fn close(self: PackDirs, io: std.Io, allocator: std.mem.Allocator) void {
+        inline for (.{ self.models, self.items, self.blocks }) |pack| closePackDir(io, allocator, pack);
+    }
+
+    fn closePackDir(io: std.Io, allocator: std.mem.Allocator, pack: utils.PackDir) void {
+        allocator.free(pack.path);
+        pack.dir.close(io);
+    }
+};
+
+/// Reads, normalizes, and uploads every model. The default pack writes its built-in entity models when they are
+/// missing. An item without a `.glb` extrudes its icon.
 fn loadModels(self: *VoxelObjects, io: std.Io, single_time: *core.SingleTime, selected_pack: []const u8) !void {
-    const pack = try utils.openPackDir(io, self.allocator, selected_pack, "models");
-    defer self.allocator.free(pack.path);
-    defer pack.dir.close(io);
+    const packs: PackDirs = try .open(io, self.allocator, selected_pack);
+    defer packs.close(io, self.allocator);
 
     var data: ModelData = .{};
     defer data.deinit(self.allocator);
     for (std.enums.values(Model)) |model| {
-        if (pack.is_default) try writeDefaultModel(io, pack.dir, model);
-        // The parser reads the GLB header and chunks as u32 words.
-        const bytes = try pack.dir.readFileAllocOptions(io, model.fileName(), self.allocator, .unlimited, .@"4", null);
-        defer self.allocator.free(bytes);
-        var gltf: Gltf = .init(self.allocator);
-        defer gltf.deinit();
-        gltf_read.parseGlb(&gltf, bytes) catch |err| {
-            std.log.err("VoxelObjects: {s}{s} is not a valid GLB file: {any}", .{ pack.path, model.fileName(), err });
-            return err;
-        };
-        const file: gltf_read.File = .{ .io = io, .allocator = self.allocator, .pack_path = pack.path, .name = model.fileName(), .gltf = &gltf };
-        var material_numbers: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
-        defer material_numbers.deinit(self.allocator);
         const first_triangle: u32 = @intCast(data.triangles.items.len);
-        const rig = appendModel(file, &data, &self.rigs, &material_numbers) catch |err| {
-            std.log.err("VoxelObjects: {s}{s} cannot be loaded: {any}", .{ pack.path, model.fileName(), err });
-            return err;
-        };
+        const first_material: u32 = @intCast(data.materials.items.len);
+        const loaded = try self.appendAnyModel(io, packs, model, &data);
         const triangle_count = @as(u32, @intCast(data.triangles.items.len)) - first_triangle;
         if (triangle_count > gpu.voxel_max_model_triangles) {
-            std.log.err("VoxelObjects: {s}{s} has {d} triangles, past the {d} the voxelizer can paint", .{ pack.path, model.fileName(), triangle_count, gpu.voxel_max_model_triangles });
+            std.log.err("VoxelObjects: model {t} has {d} triangles, past the {d} the voxelizer can paint", .{ model, triangle_count, gpu.voxel_max_model_triangles });
             return error.TooManyTriangles;
         }
-        for (std.enums.values(VoxelObject.Clip)) |clip| {
-            if (rig.clips.get(clip) == null) std.log.info("VoxelObjects: {s}{s} has no {t} clip, so it holds its rest pose for it", .{ pack.path, model.fileName(), clip });
-        }
-        const first_material: u32 = @intCast(data.materials.items.len);
-        appendMaterials(file, material_numbers.keys(), &data) catch |err| {
-            std.log.err("VoxelObjects: {s}{s} has unusable materials: {any}", .{ pack.path, model.fileName(), err });
-            return err;
-        };
         self.models.set(model, .{
             .first_triangle = first_triangle,
             .triangle_count = triangle_count,
             .first_material = first_material,
-            .rig = rig,
+            .rig = loaded.rig,
+            .icon_slab = loaded.icon_slab,
         });
     }
     try self.uploadModels(single_time, &data);
 }
+
+const Loaded = struct { rig: Rigs.Rig, icon_slab: bool };
+
+/// Appends `model` from its `.glb`, or for an item without one, from its icon.
+fn appendAnyModel(self: *VoxelObjects, io: std.Io, packs: PackDirs, model: Model, data: *ModelData) !Loaded {
+    const name = VoxelObject.fileName(model);
+    if (VoxelObject.entityModel(model)) |entity_model| {
+        if (packs.models.is_default) try writeDefaultModel(io, packs.models.dir, entity_model);
+    }
+    // The parser reads the GLB header and chunks as u32 words.
+    const bytes = packs.models.dir.readFileAllocOptions(io, name, self.allocator, .unlimited, .@"4", null) catch |err| {
+        const item_type = VoxelObject.modelItem(model) orelse return err;
+        if (err != error.FileNotFound) return err;
+        return .{ .rig = try self.appendIconModel(io, packs, item_type, data), .icon_slab = true };
+    };
+    defer self.allocator.free(bytes);
+    return .{ .rig = try self.appendGlbModel(io, packs.models.path, name, bytes, data), .icon_slab = false };
+}
+
+fn appendGlbModel(self: *VoxelObjects, io: std.Io, pack_path: []const u8, name: []const u8, bytes: []align(4) const u8, data: *ModelData) !Rigs.Rig {
+    var gltf: Gltf = .init(self.allocator);
+    defer gltf.deinit();
+    gltf_read.parseGlb(&gltf, bytes) catch |err| {
+        std.log.err("VoxelObjects: {s}{s} is not a valid GLB file: {any}", .{ pack_path, name, err });
+        return err;
+    };
+    const file: gltf_read.File = .{ .io = io, .allocator = self.allocator, .pack_path = pack_path, .name = name, .gltf = &gltf };
+    var material_numbers: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+    defer material_numbers.deinit(self.allocator);
+    const rig = appendModel(file, data, &self.rigs, &material_numbers) catch |err| {
+        std.log.err("VoxelObjects: {s}{s} cannot be loaded: {any}", .{ pack_path, name, err });
+        return err;
+    };
+    for (std.enums.values(VoxelObject.Clip)) |clip| {
+        if (rig.clips.get(clip) == null) std.log.info("VoxelObjects: {s}{s} has no {t} clip, so it holds its rest pose for it", .{ pack_path, name, clip });
+    }
+    appendMaterials(file, material_numbers.keys(), data) catch |err| {
+        std.log.err("VoxelObjects: {s}{s} has unusable materials: {any}", .{ pack_path, name, err });
+        return err;
+    };
+    return rig;
+}
+
+/// Icons wider or taller than this many texels are scaled down by nearest texel before extruding. An icon only shows
+/// one texel per voxel anyway, and a photo-sized icon would cost millions of texels and triangles.
+const max_icon_texels = 32;
+
+/// Appends `item_type`'s icon (`items/<item>.png`, else `blocks/<item>.png`, else one magenta texel) extruded into a
+/// slab, with one textured material and a rig of one still bone.
+fn appendIconModel(self: *VoxelObjects, io: std.Io, packs: PackDirs, item_type: Item.ItemType, data: *ModelData) !Rigs.Rig {
+    var icon = loadIcon(io, self.allocator, packs, @tagName(item_type)) catch |err| icon: {
+        std.log.warn("VoxelObjects: item {t} has no usable icon, so it drops as a magenta square: {any}", .{ item_type, err });
+        break :icon try Icon.missing(self.allocator);
+    };
+    defer icon.deinit(self.allocator);
+
+    const texture: u32 = @intCast(data.textures.items.len);
+    try data.textures.append(self.allocator, .{ @intCast(data.texels.items.len), icon.width, icon.height, gpu.voxel_texture_clamp });
+    try data.texels.appendSlice(self.allocator, icon.texels);
+    try data.materials.append(self.allocator, .{ default_material_color, texture });
+
+    var rig = try self.rigs.appendStill(self.allocator);
+    const first_vertex = data.vertices.items.len;
+    const triangles_before = data.triangles.items.len;
+    try appendIconSlab(self.allocator, icon, data);
+    if (data.triangles.items.len == triangles_before) return error.EmptyModel;
+    try normalizeModel(&self.rigs, &rig, data.vertices.items[first_vertex..], data.skins.items[first_vertex..]);
+    return rig;
+}
+
+/// RGBA8 texels, rows top first.
+const Icon = struct {
+    width: u32,
+    height: u32,
+    texels: []u32,
+
+    fn missing(allocator: std.mem.Allocator) !Icon {
+        const texels = try allocator.alloc(u32, 1);
+        texels[0] = missing_texture_color;
+        return .{ .width = 1, .height = 1, .texels = texels };
+    }
+
+    fn deinit(self: Icon, allocator: std.mem.Allocator) void {
+        allocator.free(self.texels);
+    }
+
+    fn opaqueAt(self: Icon, x: i64, y: i64) bool {
+        if (x < 0 or y < 0 or x >= self.width or y >= self.height) return false;
+        return self.texels[@intCast(y * self.width + x)] >> 24 != 0;
+    }
+};
+
+/// The icon `<name>.png` from the items folder, else from the blocks folder, scaled down to `max_icon_texels`.
+fn loadIcon(io: std.Io, allocator: std.mem.Allocator, packs: PackDirs, name: []const u8) !Icon {
+    const file_name = try allocator.print("{s}.png", .{name});
+    defer allocator.free(file_name);
+    const bytes = packs.items.dir.readFileAlloc(io, file_name, allocator, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => try packs.blocks.dir.readFileAlloc(io, file_name, allocator, .unlimited),
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    var image = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, bytes);
+    defer image.deinit(allocator);
+    if (image.cols == 0 or image.rows == 0) return error.EmptyImage;
+
+    const step = std.math.divCeil(usize, @max(image.cols, image.rows), max_icon_texels) catch unreachable;
+    const width = std.math.divCeil(usize, image.cols, step) catch unreachable;
+    const height = std.math.divCeil(usize, image.rows, step) catch unreachable;
+    const texels = try allocator.alloc(u32, width * height);
+    // Each texel's bytes are R, G, B, A, which read as one little-endian u32 the shader unpacks the same way.
+    const source = std.mem.bytesAsSlice(u32, image.asBytes());
+    for (0..height) |y| {
+        for (texels[y * width ..][0..width], 0..) |*texel, x| texel.* = std.mem.littleToNative(u32, source[y * step * image.cols + x * step]);
+    }
+    return .{ .width = @intCast(width), .height = @intCast(height), .texels = texels };
+}
+
+/// Appends a closed slab over the icon's opaque texels, one texel per unit, as deep as the icon's larger side and
+/// centered on z = 0, so normalizing makes it one unit deep and `modelStretch` can squash it. Every texel has its own
+/// quads with all uvs at its center: the voxelizer clamps a sample to the triangle that painted its voxel, so a quad
+/// spanning several texels would smear them.
+fn appendIconSlab(allocator: std.mem.Allocator, icon: Icon, data: *ModelData) !void {
+    const slab: Slab = .{ .icon = icon, .half_depth = @as(f32, @floatFromInt(@max(icon.width, icon.height))) / 2 };
+    for (0..icon.height) |row| {
+        for (0..icon.width) |column| {
+            const x: i64 = @intCast(column);
+            const y: i64 = @intCast(row);
+            if (!icon.opaqueAt(x, y)) continue;
+            for (std.enums.values(Slab.Side)) |side| {
+                const neighbor = side.neighbor();
+                if (neighbor != null and icon.opaqueAt(x + neighbor.?[0], y + neighbor.?[1])) continue;
+                try slab.appendFace(allocator, data, .{ x, y }, side);
+            }
+        }
+    }
+}
+
+/// Writes the faces of an extruded icon.
+const Slab = struct {
+    icon: Icon,
+    half_depth: f32,
+
+    const Side = enum {
+        front,
+        back,
+        left,
+        right,
+        top,
+        bottom,
+
+        /// The texel offset a side face borders, or null for the faces that always show.
+        fn neighbor(self: Side) ?[2]i64 {
+            return switch (self) {
+                .front, .back => null,
+                .left => .{ -1, 0 },
+                .right => .{ 1, 0 },
+                .top => .{ 0, -1 },
+                .bottom => .{ 0, 1 },
+            };
+        }
+    };
+
+    /// One quad of `texel` (column, row) facing `side`, in texel coordinates with y down.
+    fn appendFace(self: Slab, allocator: std.mem.Allocator, data: *ModelData, texel: [2]i64, side: Side) !void {
+        const fx0: f32 = @floatFromInt(texel[0]);
+        const fy0: f32 = @floatFromInt(texel[1]);
+        const fx1 = fx0 + 1;
+        const fy1 = fy0 + 1;
+        const z = self.half_depth;
+        // Corners counterclockwise seen from outside.
+        const corners: [4]Vec3f = switch (side) {
+            .front => .{ .{ fx0, fy1, z }, .{ fx1, fy1, z }, .{ fx1, fy0, z }, .{ fx0, fy0, z } },
+            .back => .{ .{ fx0, fy1, -z }, .{ fx0, fy0, -z }, .{ fx1, fy0, -z }, .{ fx1, fy1, -z } },
+            .left => .{ .{ fx0, fy1, -z }, .{ fx0, fy1, z }, .{ fx0, fy0, z }, .{ fx0, fy0, -z } },
+            .right => .{ .{ fx1, fy1, z }, .{ fx1, fy1, -z }, .{ fx1, fy0, -z }, .{ fx1, fy0, z } },
+            .top => .{ .{ fx0, fy0, z }, .{ fx1, fy0, z }, .{ fx1, fy0, -z }, .{ fx0, fy0, -z } },
+            .bottom => .{ .{ fx0, fy1, -z }, .{ fx1, fy1, -z }, .{ fx1, fy1, z }, .{ fx0, fy1, z } },
+        };
+        const center: Vec2f = (Vec2f{ fx0, fy0 } + Vec2f{ 0.5, 0.5 }) / Vec2f{ @floatFromInt(self.icon.width), @floatFromInt(self.icon.height) };
+        const first: u32 = @intCast(data.vertices.items.len);
+        try data.vertices.ensureUnusedCapacity(allocator, 4);
+        try data.skins.ensureUnusedCapacity(allocator, 4);
+        try data.triangles.ensureUnusedCapacity(allocator, 2);
+        try data.uvs.ensureUnusedCapacity(allocator, 2);
+        for (corners) |corner| {
+            data.vertices.appendAssumeCapacity(.{ corner[0], -corner[1], corner[2], 0 });
+            data.skins.appendAssumeCapacity(.{ 0, 255 });
+        }
+        for ([2][3]u32{ .{ 0, 1, 2 }, .{ 0, 2, 3 } }) |triangle| {
+            data.triangles.appendAssumeCapacity(.{ first + triangle[0], first + triangle[1], first + triangle[2], 0 });
+            data.uvs.appendAssumeCapacity(@splat(center));
+        }
+    }
+};
 
 /// Appends one entry per material number, in order: the base color factor, and the base color texture when there is
 /// one, which it uses instead of the factor. An unreadable texture logs a warning and shows magenta, so a broken pack
@@ -453,15 +653,18 @@ fn appendImage(file: gltf_read.File, source: ?usize, texels: *std.ArrayList(u32)
     return .{ @intCast(image.cols), @intCast(image.rows) };
 }
 
-fn writeDefaultModel(io: std.Io, dir: std.Io.Dir, model: Model) !void {
-    if (dir.openFile(io, model.fileName(), .{})) |file| {
+fn writeDefaultModel(io: std.Io, dir: std.Io.Dir, model: VoxelObject.EntityModel) !void {
+    const name = switch (model) {
+        inline else => |built_in| @tagName(built_in) ++ ".glb",
+    };
+    if (dir.openFile(io, name, .{})) |file| {
         file.close(io);
         return;
     } else |err| if (err != error.FileNotFound) return err;
     const data = switch (model) {
         inline else => |built_in| @field(@import("models"), @tagName(built_in)),
     };
-    try dir.writeFile(io, .{ .data = data, .sub_path = model.fileName() });
+    try dir.writeFile(io, .{ .data = data, .sub_path = name });
 }
 
 /// Appends every triangle primitive of every mesh node with its corner uvs from its first texture coordinate set, and
@@ -479,11 +682,15 @@ fn appendModel(file: gltf_read.File, data: *ModelData, rigs: *Rigs, material_num
         for (file.gltf.data.meshes[mesh_index].primitives) |primitive| try appendPrimitive(file, primitive, .{ .mesh_bone = mesh_bone, .bone_count = rig.bone_count }, data, material_numbers);
     }
     if (data.triangles.items.len == triangles_before) return error.EmptyModel;
+    try normalizeModel(rigs, &rig, data.vertices.items[first_vertex..], data.skins.items[first_vertex..]);
+    try rigs.appendClips(file, &rig, skeleton.rig_nodes);
+    return rig;
+}
 
+/// Centers the model's rest pose on the origin and scales its largest extent to one unit, then fits its bone boxes.
+fn normalizeModel(rigs: *Rigs, rig: *Rigs.Rig, vertices: [][4]f32, skins: []const [2]u32) !void {
     var rest_bones: [Rigs.max_bones]Rigs.Mat4 = undefined;
-    const rest = rigs.restBones(rig, &rest_bones);
-    const vertices = data.vertices.items[first_vertex..];
-    const skins = data.skins.items[first_vertex..];
+    const rest = rigs.restBones(rig.*, &rest_bones);
     var low: Vec3f = @splat(std.math.floatMax(f32));
     var high: Vec3f = @splat(-std.math.floatMax(f32));
     for (vertices, skins) |vertex, skin| {
@@ -499,9 +706,7 @@ fn appendModel(file: gltf_read.File, data: *ModelData, rigs: *Rigs, material_num
         const normalized = (@as(Vec3f, vertex[0..3].*) - rig.center) * @as(Vec3f, @splat(rig.scale));
         vertex.* = .{ normalized[0], normalized[1], normalized[2], 0 };
     }
-    rigs.fitBoneBounds(rig, vertices, skins);
-    try rigs.appendClips(file, &rig, skeleton.rig_nodes);
-    return rig;
+    rigs.fitBoneBounds(rig.*, vertices, skins);
 }
 
 /// How a primitive's vertices follow the skeleton.
@@ -600,6 +805,17 @@ fn voxelSize(object: VoxelObject) f64 {
     return std.math.ldexp(@as(f64, 1), -@as(i32, object.voxel_shift));
 }
 
+/// The depth of an icon slab in voxels. A slab one voxel deep, or less, can miss every voxel center, and it
+/// needs two layers for the front and back each to show their own texel.
+const icon_slab_voxels: f64 = 1.5;
+
+/// The scale of each model axis before the rotation, on top of `size`. An icon slab is one model unit deep, so it
+/// squashes to one voxel and always voxelizes as a flat grid of voxels.
+fn modelStretch(info: ModelInfo, object: VoxelObject) Vec3f {
+    if (!info.icon_slab) return @splat(1);
+    return .{ 1, 1, @floatCast(icon_slab_voxels * voxelSize(object) / object.size) };
+}
+
 /// The bricks covering the posed model's `bounds` plus `brick_margin`. Snapped, voxel corners lie on the block grid
 /// subdivided by 1 / voxel, which `faceUv` needs. Unsnapped, they move with the object. Null when the object needs
 /// more than `max_bricks` bricks or its bounds are not finite.
@@ -657,7 +873,9 @@ pub fn cull(self: *VoxelObjects, scene: *gpu.MeshletScene, posed: []const VoxelO
         const rig = self.models.get(object.model).rig;
         var bones: [Rigs.max_bones]Rigs.Mat4 = undefined;
         const object_bones = self.rigs.pose(rig, object.playbacks, &bones);
-        const placement = place(self.rigs.bounds(rig, object_bones), object, need.bricks) orelse {
+        const bounds = self.rigs.bounds(rig, object_bones);
+        const stretch = modelStretch(self.models.get(object.model), object);
+        const placement = place(.{ bounds[0] * stretch, bounds[1] * stretch }, object, need.bricks) orelse {
             self.warnSkip(object);
             continue;
         };
@@ -905,9 +1123,9 @@ const ParamsPlacement = struct {
 
 fn objectParams(object: VoxelObject, placement: Placement, at: ParamsPlacement) gpu.VoxelParams {
     const voxel = voxelSize(object);
-    // Grid coordinates are (world - origin) / voxel, with world = rotation * model * size + position.
+    // Grid coordinates are (world - origin) / voxel, with world = rotation * (model * stretch) * size + position.
     const offset = (object.position - placement.origin) / @as(Vec3d, @splat(voxel));
-    const model_to_grid: Vec3f = @splat(@floatCast(@as(f64, object.size) / voxel));
+    const model_to_grid = modelStretch(at.info, object) * @as(Vec3f, @splat(@floatCast(@as(f64, object.size) / voxel)));
     var params: gpu.VoxelParams = .{
         .model_to_grid = undefined,
         .first_triangle = at.info.first_triangle,

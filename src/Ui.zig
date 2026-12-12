@@ -295,7 +295,7 @@ fn drawFrame(self: *Ui, io: std.Io, gpa: std.mem.Allocator, frame_time: std.Io.T
                 defer column.deinit();
                 self.gridPanel(.hotbar, null);
             },
-            .inventory => |*held| self.inventoryMenu(held),
+            .inventory => |*held| self.inventoryMenu(io, held),
             .esc => self.escMenu(),
             .main => self.mainPage(io, gpa) catch |err| showWorldError(frame_time, err),
             .settings => |*settings| self.settingsMenu(io, gpa, settings) catch |err| std.log.err("settingsMenu failed: {}", .{err}),
@@ -1128,7 +1128,7 @@ fn drawEntitySettings(options: *Game.Options) void {
     });
     settingsToggles(style, settings_root_id, "entities.", .{.{ "Snap Voxels To World Grid", "snap_to_grid" }});
     // One section per model, so a new model gets its paint settings without UI changes.
-    inline for (comptime std.enums.values(VoxelObject.Model)) |model| {
+    inline for (comptime std.enums.values(VoxelObject.EntityModel)) |model| {
         const id = settingsId("entities." ++ @tagName(model));
         settingsSubheading(comptime itemName(@tagName(model)), id);
         const paint = &@field(style.paints, @tagName(model));
@@ -1406,18 +1406,28 @@ fn bottomColumn() *dvui.BoxWidget {
 }
 
 /// The main grid above the hotbar, over a dimmed game view. Clicking moves a stack
-/// between grids (`Item.moveStack`). `held` names a slot, so closing loses nothing.
-fn inventoryMenu(self: *Ui, held: *?GridSlot) void {
+/// between grids (`Item.moveStack`). `held` names a slot, so closing loses nothing. A stack dragged out of the grids,
+/// or carried and clicked outside them, drops into the world.
+fn inventoryMenu(self: *Ui, io: std.Io, held: *?GridSlot) void {
+    var picking: Picking = .{ .held = held, .area = undefined };
     {
         const backdrop = dvui.overlay(@src(), .{ .expand = .both, .background = true, .color_fill = solid(0, 0, 0, 120) });
         defer backdrop.deinit();
-        const column = bottomColumn();
-        defer column.deinit();
-        self.gridPanel(.main, held);
-        _ = dvui.spacer(@src(), .{ .min_size_content = .height(hotbar_gap) });
-        self.gridPanel(.hotbar, held);
+        {
+            const column = bottomColumn();
+            defer column.deinit();
+            picking.area = column.data().borderRectScale().r;
+            self.gridPanel(.main, &picking);
+            _ = dvui.spacer(@src(), .{ .min_size_content = .height(hotbar_gap) });
+            self.gridPanel(.hotbar, &picking);
+        }
+        // Slots take their own clicks first, so this sees only clicks between or outside the grids.
+        if (held.*) |slot| if (dvui.clickedEx(backdrop.data(), .{})) |event| {
+            if (event == .mouse and !picking.area.contains(event.mouse.p)) picking.dropped = slot;
+        };
     }
-    if (held.*) |slot| self.cursorIcon(self.gridSlot(slot).*.?);
+    if (picking.dropped) |slot| self.dropStack(io, held, slot);
+    if (held.* orelse picking.dragging) |slot| self.cursorIcon(self.gridSlot(slot).*.?);
 }
 
 const GridSlot = struct {
@@ -1425,8 +1435,60 @@ const GridSlot = struct {
     slot: Item.Inventory.Slot,
 };
 
-/// Draws one grid. With `held`, slots take clicks. Without it, the grid only shows the items.
-fn gridPanel(self: *Ui, grid: EntityTypes.Player.Grid, held: ?*?GridSlot) void {
+/// The inventory page's pointer state while it draws one frame.
+const Picking = struct {
+    /// The slot whose stack the cursor carries.
+    held: *?GridSlot,
+    /// The grids' area. A stack released or clicked outside it drops.
+    area: dvui.Rect.Physical,
+    /// The slot pressed and dragged off, whose stack draws at the cursor.
+    dragging: ?GridSlot = null,
+    /// The slot whose stack drops this frame.
+    dropped: ?GridSlot = null,
+};
+
+/// How a pointer press on a slot ended: released on the slot, or elsewhere at a point.
+const SlotRelease = union(enum) { here, away: dvui.Point.Physical };
+
+/// Captures the pointer on a press over the slot and reports the release that ends it, like `dvui.clicked` but
+/// also reporting a release away from the slot.
+fn slotRelease(wd: *const dvui.WidgetData) ?SlotRelease {
+    const rect = wd.borderRectScale().r;
+    var release: ?SlotRelease = null;
+    for (dvui.events()) |*e| {
+        if (!dvui.eventMatch(e, .{ .id = wd.id, .r = rect })) continue;
+        const mouse = switch (e.evt) {
+            .mouse => |mouse| mouse,
+            else => continue,
+        };
+        if (!mouse.button.pointer()) continue;
+        switch (mouse.action) {
+            .press => {
+                e.handle(@src(), wd);
+                dvui.captureMouse(wd, e.num);
+            },
+            .release => if (dvui.captured(wd.id)) {
+                e.handle(@src(), wd);
+                dvui.captureMouse(null, e.num);
+                release = if (rect.contains(mouse.p)) .here else .{ .away = mouse.p };
+            },
+            else => {},
+        }
+    }
+    return release;
+}
+
+/// Drops the whole stack in `slot` into the world. A carried stack leaves the cursor.
+fn dropStack(self: *Ui, io: std.Io, held: *?GridSlot, slot: GridSlot) void {
+    if (std.meta.eql(held.*, slot)) held.* = null;
+    const stack = self.gridSlot(slot);
+    const item = stack.* orelse return;
+    self.game.dropItem(io, item) catch |err| return std.log.err("inventory: dropping {t} failed: {any}", .{ item.item_type, err });
+    stack.* = null;
+}
+
+/// Draws one grid. With `picking`, slots take clicks and drags. Without it, the grid only shows the items.
+fn gridPanel(self: *Ui, grid: EntityTypes.Player.Grid, picking: ?*Picking) void {
     const player = self.game.player();
     const inventory = player.inventories.getPtr(grid);
     const panel = dvui.box(@src(), .{}, .{
@@ -1448,15 +1510,24 @@ fn gridPanel(self: *Ui, grid: EntityTypes.Player.Grid, held: ?*?GridSlot) void {
             const selected = grid == .hotbar and std.meta.eql(here.slot, player.selected);
             const slot = itemSlot(col, selected);
             defer slot.deinit();
-            if (held) |pick| {
-                if (dvui.clicked(slot.data(), .{})) self.clickSlot(pick, here);
-                // The held item follows the cursor instead of drawing in its slot.
-                if (std.meta.eql(pick.*, here)) continue;
+            if (picking) |pick| {
+                if (slotRelease(slot.data())) |release| switch (release) {
+                    .here => self.clickSlot(pick.held, here),
+                    // Only a drag of an uncarried stack drops here. A carried stack drops by a click outside.
+                    .away => |point| if (pick.held.* == null and !pick.area.contains(point)) {
+                        pick.dropped = here;
+                    },
+                };
+                const dragged = pick.held.* == null and dvui.captured(slot.data().id) and
+                    !slot.data().borderRectScale().r.contains(dvui.currentWindow().mouse_pt);
+                if (dragged and self.gridSlot(here).* != null) pick.dragging = here;
+                // The held or dragged item follows the cursor instead of drawing in its slot.
+                if (std.meta.eql(pick.held.*, here) or std.meta.eql(pick.dragging, here)) continue;
             }
             const item = self.gridSlot(here).* orelse continue;
             self.itemIcon(item);
             // Like Minecraft, names only appear on the open page while the cursor is empty.
-            if (held) |pick| if (pick.* == null) itemTooltip(slot.data(), item.item_type);
+            if (picking) |pick| if (pick.held.* == null and pick.dragging == null) itemTooltip(slot.data(), item.item_type);
         }
     }
 }

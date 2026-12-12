@@ -684,6 +684,7 @@ fn handleButtonActions(self: *Game, io: std.Io, actions: *const Key.ActionSet, o
         std.log.err("error spawning explosive: {any}", .{err});
     if (actions.contains(.spawn_voxel_test)) self.spawnVoxelCube(io) catch |err|
         std.log.err("error spawning voxel cube: {any}", .{err});
+    if (actions.contains(.drop_item)) self.dropSelectedItem(io);
     const item = avatar.selectedItem() orelse return;
     if (actions.intersectWith(Item.use_actions).count() == 0) return;
     if (self.item_use_is_running.swap(true, .acq_rel)) return;
@@ -717,6 +718,27 @@ fn spawnExplosive(self: *@This(), io: std.Io) !void {
 fn spawnVoxelCube(self: *@This(), io: std.Io) !void {
     const cube: EntityTypes.VoxelCube = .init(io, self.player().body.pos, self.snapshotOptions(io).voxel_cube_scale, EntityRegistry.nowNs(io));
     const entity = try self.entity_registry.spawn(io, self.allocator, &self.world, cube, .{ .initial_delay_ms = 0 });
+    entity.release();
+}
+
+/// Drops one of the held items. A failed spawn puts it back.
+fn dropSelectedItem(self: *@This(), io: std.Io) void {
+    const avatar = self.player();
+    const slot = avatar.inventories.getPtr(.hotbar).at(avatar.selected);
+    const item = Item.takeOne(slot) orelse return;
+    self.dropItem(io, item) catch |err| {
+        std.log.err("error dropping {t}: {any}", .{ item.item_type, err });
+        var returned: ?Item.Item = item;
+        Item.moveStack(&returned, slot);
+    };
+}
+
+/// Throws `item` from the player's eye along the camera's look, as an item entity.
+pub fn dropItem(self: *@This(), io: std.Io, item: Item.Item) !void {
+    const avatar = self.player();
+    const throw: Vec3d = @as(Vec3d, @floatCast(self.cameraFront())) * @as(Vec3d, @splat(EntityTypes.ItemDrop.throw_speed));
+    const drop: EntityTypes.ItemDrop = .init(io, item, avatar.eye(), avatar.body.velocity + throw, EntityRegistry.nowNs(io));
+    const entity = try self.entity_registry.spawn(io, self.allocator, &self.world, drop, .{ .initial_delay_ms = 0 });
     entity.release();
 }
 
