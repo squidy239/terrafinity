@@ -112,15 +112,18 @@ pub const Item = struct {
     pub fn use(self: Item, editor: *World.Editor, ctx: UseContext) !void {
         switch (self.item_type) {
             .PlaceRod => {
-                const rod: Cone(f32) = .init(@floatCast(ctx.eye), ctx.looking, rod_length, rod_radius, rod_radius);
-                if (ctx.actions.contains(.use_item_primary)) try editor.placeSamplerShape(.air, rod, World.standard_level);
-                if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, World.standard_level);
+                // Tool sizes count cells of the standard level; only the positions convert from blocks.
+                const level = editor.world.standardLevel();
+                const rod: Cone(f32) = .init(@floatCast(World.cellSpace(level, ctx.eye)), ctx.looking, rod_length, rod_radius, rod_radius);
+                if (ctx.actions.contains(.use_item_primary)) try editor.placeSamplerShape(.air, rod, level);
+                if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, level);
             },
             .PlaceSphere => {
                 // Primary and secondary are the mouse use buttons. Tertiary gives the same use a key.
                 if (ctx.actions.intersectWith(use_actions).count() > 0) {
-                    const sphere: Sphere(f32) = .init(@floatCast(ctx.player_pos), @floatFromInt(ctx.sphere_size));
-                    try editor.placeSamplerShape(ctx.sphere_block, sphere, World.standard_level);
+                    const level = editor.world.standardLevel();
+                    const sphere: Sphere(f32) = .init(@floatCast(World.cellSpace(level, ctx.player_pos)), @floatFromInt(ctx.sphere_size));
+                    try editor.placeSamplerShape(ctx.sphere_block, sphere, level);
                 }
             },
             else => {},

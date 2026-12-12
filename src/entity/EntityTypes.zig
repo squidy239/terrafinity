@@ -399,7 +399,8 @@ pub const Explosive = struct {
         std.debug.assert(len_sq == 0 or std.math.approxEqAbs(f32, len_sq, 1, 1e-5));
 
         var editor = World.Editor{ .world = ctx.world, .temp_allocator = ctx.allocator };
-        try editor.placeSamplerShape(.air, Sphere(f32).init(@floatCast(self.pos), blast_radius), World.standard_level);
+        const level = ctx.world.standardLevel();
+        try editor.placeSamplerShape(.air, Sphere(f32).init(@floatCast(World.cellSpace(level, self.pos)), blast_radius), level);
 
         // The drain supplies the watermark, because sampling the wall here would drift under late firing.
         // A watermark sampled before the spawn saturates to a zero step.
@@ -409,7 +410,7 @@ pub const Explosive = struct {
         const move = self.dir * @as(Vec3f, @splat(travel_speed * dt));
         self.pos += @as(Vec3d, @floatCast(move));
 
-        try editor.placeSamplerShape(.grass, Sphere(f32).init(@floatCast(self.pos), blast_radius), World.standard_level);
+        try editor.placeSamplerShape(.grass, Sphere(f32).init(@floatCast(World.cellSpace(level, self.pos)), blast_radius), level);
         editor.flush(ctx.io, ctx.allocator) catch |err| return mapError(err);
         ctx.reschedule(0);
     }

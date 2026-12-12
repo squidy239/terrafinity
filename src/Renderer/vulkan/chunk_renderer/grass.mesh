@@ -63,6 +63,8 @@ struct BladeCell {
     vec3 tip_color;
     // The cell's world block, whose center the blade positions count from.
     ivec2 world_block;
+    // The cell's center past that block's center, nonzero only for cells finer than a block.
+    vec2 block_offset;
     // The face the blades grow out of (meshlet.GrassEntry.direction).
     uint direction;
     // The height, relative to the block center, below which the fluid outside the face covers a cube.
@@ -117,7 +119,7 @@ Blade makeBlade(BladeCell cell, uint blade_index) {
     blade.color = cell.tip_color * (0.85 + 0.3 * hashUnit(hashWord(h ^ 0x68E31DA4u)));
     // Near blades read the wind at their roots, so neighbors lean apart as a gust crosses them. Wind along a blade's own
     // axis cannot bend it, so a side blade leans only across its face.
-    vec2 root_offset = cell.lean_per_blade ? blade.root.xz + 0.5 * cell.voxel : vec2(0.0);
+    vec2 root_offset = cell.block_offset + (cell.lean_per_blade ? blade.root.xz + 0.5 * cell.voxel : vec2(0.0));
     vec2 lean = cell.sways ? sampleWind(cell.world_block, root_offset) : vec2(0.0);
     // Gravity sags a side blade's tip by side_droop of its length. Along a top blade's own axis, gravity does nothing.
     float blade_length = float(blade.segments) * cell.voxel;
@@ -188,8 +190,12 @@ void main() {
     // blocks are `scale` (a power of two, at least 1) blocks wide, so their centers stay whole too.
     float scale = instance.origin_scale.w;
     vec3 block_whole = instanceWholeOffset(instance, view) + vec3(cell) * scale;
-    ivec2 world_block = pc.globals.water.eye_block + ivec2(block_whole.xz);
-    uint seed = hashWord(cellKey(world_block) ^ cell.y * 0xCB1AB31Fu ^ direction * 0x27D4EB2Fu);
+    vec2 whole_block = floor(block_whole.xz);
+    ivec2 world_block = pc.globals.water.eye_block + ivec2(whole_block);
+    // Cells finer than a block each hash on their own: the key counts cells, not blocks.
+    float cells_per_block = max(1.0 / scale, 1.0);
+    ivec2 world_cell = pc.globals.water.eye_block * int(cells_per_block) + ivec2(floor(block_whole.xz * cells_per_block));
+    uint seed = hashWord(cellKey(world_cell) ^ cell.y * 0xCB1AB31Fu ^ direction * 0x27D4EB2Fu);
     int shift = grassShift(lod);
     uint group_blades = grassGroupBlades(shift);
     uint parts = grassBladeParts(shift);
@@ -205,6 +211,7 @@ void main() {
     blade_cell.height = grassHeight(material);
     blade_cell.tip_color = vec3(material.grass_color[0], material.grass_color[1], material.grass_color[2]);
     blade_cell.world_block = world_block;
+    blade_cell.block_offset = block_whole.xz - whole_block;
     blade_cell.direction = direction;
     // The fluid fills the block outside the face from that block's bottom: one block up for a top face.
     float outside_bottom = direction == grass_top_direction ? blade_cell.half_block : -blade_cell.half_block;

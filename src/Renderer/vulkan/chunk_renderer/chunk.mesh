@@ -107,7 +107,8 @@ void main() {
         gl_MeshVerticesEXT[vertex].gl_Position = view.projview * vec4(position, 1.0);
     }
 
-    uint scale_shift = scaleShift(scale);
+    // Fine terrain cells show the block-sized texture; only voxelized objects repeat it per voxel.
+    uint scale_shift = (instance.flags & instance_dynamic) != 0u ? scaleShift(scale) : 0u;
     uint debug_hash = (pc.globals.debug_flags & debug_meshlet_colors) != 0u ? meshletDebugHash(payload.instance, payload.meshlets[gl_WorkGroupID.x]) : 0u;
     // Both triangles of a face share its palette lookup.
     for (uint face_index = gl_LocalInvocationIndex; face_index < face_count; face_index += gl_WorkGroupSize.x) {

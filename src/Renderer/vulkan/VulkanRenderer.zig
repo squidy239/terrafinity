@@ -308,7 +308,9 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     const projview = core.computeViewProjection(view_front, aspect, fov);
 
     // No-op when unchanged. Must run before any command buffer records.
-    try self.shadow.recreate(options.shadow);
+    var shadow_config = options.shadow;
+    shadow_config.lowest_shadow_level = @min(shadow_config.lowest_shadow_level, scene.standard_level);
+    try self.shadow.recreate(shadow_config);
 
     // Off-screen objects take no voxelize work, pool space, or scene slots: `prepareVoxelObjects`
     // culls first. `beginFrame` waited on this slot, so its voxel demand readback is complete.

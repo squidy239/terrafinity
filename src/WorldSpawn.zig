@@ -37,6 +37,8 @@ pub const Search = struct {
 const scan_above: f64 = 512;
 const scan_below: f64 = 1024;
 const max_nudges: u32 = 8;
+/// Open water within this many blocks above the ground rejects a spawn.
+const wet_depth: f64 = 4;
 const rounds: u32 = 64;
 // Attempt budgets double as search reach (rings advance per sample):
 // phase 1 roams far for the canonical pick, phase 2 stays near home.
@@ -106,33 +108,37 @@ fn resolveColumn(search: Search, x: f64, z: f64, y_hint: f64) !Resolution {
     const height: f64 = @floatCast(search.player_height);
     const half_height = height / 2;
     // The clamp keeps the float-to-int cast defined for a config that names a negative height.
-    const required_air: u32 = @intFromFloat(@ceil(@max(search.player_height, 1.0)));
+    const level = search.world.standardLevel();
+    const cell_size = World.cellSize(level);
+    const required_air: u64 = @intFromFloat(@ceil(@max(search.player_height, 1.0) / cell_size));
+    const wet_window: u64 = @intFromFloat(@ceil(wet_depth / cell_size));
     const mover = Physics.Mover{ .bounding_box = Physics.Mover.boxFor(@floatCast(search.player_width), height) };
     var reader = World.Reader{ .world = search.world };
     defer reader.clear(io);
-    const bx: i64 = @intFromFloat(@round(x));
-    const bz: i64 = @intFromFloat(@round(z));
+    const column = World.cellAt(level, .{ x, y_hint, z });
     // Erosion shifts analytic estimates by hundreds of blocks, so scan a wide window.
-    var y: i64 = @intFromFloat(@floor(y_hint + scan_above));
-    const bottom: i64 = @intFromFloat(@floor(y_hint - scan_below));
-    var air_run: u32 = 0;
-    var air_wet: u32 = 0;
+    var y = World.cellAt(level, .{ x, y_hint + scan_above, z })[1];
+    const bottom = World.cellAt(level, .{ x, y_hint - scan_below, z })[1];
+    var air_run: u64 = 0;
+    // Cells since the last liquid cell of the air run.
+    var since_liquid: u64 = std.math.maxInt(u64);
     var saw_liquid = false;
     while (y >= bottom) : (y -= 1) {
-        const block = try reader.getBlock(io, search.allocator, .{ bx, y, bz }, World.standard_level);
+        const block = try reader.getBlock(io, search.allocator, .{ column[0], y, column[2] }, level);
         // Only buoyant fluids read as open water. A leaf canopy must not reject a spawn.
         const liquid = if (block.fluidProperties()) |props| props.buoyancy > 0 else false;
         if (liquid) saw_liquid = true;
         if (!block.isSolid()) {
             air_run += 1;
-            // A liquid among the four cells above the ground marks open water, not a landing.
-            air_wet = (air_wet << 1 | @intFromBool(liquid)) & 0xf;
+            since_liquid = if (liquid) 0 else since_liquid +| 1;
             continue;
         }
         if (air_run >= required_air) {
-            if (air_wet != 0) return .ocean;
+            // A liquid within `wet_depth` above the ground marks open water, not a landing.
+            if (since_liquid < wet_window) return .ocean;
             // The box overlaps neighbor columns, so nudge up on slopes instead of rejecting the spot.
-            var feet = Vec3d{ x, @as(f64, @floatFromInt(y)) + 0.5 + half_height + 0.01, z };
+            const ground_top = World.cellCenter(level, .{ 0, y, 0 })[1] + 0.5 * cell_size;
+            var feet = Vec3d{ x, ground_top + half_height + 0.01, z };
             for (0..max_nudges + 1) |_| {
                 if (!try mover.collides(io, search.allocator, feet, &reader)) break;
                 feet[1] += 1.0;
@@ -140,7 +146,7 @@ fn resolveColumn(search: Search, x: f64, z: f64, y_hint: f64) !Resolution {
             return .{ .ok = feet };
         }
         air_run = 0;
-        air_wet = 0;
+        since_liquid = std.math.maxInt(u64);
     }
     return if (saw_liquid) .ocean else .no_ground;
 }

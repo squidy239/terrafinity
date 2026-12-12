@@ -40,6 +40,8 @@ const sides = [_]World.BlockPos{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 0, 1 }, .{ 0
 /// The chunks touching a chunk, so seeding can tell whether a uniform chunk's face is free to move.
 const touching = [_]@Vector(3, i32){ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 }, .{ 0, 1, 0 }, .{ 0, -1, 0 } };
 
+/// The level whose chunks simulate (`World.WorldConfig.standard_level`); chunks of other levels never move fluid.
+level: i32 = 0,
 active_mutex: std.Io.Mutex = .init,
 /// Chunks a load or edit marked, seeded by the next update.
 marked: std.AutoArrayHashMapUnmanaged(World.ChunkPos, void) = .empty,
@@ -61,7 +63,7 @@ pub fn deinit(self: *FluidSim, gpa: std.mem.Allocator) void {
 /// Marks one chunk for seeding: the next update adds its fluid blocks that can move to the frontier. Any thread;
 /// chunk loads and the edit callback call it.
 pub fn markChunk(self: *FluidSim, io: std.Io, gpa: std.mem.Allocator, chunk_pos: World.ChunkPos) !void {
-    if (chunk_pos.level != World.standard_level) return;
+    if (chunk_pos.level != self.level) return;
     self.active_mutex.lockUncancelable(io);
     defer self.active_mutex.unlock(io);
     try self.marked.put(gpa, chunk_pos, {});
@@ -121,9 +123,10 @@ const BlockSet = struct {
         return self.chunks.count();
     }
 
+    /// Adds one block of the level-0 chunks the tests simulate in.
     fn add(self: *BlockSet, gpa: std.mem.Allocator, pos: World.BlockPos) !void {
         const local: @Vector(3, usize) = @intCast(@mod(pos, @as(World.BlockPos, @splat(World.ChunkSize))));
-        const bits = try self.chunkBits(gpa, .fromLocalBlockPos(pos, World.standard_level));
+        const bits = try self.chunkBits(gpa, .fromLocalBlockPos(pos, 0));
         bits[local[0]][local[1]] |= @as(u32, 1) << @intCast(local[2]);
     }
 
@@ -304,14 +307,14 @@ const Snapshot = struct {
     }
 
     pub fn get(self: *Snapshot, pos: World.BlockPos) ?Block {
-        const copy = self.chunk(.fromLocalBlockPos(pos, World.standard_level)) orelse return null;
+        const copy = self.chunk(.fromLocalBlockPos(pos, self.view.settings.standard_level)) orelse return null;
         return cell(copy.grid, pos).*;
     }
 
     /// Writes `block` at `pos`, which `get` read as a block, so its chunk is already copied, and records the block as
     /// changed for the flush and the next frontier.
     pub fn write(self: *Snapshot, pos: World.BlockPos, block: Block) !void {
-        const grid = (self.chunk(.fromLocalBlockPos(pos, World.standard_level)) orelse unreachable).grid;
+        const grid = (self.chunk(.fromLocalBlockPos(pos, self.view.settings.standard_level)) orelse unreachable).grid;
         const local: @Vector(3, usize) = @intCast(@mod(pos, @as(World.BlockPos, @splat(World.ChunkSize))));
         grid.blocks[local[0]][local[1]][local[2]] = block;
         const bits = grid.written orelse created: {
@@ -389,7 +392,7 @@ const wall: Block.Tag = @backingInt(Block.stone);
 
 /// The z row starting at `pos`, or walls where the snapshot has no chunk.
 fn rowAt(blocks: *Snapshot, pos: World.BlockPos) Row {
-    const copy = blocks.chunk(.fromLocalBlockPos(pos, World.standard_level)) orelse return @splat(wall);
+    const copy = blocks.chunk(.fromLocalBlockPos(pos, blocks.view.settings.standard_level)) orelse return @splat(wall);
     const local: @Vector(3, usize) = @intCast(@mod(pos, @as(World.BlockPos, @splat(World.ChunkSize))));
     return @bitCast(copy.grid.blocks[local[0]][local[1]]);
 }
@@ -492,7 +495,7 @@ pub fn update(self: *FluidSim, io: std.Io, gpa: std.mem.Allocator, world: *World
             var mask = column;
             while (mask != 0) : (mask &= mask - 1) {
                 const z: usize = @ctz(mask);
-                try editor.placeBlock(copy.grid.blocks[x][y][z], origin + World.BlockPos{ @intCast(x), @intCast(y), @intCast(z) }, World.standard_level);
+                try editor.placeBlock(copy.grid.blocks[x][y][z], origin + World.BlockPos{ @intCast(x), @intCast(y), @intCast(z) }, view.settings.standard_level);
             }
         };
     }
@@ -832,7 +835,7 @@ test "an update takes marked and frontier chunks, leaving the rest for the next"
     // Only finest-level chunks simulate.
     try sim.markChunk(io, gpa, .{ .level = 1, .position = @splat(0) });
     try std.testing.expectEqual(0, sim.queuedChunks(io));
-    try sim.markChunk(io, gpa, .{ .level = World.standard_level, .position = @splat(0) });
+    try sim.markChunk(io, gpa, .{ .level = sim.level, .position = @splat(0) });
     try std.testing.expectEqual(1, sim.marked.count());
     try sim.takeWork(io, gpa, &scan, &active);
     try std.testing.expectEqual(1, scan.items.len);

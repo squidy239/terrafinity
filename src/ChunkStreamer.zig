@@ -67,6 +67,8 @@ fn horizontal(v: @Vector(2, u32)) @Vector(3, u32) {
 }
 
 pub const Settings = struct {
+    /// The level of the world's cells (`World.WorldConfig.standard_level`). Levels below it are detail levels.
+    standard_level: i32,
     lowest_level: i32,
     highest_level: i32,
     render_distance: @Vector(2, u32),
@@ -79,9 +81,9 @@ pub const Settings = struct {
         return .{ .center = center, .outer = horizontal(distance), .hole = horizontal(hole) };
     }
 
-    /// Stops each generation ring short of the child ring it feeds by the overlap. Detail levels never mark coverage, so the refinement floor stays at 0.
+    /// Stops each generation ring short of the child ring it feeds by the overlap. Detail levels never mark coverage, so the refinement floor stays at the standard level.
     fn holeRadius(settings: Settings, level: i32) @Vector(2, u32) {
-        if (level <= settings.lowest_level or (settings.lowest_level < 0 and level == 0)) return @splat(0);
+        if (level <= settings.lowest_level or (settings.lowest_level < settings.standard_level and level == settings.standard_level)) return @splat(0);
         const half: @Vector(2, i32) = @intCast(settings.render_distance / @as(@Vector(2, u32), @splat(World.scale_factor)));
         return @intCast(@max(half - @as(@Vector(2, i32), @splat(settings.lod_overlap)), @as(@Vector(2, i32), @splat(0))));
     }
@@ -402,7 +404,7 @@ fn setCoverage(streamer: *ChunkStreamer, pos: World.ChunkPos, covered: bool) voi
     const clipmap = &streamer.current.?.clipmap;
     var child = pos;
     // Detail levels never mark coverage.
-    while (child.level >= 0 and child.level < clipmap.highestLevel()) {
+    while (child.level >= streamer.current.?.settings.standard_level and child.level < clipmap.highestLevel()) {
         const parent = child.parent();
         const state = clipmap.get(parent).?;
         const bit = ChunkClipmap.childBit(child);
@@ -530,8 +532,8 @@ fn unloadLingering(streamer: *ChunkStreamer, io: std.Io, host: anytype) !void {
 /// An ancestor counts only when the player is far enough that no refinement is pending.
 fn canUnload(streamer: *ChunkStreamer, pos: World.ChunkPos, state: ChunkClipmap.State) bool {
     // Detail levels never mark coverage, so they unload as soon as they leave the keep set.
-    if (pos.level < 0) return true;
     const current = &streamer.current.?;
+    if (pos.level < current.settings.standard_level) return true;
     const clipmap = &current.clipmap;
     var ancestor = pos;
     while (ancestor.level < clipmap.highestLevel()) {
@@ -628,6 +630,7 @@ const FakeHost = struct {
 fn fuzzSettings(smith: *std.testing.Smith) Settings {
     const lowest = smith.valueRangeAtMost(i32, -1, 1);
     return .{
+        .standard_level = 0,
         .lowest_level = lowest,
         .highest_level = lowest + smith.valueRangeAtMost(i32, 0, 3),
         .render_distance = .{ smith.valueRangeAtMost(u32, 1, 4), smith.valueRangeAtMost(u32, 1, 3) },

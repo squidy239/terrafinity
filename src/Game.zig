@@ -164,10 +164,13 @@ pub const Options = struct {
         };
     }
 
-    fn streamSettings(self: Options) ChunkStreamer.Settings {
+    /// The settings for a world whose cells are at `standard_level`: it is the finest regular level, so the window
+    /// reaches at least down to it and up from it.
+    fn streamSettings(self: Options, standard_level: i32) ChunkStreamer.Settings {
         return .{
-            .lowest_level = self.lowest_level,
-            .highest_level = self.highest_level,
+            .standard_level = standard_level,
+            .lowest_level = @min(self.lowest_level, standard_level),
+            .highest_level = @max(self.highest_level, standard_level),
             .render_distance = .{ self.render_distance_x, self.render_distance_y },
             .lod_overlap = self.lod_overlap,
         };
@@ -337,10 +340,14 @@ pub fn init(
     const chunk_grid_capacity = cacheCapacity(World.GridValue, @TypeOf(game.world.grids).value_count_min, options.grid_cache_bytes, "grid");
     const entity_cache_capacity = cacheCapacity(EntityRegistry.Entity, @TypeOf(game.entity_registry.map).value_count_min, options.entity_cache_bytes, "entity");
 
+    // A hand-edited file may name a level the settings page does not allow.
+    var world_config = world_options.world_config;
+    world_config.standard_level = std.math.clamp(world_config.standard_level, World.WorldConfig.standard_level_range.min, World.WorldConfig.standard_level_range.max);
+    game.fluid_sim.level = world_config.standard_level;
     game.world = .{
         .chunks = try .init(allocator, chunk_cache_capacity),
         .grids = try .init(allocator, chunk_grid_capacity),
-        .config = world_options.world_config,
+        .config = world_config,
         .chunk_sources = .{ null, null, game.world_storage.getSource(), game.generator.source },
         .edit_callback = .{
             .function = editorCallback,
@@ -492,6 +499,7 @@ pub fn frame(self: *@This(), io: std.Io, allocator: std.mem.Allocator, frame_ctx
         .voxel_objects = try self.poseVoxelObjects(io, options.entity_style),
         .debug_overlay = self.debug_overlay,
         .camera_column = try self.cameraColumn(io, allocator, view.eye),
+        .standard_level = self.world.standardLevel(),
     };
     try self.vulkan_renderer.interface.draw(io, frame_ctx, scene, view.eye, view.front);
 
@@ -786,17 +794,19 @@ fn camera(self: *@This(), io: std.Io, style: EntityTypes.Appearance.Style) !Came
 fn cameraColumn(self: *@This(), io: std.Io, allocator: std.mem.Allocator, eye: Vec3d) !Renderer.CameraColumn {
     var reader: World.Reader = .{ .world = &self.world };
     defer reader.clear(io);
-    // Block centers sit on whole coordinates.
-    const base: World.BlockPos = @intFromFloat(@round(eye));
+    // Block centers sit on whole coordinates. The renderer reads the column as whole blocks, so each entry samples the
+    // standard-level cell at its block's center.
+    const level = self.world.standardLevel();
+    const base: @Vector(3, f64) = @round(eye);
     var column: Renderer.CameraColumn = undefined;
     for (&column, 0..) |*block, index| {
-        const position = base + World.BlockPos{ 0, @as(i64, @intCast(index)) - 1, 0 };
+        const position = World.cellAt(level, base + @Vector(3, f64){ 0, @as(f64, @floatFromInt(index)) - 1, 0 });
         // A drawn chunk that left the cache must still read as its blocks, or its water reads as air, so it loads. A
         // chunk nothing draws reads as air instead: loading it here generated terrain on the frame thread every frame
         // a fast camera outran streaming, freezing the game.
-        block.* = try reader.getCachedBlock(io, position, World.standard_level) orelse
-            if (self.vulkan_renderer.interface.hasMesh(io, .fromLocalBlockPos(position, World.standard_level)))
-                try reader.getBlock(io, allocator, position, World.standard_level)
+        block.* = try reader.getCachedBlock(io, position, level) orelse
+            if (self.vulkan_renderer.interface.hasMesh(io, .fromLocalBlockPos(position, level)))
+                try reader.getBlock(io, allocator, position, level)
             else
                 .air;
     }
@@ -813,7 +823,8 @@ fn clearPoint(self: *@This(), io: std.Io, origin: Vec3d, direction: Vec3d, max_d
     const clear_distance = while (distance <= max_distance + gap) : (distance += camera_probe_step) {
         const point = origin + direction * @as(Vec3d, @splat(distance));
         // Block centers sit on whole coordinates. An unloaded chunk counts as air, so the frame never loads one.
-        const block = try reader.getCachedBlock(io, @intFromFloat(@round(point)), World.standard_level) orelse continue;
+        const level = self.world.standardLevel();
+        const block = try reader.getCachedBlock(io, World.cellAt(level, point), level) orelse continue;
         if (block.isSolid()) break std.math.clamp(distance - gap, 0, max_distance);
     } else max_distance;
     return origin + direction * @as(Vec3d, @splat(clear_distance));
@@ -882,7 +893,7 @@ fn playerBlock(self: *@This(), io: std.Io) World.BlockPos {
 }
 
 fn snapshotView(self: *@This(), io: std.Io) ChunkStreamer.View {
-    return .{ .player_block = self.playerBlock(io), .settings = self.snapshotOptions(io).streamSettings() };
+    return .{ .player_block = self.playerBlock(io), .settings = self.snapshotOptions(io).streamSettings(self.world.standardLevel()) };
 }
 
 fn snapshotOptions(self: *@This(), io: std.Io) Options {
@@ -933,7 +944,7 @@ fn markFluid(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos
 fn markLoadedFluid(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos: World.ChunkPos, chunk: *Chunk) !void {
     // Only the finest level simulates (`FluidSim.markChunk`), and most streamed chunks are coarser, so skip their
     // scans and neighbor reads.
-    if (chunk_pos.level != World.standard_level) return;
+    if (chunk_pos.level != self.world.standardLevel()) return;
     const view = self.snapshotView(io);
     if (!view.keeps(chunk_pos)) return;
     try chunk.lockShared(io);

@@ -128,7 +128,7 @@ pub const Mover = struct {
     fn moveAndCollide(self: *@This(), io: std.Io, allocator: std.mem.Allocator, physics: *Body, delta_t: f64, reader: *World.Reader) !void {
         self.advanceClimb(physics, delta_t);
 
-        const max_move: @Vector(3, f64) = @splat(self.maxSubstep());
+        const max_move: @Vector(3, f64) = @splat(self.maxSubstep(World.cellSize(reader.world.standardLevel())));
         var remaining = physics.velocity * @as(@Vector(3, f64), @splat(delta_t));
         var substeps: u32 = 0;
         while (!std.meta.eql(remaining, @Vector(3, f64){ 0, 0, 0 }) and substeps < max_substeps) : (substeps += 1) {
@@ -141,10 +141,10 @@ pub const Mover = struct {
     }
 
     /// Substeps shrink with the body so a small or fast mover cannot tunnel, while
-    /// a large, slow one is not over-stepped.
-    fn maxSubstep(self: *const @This()) f64 {
+    /// a large, slow one is not over-stepped. No substep crosses half of a `cell_size` cell, so a one-cell wall stops it.
+    fn maxSubstep(self: *const @This(), cell_size: f64) f64 {
         const min_extent = @reduce(.Min, @as(@Vector(3, f64), self.bounding_box.size().data));
-        return @max(@min(max_substep_size, min_extent / 2), min_substep_size);
+        return @max(@min(max_substep_size, @min(min_extent, cell_size) / 2), min_substep_size);
     }
 
     fn moveAxis(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: *@Vector(3, f64), velocity: *@Vector(3, f64), comptime axis: usize, amount: f64, reader: *World.Reader) !void {
@@ -159,10 +159,11 @@ pub const Mover = struct {
     /// Pushes the body, which was clear before it moved `moved` along `axis`, out of the solid blocks it moved into.
     /// Only the slab its leading face swept can hold them, so a large box reads that slab instead of its volume.
     fn pushOut(self: *@This(), io: std.Io, allocator: std.mem.Allocator, pos: *@Vector(3, f64), comptime axis: usize, moved: f64, reader: *World.Reader) !bool {
+        const level = reader.world.standardLevel();
         const face = if (moved > 0) self.highCorner(pos.*)[axis] else self.lowCorner(pos.*)[axis];
         const slab: [2]i64 = .{
-            @as(i64, @intFromFloat(@floor(@min(face, face - moved)))) - 1,
-            @as(i64, @intFromFloat(@floor(@max(face, face - moved)))) + 1,
+            World.cellIndex(level, @min(face, face - moved)) - 1,
+            World.cellIndex(level, @max(face, face - moved)) + 1,
         };
         var pushed = false;
         var iteration: u32 = 0;
@@ -210,21 +211,23 @@ pub const Mover = struct {
     /// A wall beside the feet is not ground: only a collidable block within the probe depth counts.
     /// Only the bottom slab can hold one, so a large box reads that slab instead of its volume.
     pub fn isSupported(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), reader: *World.Reader) !bool {
+        const level = reader.world.standardLevel();
         const probe = pos - @Vector(3, f64){ 0, ground_probe, 0 };
         const low = self.lowCorner(pos)[1];
-        const slab: [2]i64 = .{ @as(i64, @intFromFloat(@floor(low - ground_probe))) - 1, @as(i64, @intFromFloat(@floor(low))) + 1 };
-        return self.solidIn(io, allocator, probe, self.slabCells(probe, 1, slab), reader);
+        const slab: [2]i64 = .{ World.cellIndex(level, low - ground_probe) - 1, World.cellIndex(level, low) + 1 };
+        return self.solidIn(io, allocator, probe, self.slabCells(level, probe, 1, slab), reader);
     }
 
     pub fn collides(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), reader: *World.Reader) !bool {
-        return self.solidIn(io, allocator, pos, self.overlappingCells(pos), reader);
+        return self.solidIn(io, allocator, pos, self.overlappingCells(reader.world.standardLevel(), pos), reader);
     }
 
     fn solidIn(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), cells_in: CellIter, reader: *World.Reader) !bool {
+        const level = reader.world.standardLevel();
         var cells = cells_in;
         while (cells.next()) |block_pos| {
-            if (self.blockOverlap(block_pos, pos) == null) continue;
-            const block = try reader.getBlock(io, allocator, block_pos, World.standard_level);
+            if (self.blockOverlap(level, block_pos, pos) == null) continue;
+            const block = try reader.getBlock(io, allocator, block_pos, level);
             if (block.isSolid()) return true;
         }
         return false;
@@ -267,15 +270,17 @@ pub const Mover = struct {
         const field_names = @typeInfo(Block.FluidProperties).@"struct".field_names;
         var fluid_volume: f64 = 0;
         var sums: Block.FluidProperties = Medium.zeroed();
-        var cells = self.overlappingCells(pos);
+        const cell_level = reader.world.standardLevel();
+        const cell_size = World.cellSize(cell_level);
+        var cells = self.overlappingCells(cell_level, pos);
         while (cells.next()) |block_pos| {
-            var overlap = self.blockOverlap(block_pos, pos) orelse continue;
-            const block = try reader.getBlock(io, allocator, block_pos, World.standard_level);
+            var overlap = self.blockOverlap(cell_level, block_pos, pos) orelse continue;
+            const block = try reader.getBlock(io, allocator, block_pos, cell_level);
             const props = block.fluidProperties() orelse continue;
             // A partial fluid level fills only the bottom of its cell.
             if (block.fluidLevel()) |level| if (level < Block.max_fluid_level) {
-                const bottom = @as(f64, @floatFromInt(block_pos[1])) - 0.5;
-                const top = bottom + @as(f64, @floatFromInt(level)) / Block.max_fluid_level;
+                const bottom = World.cellCenter(cell_level, block_pos)[1] - 0.5 * cell_size;
+                const top = bottom + cell_size * @as(f64, @floatFromInt(level)) / Block.max_fluid_level;
                 overlap[1] = @min(self.highCorner(pos)[1], top) - @max(self.lowCorner(pos)[1], bottom);
                 if (overlap[1] <= 0) continue;
             };
@@ -290,30 +295,31 @@ pub const Mover = struct {
 
     /// The deepest push along `axis` out of a solid block overlapping the body within cells `slab` on that axis.
     fn deepestPushOnAxis(self: *const @This(), io: std.Io, allocator: std.mem.Allocator, pos: @Vector(3, f64), comptime axis: usize, slab: [2]i64, reader: *World.Reader) !f64 {
+        const level = reader.world.standardLevel();
         var best: f64 = 0;
-        var cells = self.slabCells(pos, axis, slab);
+        var cells = self.slabCells(level, pos, axis, slab);
         while (cells.next()) |block_pos| {
-            const push = self.pushForBlockOnAxis(block_pos, pos, axis);
+            const push = self.pushForBlockOnAxis(level, block_pos, pos, axis);
             if (@abs(push) <= @abs(best)) continue;
-            const block = try reader.getBlock(io, allocator, block_pos, World.standard_level);
+            const block = try reader.getBlock(io, allocator, block_pos, level);
             if (block.isSolid()) best = push;
         }
         return best;
     }
 
-    /// Per-axis overlap of the body and a block cell, or null when any axis has no overlap.
-    fn blockOverlap(self: *const @This(), block_pos: World.BlockPos, pos: @Vector(3, f64)) ?@Vector(3, f64) {
-        const block_center: @Vector(3, f64) = @floatFromInt(block_pos);
-        const half: @Vector(3, f64) = @splat(0.5);
+    /// Per-axis overlap of the body and a cell of `level`, or null when any axis has no overlap.
+    fn blockOverlap(self: *const @This(), level: i32, block_pos: World.BlockPos, pos: @Vector(3, f64)) ?@Vector(3, f64) {
+        const block_center = World.cellCenter(level, block_pos);
+        const half: @Vector(3, f64) = @splat(0.5 * World.cellSize(level));
         const overlap = @min(self.highCorner(pos), block_center + half) - @max(self.lowCorner(pos), block_center - half);
         if (@reduce(.Or, overlap <= @as(@Vector(3, f64), @splat(0)))) return null;
         return overlap;
     }
 
-    fn pushForBlockOnAxis(self: *const @This(), block_pos: World.BlockPos, pos: @Vector(3, f64), comptime axis: usize) f64 {
-        const overlap = self.blockOverlap(block_pos, pos) orelse return 0;
+    fn pushForBlockOnAxis(self: *const @This(), level: i32, block_pos: World.BlockPos, pos: @Vector(3, f64), comptime axis: usize) f64 {
+        const overlap = self.blockOverlap(level, block_pos, pos) orelse return 0;
         const self_center = (self.lowCorner(pos)[axis] + self.highCorner(pos)[axis]) * 0.5;
-        const block_center: f64 = @floatFromInt(block_pos[axis]);
+        const block_center = World.cellCenter(level, block_pos)[axis];
         return if (self_center < block_center) -overlap[axis] else overlap[axis];
     }
 
@@ -327,17 +333,17 @@ pub const Mover = struct {
 
     /// Cells the body can overlap, plus a one-cell shell, so a contact on the boundary still counts. Each axis
     /// bounds from the box's own corners, not from its largest extent.
-    fn overlappingCells(self: *const @This(), pos: @Vector(3, f64)) CellIter {
+    fn overlappingCells(self: *const @This(), level: i32, pos: @Vector(3, f64)) CellIter {
         const one: @Vector(3, i64) = @splat(1);
-        const first: @Vector(3, i64) = @as(@Vector(3, i64), @intFromFloat(@floor(self.lowCorner(pos)))) - one;
-        const last: @Vector(3, i64) = @as(@Vector(3, i64), @intFromFloat(@floor(self.highCorner(pos)))) + one;
+        const first = World.cellAt(level, self.lowCorner(pos)) - one;
+        const last = World.cellAt(level, self.highCorner(pos)) + one;
         // The first `next` advances before yielding, so start one step behind.
         return .{ .lo = first, .hi = last, .at = first - @Vector(3, i64){ 0, 0, 1 } };
     }
 
     /// `overlappingCells` limited to cells `slab` on `axis`.
-    fn slabCells(self: *const @This(), pos: @Vector(3, f64), comptime axis: usize, slab: [2]i64) CellIter {
-        var cells = self.overlappingCells(pos);
+    fn slabCells(self: *const @This(), level: i32, pos: @Vector(3, f64), comptime axis: usize, slab: [2]i64) CellIter {
+        var cells = self.overlappingCells(level, pos);
         cells.lo[axis] = @max(cells.lo[axis], slab[0]);
         cells.hi[axis] = @min(cells.hi[axis], slab[1]);
         cells.at = cells.lo - @Vector(3, i64){ 0, 0, 1 };
@@ -395,21 +401,24 @@ fn setTestSource(world: *World, get_blocks: anytype) void {
 // A thin mover that substeps by `max_substep_size` would tunnel through one-block walls.
 test "Mover substep follows the smallest extent" {
     const small = testMover(0.2, 0.2);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.1), small.maxSubstep(), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), small.maxSubstep(1), 1e-9);
 
     const big = testMover(4, 16);
-    try std.testing.expectApproxEqAbs(Mover.max_substep_size, big.maxSubstep(), 1e-9);
+    try std.testing.expectApproxEqAbs(Mover.max_substep_size, big.maxSubstep(1), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 32.0), big.maxSubstep(1.0 / 16.0), 1e-9);
 }
 
 test "Mover push direction and overlap" {
     const mover = testMover(1, 4);
 
     // Body centered on the origin with a block directly below: push out upward.
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), mover.pushForBlockOnAxis(.{ 0, -1, 0 }, .{ 0, 0, 0 }, 1), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), mover.pushForBlockOnAxis(0, .{ 0, -1, 0 }, .{ 0, 0, 0 }, 1), 1e-9);
     // A block overhead pushes down.
-    try std.testing.expectApproxEqAbs(@as(f64, -1.0), mover.pushForBlockOnAxis(.{ 0, 1, 0 }, .{ 0, 0, 0 }, 1), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, -1.0), mover.pushForBlockOnAxis(0, .{ 0, 1, 0 }, .{ 0, 0, 0 }, 1), 1e-9);
     // A block two cells to the side does not overlap on X.
-    try std.testing.expectEqual(@as(f64, 0), mover.pushForBlockOnAxis(.{ 5, 0, 0 }, .{ 0, 0, 0 }, 1));
+    try std.testing.expectEqual(@as(f64, 0), mover.pushForBlockOnAxis(0, .{ 5, 0, 0 }, .{ 0, 0, 0 }, 1));
+    // A level -1 cell is half a block wide: cell 0 spans -0.5 to 0, so the body overlaps its upper half.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), mover.pushForBlockOnAxis(-1, .{ 0, 0, 0 }, .{ 0, 0, 0 }, 1), 1e-9);
 }
 
 test "Gravity" {

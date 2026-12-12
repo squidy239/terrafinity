@@ -16,8 +16,6 @@ pub const WorldStorage = @import("WorldStorage.zig");
 
 const World = @This();
 
-/// LOD level where one chunk spans `ChunkSize` blocks, so one cell is one block.
-pub const standard_level = 0;
 pub const scale_factor = 2;
 /// LOD level where one chunk spans one block.
 pub const chunk_level = -std.math.log(i32, scale_factor, ChunkSize);
@@ -92,7 +90,49 @@ pub const ChunkPos = struct {
 
 /// Per-world settings. The spawn lives in `WorldSpawn`, outside `world/`, because it
 /// depends on the entity layer, which this file must not import.
-pub const WorldConfig = struct {};
+pub const WorldConfig = struct {
+    /// The detail level of the cells the player edits and walks on, where fluid flows, and the finest regular level
+    /// the streamer loads. At 0 a cell is one block; at -4 it is 1/16 of a block, and the terrain generates 16 times
+    /// larger in cells. Entities and grass keep their sizes in blocks.
+    standard_level: i32 = 0,
+
+    pub const standard_level_range = .{ .min = -8, .max = 0 };
+};
+
+/// The edge of a `level` cell in blocks.
+pub fn cellSize(level: i32) f64 {
+    return std.math.ldexp(@as(f64, 1), level);
+}
+
+/// The `level` cell that holds the block-space `point`. Cell `i` spans `[i * size - 0.5, (i + 1) * size - 0.5)`, so the
+/// cells of every level nest and level 0 cells are centered on whole coordinates.
+pub fn cellAt(level: i32, point: @Vector(3, f64)) BlockPos {
+    const half: @Vector(3, f64) = @splat(0.5);
+    const size: @Vector(3, f64) = @splat(cellSize(level));
+    return @intFromFloat(@floor((point + half) / size));
+}
+
+/// `cellAt` along one axis.
+pub fn cellIndex(level: i32, coordinate: f64) i64 {
+    return @intFromFloat(@floor((coordinate + 0.5) / cellSize(level)));
+}
+
+/// The block-space center of a `level` cell.
+pub fn cellCenter(level: i32, cell: BlockPos) @Vector(3, f64) {
+    const size = cellSize(level);
+    return @as(@Vector(3, f64), @floatFromInt(cell)) * @as(@Vector(3, f64), @splat(size)) + @as(@Vector(3, f64), @splat(0.5 * (size - 1)));
+}
+
+/// The block-space `point` in `level` cell space, where cell `i` is centered on `i`, as `Editor.placeSamplerShape` samples it.
+pub fn cellSpace(level: i32, point: @Vector(3, f64)) @Vector(3, f64) {
+    const half: @Vector(3, f64) = @splat(0.5);
+    return (point + half) / @as(@Vector(3, f64), @splat(cellSize(level))) - half;
+}
+
+/// The level this world's player edits and walks on (`WorldConfig.standard_level`).
+pub fn standardLevel(self: *const World) i32 {
+    return self.config.standard_level;
+}
 
 /// Hard ceiling for LOD propagation. Propagation also stops when a level
 /// does not change its parent, so this only bounds the worst case.
@@ -922,6 +962,23 @@ inline fn readBlockFromEncoding(encoding: Chunk.Encoding, local_pos: @Vector(3, 
         .grid => |g| g[local_pos[0]][local_pos[1]][local_pos[2]],
         .uniform => |b| b,
     };
+}
+
+test "cells nest across levels and center on whole blocks at level 0" {
+    try std.testing.expectEqual(BlockPos{ 3, -2, 0 }, cellAt(0, .{ 3, -2, 0.4 }));
+    try std.testing.expectEqual(@Vector(3, f64){ 3, -2, 0 }, cellCenter(0, .{ 3, -2, 0 }));
+    var level: i32 = -4;
+    while (level <= 0) : (level += 1) {
+        var index: i64 = -40;
+        while (index < 40) : (index += 1) {
+            const cell: BlockPos = .{ index, 0, -index };
+            try std.testing.expectEqual(cell, cellAt(level, cellCenter(level, cell)));
+            // Every cell sits inside the level-0 cell that holds its center.
+            const block = cellAt(0, cellCenter(level, cell));
+            try std.testing.expectEqual(block, cellAt(0, cellCenter(level, cell) + @as(@Vector(3, f64), @splat(0.49 * cellSize(level)))));
+            try std.testing.expectEqual(block, cellAt(0, cellCenter(level, cell) - @as(@Vector(3, f64), @splat(0.49 * cellSize(level)))));
+        }
+    }
 }
 
 test "ChunkPos" {

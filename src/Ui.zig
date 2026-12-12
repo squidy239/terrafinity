@@ -19,6 +19,7 @@ const GrassOptions = @import("Renderer.zig").GrassOptions;
 const CloudOptions = @import("Renderer.zig").CloudOptions;
 const VoxelObject = @import("Renderer/VoxelObject.zig");
 const VulkanContext = @import("VulkanContext.zig").VulkanContext;
+const World = @import("world/World.zig");
 const WorldSpawn = @import("WorldSpawn.zig");
 const generator_loader = @import("world/generator_loader.zig");
 const generator_api = @import("world/generators/generator_api.zig");
@@ -30,6 +31,7 @@ const Ui = @This();
 
 const NewGameState = struct {
     spawn_config: WorldSpawn = .{},
+    world_config: World.WorldConfig = .{},
     /// Chosen when the page first opens.
     generator: ?struct {
         /// Index into the generator registry.
@@ -1665,6 +1667,7 @@ fn newGameMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator) !void {
     }
 
     drawSpawnConfig(&self.new_game.spawn_config);
+    drawWorldConfig(&self.new_game.world_config);
 
     try self.generatorDropdown(allocator);
     try self.presetDropdown(allocator);
@@ -1698,7 +1701,7 @@ fn createWorld(self: *Ui, io: std.Io, allocator: std.mem.Allocator, world_name: 
     defer allocator.free(game_path);
     const world_options: Game.WorldOptions = .{
         .generator_name = if (self.newGameGenerator()) |generator| generator.info.name else Game.WorldOptions.default.generator_name,
-        .world_config = .{},
+        .world_config = self.new_game.world_config,
         .spawn = self.new_game.spawn_config,
     };
     try world_options.save(io, game_path);
@@ -1738,6 +1741,15 @@ fn drawSpawnConfig(spawn: *WorldSpawn) void {
     }
     settingsNumbers(spawn, newgame_spawn_id, "", .{.{ "Range", "range", null, null }});
     settingsEnums(spawn, newgame_spawn_id, "", .{.{ "Game Mode", "mode" }});
+}
+
+const newgame_world_id: usize = 0x776f726c64636667;
+
+/// Draws the settings a world keeps for good, which only creation sets.
+fn drawWorldConfig(config: *World.WorldConfig) void {
+    dvui.labelNoFmt(@src(), "World", .{}, .{ .font = .{ .size = 24 } });
+    const range = World.WorldConfig.standard_level_range;
+    settingsNumbers(config, newgame_world_id, "", .{.{ "Standard Detail Level (0: one block per cell, -4: 1/16 block)", "standard_level", range.min, range.max }});
 }
 
 fn generatorDropdown(self: *Ui, allocator: std.mem.Allocator) !void {

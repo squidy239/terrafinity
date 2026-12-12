@@ -72,6 +72,9 @@ pub const DrawScene = struct {
     debug_overlay: DebugOverlay,
     /// The camera's column, which tells the renderer what medium the camera sits in.
     camera_column: CameraColumn,
+    /// The finest regular chunk level (`World.WorldConfig.standard_level`). Chunks of that level cast shadows even when
+    /// `ShadowConfig.lowest_shadow_level` is coarser.
+    standard_level: i32 = 0,
 };
 
 /// Blocks a `CameraColumn` holds.

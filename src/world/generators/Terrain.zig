@@ -405,7 +405,7 @@ pub const DefaultGenerator = struct {
 
     pub fn genChunk(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
         @setFloatMode(.optimized);
-        if (chunk_pos.level < 0) {
+        if (chunk_pos.level < world.standardLevel()) {
             try self.genDetailTest(io, allocator, chunk_pos, blocks, world, grid_buffer);
             return;
         }
@@ -449,9 +449,10 @@ pub const DefaultGenerator = struct {
     /// level reads level 0 directly so all LODs align, and it reads each parent
     /// column once and fans it out.
     fn genDetailTest(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
-        if (chunk_pos.level >= World.standard_level or chunk_pos.level <= -60) return;
+        const standard_level = world.standardLevel();
+        if (chunk_pos.level >= standard_level or chunk_pos.level <= -60) return;
         // Integer math keeps the block mapping bit-exact where f64 would round.
-        const fine_per_block: i64 = @as(i64, 1) << @as(u6, @intCast(-chunk_pos.level));
+        const fine_per_block: i64 = @as(i64, 1) << @as(u6, @intCast(standard_level - chunk_pos.level));
         const base: World.BlockPos = chunk_pos.toLocalBlockPos();
         const block_min: World.BlockPos = @divFloor(base, @as(World.BlockPos, @splat(fine_per_block)));
         const block_max: World.BlockPos = @divFloor(base + @as(World.BlockPos, @splat(ChunkSize - 1)), @as(World.BlockPos, @splat(fine_per_block)));
@@ -460,7 +461,7 @@ pub const DefaultGenerator = struct {
         var detail_grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = @splat(@splat(@splat(.null)));
         const slope_scale = self.params.grass_detail_slope_scale;
         const slope_interp = self.params.grass_detail_gradient_interp;
-        var level_slopes = LevelSlopes{ .generator = self, .io = io, .interp = slope_interp };
+        var level_slopes = LevelSlopes{ .generator = self, .io = io, .interp = slope_interp, .level = standard_level };
         // Hoisted so `fine` can point at it past the block below. It stays undefined (never read) when the branch is not taken.
         var fine_slopes: [ChunkSize][ChunkSize]f32 = undefined;
         const fine: ?*const [ChunkSize][ChunkSize]f32 = blk: {
@@ -471,7 +472,7 @@ pub const DefaultGenerator = struct {
             }
             break :blk &fine_slopes;
         };
-        try fanBladeColumns(&reader, io, allocator, .{ .detail_grid = &detail_grid, .base = base, .fine_per_block = fine_per_block }, block_min, block_max, fine, &level_slopes, slope_scale, blocks, grid_buffer);
+        try fanBladeColumns(&reader, io, allocator, .{ .detail_grid = &detail_grid, .base = base, .fine_per_block = fine_per_block, .standard_level = standard_level }, block_min, block_max, fine, &level_slopes, slope_scale, blocks, grid_buffer);
     }
 
     /// Fans stamped level-0 columns out to fine voxels, scaling per-voxel from the fine grid when present,
@@ -483,7 +484,7 @@ pub const DefaultGenerator = struct {
             var block_z = block_min[2];
             while (block_z <= block_max[2]) : (block_z += 1) {
                 var layers: [ChunkSize + 1]i64 = undefined;
-                const layer_count = try surfaceLayers(reader, io, allocator, block_x, block_min[1], block_max[1], block_z, &layers);
+                const layer_count = try surfaceLayers(reader, io, allocator, batch.standard_level, block_x, block_min[1], block_max[1], block_z, &layers);
                 if (layer_count == 0) continue;
                 const scale: BladeScale = if (fine) |grid| .{ .fine = grid } else .{ .uniform = bladeHeightScale(try parent_slopes.slopeAt(block_x, block_z), slope_scale) };
                 if (fillBlades(batch, .{ .block_x = block_x, .block_z = block_z, .layers = layers[0..layer_count], .scale = scale })) any_filled = true;
@@ -511,13 +512,13 @@ pub const DefaultGenerator = struct {
         return grassSlopes(&heights, interp);
     }
 
-    /// Collects the level-0 heights in one column where air sits on grass or dirt, reading level 0 directly.
-    fn surfaceLayers(reader: *World.Reader, io: std.Io, allocator: std.mem.Allocator, block_x: i64, block_min_y: i64, block_max_y: i64, block_z: i64, layers: *[ChunkSize + 1]i64) !usize {
+    /// Collects the heights in one column where air sits on grass or dirt, reading the standard level directly.
+    fn surfaceLayers(reader: *World.Reader, io: std.Io, allocator: std.mem.Allocator, standard_level: i32, block_x: i64, block_min_y: i64, block_max_y: i64, block_z: i64, layers: *[ChunkSize + 1]i64) !usize {
         var layer_count: usize = 0;
-        var below = try reader.getBlock(io, allocator, .{ block_x, block_min_y - 1, block_z }, World.standard_level);
+        var below = try reader.getBlock(io, allocator, .{ block_x, block_min_y - 1, block_z }, standard_level);
         var block_y = block_min_y;
         while (block_y <= block_max_y) : (block_y += 1) {
-            const current = try reader.getBlock(io, allocator, .{ block_x, block_y, block_z }, World.standard_level);
+            const current = try reader.getBlock(io, allocator, .{ block_x, block_y, block_z }, standard_level);
             defer below = current;
             if (current != .air or (below != .grass and below != .dirt)) continue;
             layers[layer_count] = block_y;
@@ -531,6 +532,8 @@ pub const DefaultGenerator = struct {
         generator: *DefaultGenerator,
         io: std.Io,
         interp: InterpResolution,
+        /// The level of the grids' columns.
+        level: i32,
         keys: [4][2]i32 = undefined,
         grids: [4][ChunkSize][ChunkSize]f32 = undefined,
         count: usize = 0,
@@ -540,7 +543,7 @@ pub const DefaultGenerator = struct {
             for (self.keys[0..self.count], self.grids[0..self.count]) |key, *grid| {
                 if (key[0] == chunk[0] and key[1] == chunk[1]) return gridAt(grid, block_x, block_z);
             }
-            const heights = try self.generator.getTerrainHeight(self.io, chunk, World.standard_level);
+            const heights = try self.generator.getTerrainHeight(self.io, chunk, self.level);
             const slot = if (self.count < self.keys.len) self.count else 0;
             self.keys[slot] = chunk;
             self.grids[slot] = grassSlopes(&heights, self.interp);
@@ -566,6 +569,8 @@ pub const DefaultGenerator = struct {
         detail_grid: *[ChunkSize][ChunkSize][ChunkSize]Block,
         base: World.BlockPos,
         fine_per_block: i64,
+        /// The level of the stamped columns, which `fine_per_block` subdivides.
+        standard_level: i32 = 0,
     };
 
     /// Blade height scale: per fine voxel from this level's slope grid, or one value from the parent column.
@@ -1268,7 +1273,7 @@ pub const DefaultGenerator = struct {
     fn generateStructures(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, world: *World, chunk: *Chunk, chunk_pos: ChunkPos) !void {
         const zone = tracy.Zone.begin(.{ .src = @src() });
         defer zone.end();
-        if (chunk_pos.level < 0 or !self.params.gen_structures) return;
+        if (chunk_pos.level < world.standardLevel() or !self.params.gen_structures) return;
         const editor_buffer_size: usize = 100_000;
         var editor_buffer: [editor_buffer_size]u8 = undefined;
         var bfa: std.heap.BufferFirstAllocator = .init(&editor_buffer, allocator);
@@ -1295,13 +1300,13 @@ pub const DefaultGenerator = struct {
                     };
                     if (!block.plantsCanGrow()) continue;
 
-                    const lvl_x: f32 = @floatFromInt(chunk_pos.position[0] * ChunkSize + @as(i32, @intCast(x)));
-                    const lvl_z: f32 = @floatFromInt(chunk_pos.position[2] * ChunkSize + @as(i32, @intCast(z)));
+                    const cell_x: i32 = chunk_pos.position[0] * ChunkSize + @as(i32, @intCast(x));
+                    const cell_z: i32 = chunk_pos.position[2] * ChunkSize + @as(i32, @intCast(z));
 
                     const center_pos = chunk_pos.position * @Vector(3, i32){ ChunkSize, ChunkSize, ChunkSize } + @Vector(3, i32){ @intCast(x), @intCast(y), @intCast(z) };
                     for (self.params.trees) |tree_conf| {
                         if (!tree_conf.enabled) continue;
-                        const structure_seed = tree_conf.placer.getStructure(.{ @trunc(lvl_x), @trunc(lvl_z) }, @intCast(chunk_pos.level)) orelse continue;
+                        const structure_seed = structureAt(tree_conf.placer, .{ cell_x, cell_z }, chunk_pos.level) orelse continue;
                         const tree_seed = self.seed ^ @as(u64, @bitCast(structure_seed));
                         var random = std.Random.DefaultPrng.init(@bitCast(tree_seed));
                         const rand = random.random();
@@ -1317,6 +1322,17 @@ pub const DefaultGenerator = struct {
             }
         }
         try world_editor.flush(io, allocator);
+    }
+
+    /// The structure a `level` cell holds, or null. A cell finer than a block holds a block's structure only at the
+    /// block's center, so the structure stands where the coarse levels put it.
+    fn structureAt(placer: anytype, cell: [2]i32, level: i32) ?@TypeOf(placer).Vector {
+        if (level >= 0) return placer.getStructure(cell, @intCast(level));
+        const shift: u5 = @intCast(-level);
+        const center: i32 = @as(i32, 1) << shift >> 1;
+        const mask: i32 = (@as(i32, 1) << shift) - 1;
+        if (cell[0] & mask != center or cell[1] & mask != center) return null;
+        return placer.getStructure(.{ cell[0] >> shift, cell[1] >> shift }, 0);
     }
 
     fn placeLowResTree(editor: *World.Editor, pos: World.BlockPos, scale: f32, height: f32, level: i32) !void {
