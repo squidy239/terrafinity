@@ -75,7 +75,7 @@ pub const GpuProfiler = struct {
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
-        if (state.submitted and state.query_count > 0) self.resolveFrame(frame_index, state.query_count);
+        if (state.submitted) self.resolveFrame(frame_index, state.query_count);
 
         state.* = .{};
     }

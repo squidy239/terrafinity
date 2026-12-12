@@ -38,6 +38,18 @@ loads_in_flight: std.AutoHashMapUnmanaged(World.ChunkPos, void) = .empty,
 loads: std.ArrayList(World.ChunkPos) = .empty,
 active_count: u64 = 0,
 last_unload: std.Io.Timestamp = .zero,
+/// One burst of loading, from the first dispatch until nothing is in flight. It exists only to report how long the
+/// whole load pipeline (dispatch, storage or generation, meshing, upload) took in wall-clock time.
+load_session: ?LoadSession = null,
+/// Completed sessions, for numbering the report.
+load_sessions_done: u32 = 0,
+
+const LoadSession = struct {
+    start: std.Io.Timestamp,
+    dispatched: u64 = 0,
+    meshed: u64 = 0,
+    skipped: u64 = 0,
+};
 
 const Current = struct {
     clipmap: ChunkClipmap,
@@ -178,7 +190,8 @@ pub fn pass(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, view: 
     }
 
     try streamer.applyCompletions(io, gpa, host);
-    try streamer.dispatchLoads(io, gpa, host);
+    try streamer.dispatchLoads(io, gpa, host, now);
+    streamer.reportLoadSession(now);
 
     if (streamer.last_unload.durationTo(now).toMilliseconds() >= unload_interval_ms) {
         streamer.last_unload = now;
@@ -338,7 +351,12 @@ fn applyCompletions(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator
 fn apply(streamer: *ChunkStreamer, io: std.Io, completion: Completion, host: anytype) !void {
     const current = &streamer.current.?;
     const pos = completion.pos;
-    if (completion.kind == .load) _ = streamer.loads_in_flight.remove(pos);
+    if (completion.kind == .load) {
+        _ = streamer.loads_in_flight.remove(pos);
+        if (streamer.load_session) |*session| {
+            if (completion.meshed) session.meshed += 1 else session.skipped += 1;
+        }
+    }
     const state = current.clipmap.get(pos) orelse {
         // Evicted while the task ran. A detached chunk keeps the fresh mesh in place of its old one.
         if (completion.meshed and !streamer.detached.contains(pos)) try host.removeMesh(io, pos);
@@ -396,8 +414,26 @@ fn setCoverage(streamer: *ChunkStreamer, pos: World.ChunkPos, covered: bool) voi
     }
 }
 
+/// Ends the running load session once every task has reported back, and logs and marks its wall-clock time in Tracy.
+fn reportLoadSession(streamer: *ChunkStreamer, now: std.Io.Timestamp) void {
+    const in_flight: i64 = @intCast(streamer.loads_in_flight.count());
+    tracy.plot(.{ .name = "streamer in flight", .value = .{ .i64 = in_flight } });
+    tracy.plot(.{ .name = "streamer meshes", .value = .{ .i64 = @intCast(streamer.meshCount()) } });
+    const session = streamer.load_session orelse return;
+    if (in_flight != 0) return;
+    streamer.load_session = null;
+    streamer.load_sessions_done += 1;
+    const ms = session.start.durationTo(now).toMilliseconds();
+    var buffer: [160]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "load pipeline #{d}: {d} chunks ({d} meshed, {d} skipped) in {d} ms", .{ streamer.load_sessions_done, session.dispatched, session.meshed, session.skipped, ms }) catch "load pipeline done";
+    std.log.info("{s}", .{text});
+    tracy.message(.{ .text = text, .color = .{ .r = 0, .g = 255, .b = 0, .a = 255 } });
+}
+
 /// Dispatches a load for every keep-set candidate that is neither active nor loading, nearest rings first.
-fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, host: anytype) !void {
+fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, host: anytype, now: std.Io.Timestamp) !void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "ChunkStreamer.dispatchLoads" });
+    defer zone.end();
     const current = &streamer.current.?;
     defer streamer.loads.clearRetainingCapacity();
 
@@ -426,6 +462,9 @@ fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, h
     // Marking loads in flight here keeps the dispatchers off shared state.
     const candidates = streamer.loads.items[0..unique];
     for (candidates) |pos| streamer.loads_in_flight.putAssumeCapacityNoClobber(pos, {});
+    if (streamer.load_session == null) streamer.load_session = .{ .start = now };
+    streamer.load_session.?.dispatched += unique;
+    zone.value(unique);
 
     // One dispatcher per level. A full pool runs `async` inline on its dispatcher. The other levels keep spawning on the threads that free up.
     var group: std.Io.Group = .init;

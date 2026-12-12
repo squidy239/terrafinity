@@ -33,17 +33,13 @@ const min_morph_seconds: f32 = 0.1;
 /// The nearest level's smallest radius, in blocks, as for grass.
 const min_lod_near_radius: f64 = 0.5;
 
-/// The levels of detail: the nearest level's subdivisions, the farthest's, and the distance split.
+/// The levels of detail: the nearest level's subdivisions, the level count, and the distance split.
 const Lod = struct {
     shift: i32,
-    end_shift: i32,
+    count: usize,
     near_radius: f64,
     lambda: f64,
     radius: f64,
-
-    fn count(lod: Lod) usize {
-        return @intCast(lod.shift - lod.end_shift + 1);
-    }
 
     /// Level `level`'s cube width in blocks.
     fn scale(lod: Lod, level: usize) f64 {
@@ -53,7 +49,7 @@ const Lod = struct {
     /// The far end of level `level` in blocks from the camera, split like the grass levels (meshlet.glsl
     /// `grassLodEnd`): from `near_radius` out to `radius`, blending log (lambda 1) and even (lambda 0) splits.
     fn end(lod: Lod, level: usize) f64 {
-        const last = lod.count() - 1;
+        const last = lod.count - 1;
         if (level >= last) return lod.radius;
         const t = @as(f64, @floatFromInt(level)) / @as(f64, @floatFromInt(last));
         const even = std.math.lerp(lod.near_radius, lod.radius, t);
@@ -85,7 +81,7 @@ pub fn params(options: Renderer.CloudOptions, frame: Frame) gpu.CloudParams {
     var lod: Lod = .{
         .shift = shift,
         // The farthest level is never finer than the nearest, and the levels fit gpu.cloud_max_levels.
-        .end_shift = std.math.clamp(options.end_subdivisions, shift - (Options.max_levels - 1), shift),
+        .count = @intCast(shift - std.math.clamp(options.end_subdivisions, shift - (Options.max_levels - 1), shift) + 1),
         // The log split divides by it, and the nearest level must end inside the last.
         .near_radius = std.math.clamp(options.lod_near_radius, min_lod_near_radius, @max(radius, min_lod_near_radius)),
         .lambda = std.math.clamp(options.lod_lambda, 0, 1),
@@ -95,14 +91,12 @@ pub fn params(options: Renderer.CloudOptions, frame: Frame) gpu.CloudParams {
     // they fit.
     while (!placeLevels(&result, frame.eye_block, lod)) {
         lod.shift -= 1;
-        lod.end_shift -= 1;
     }
     placeLattices(&result, options, frame.time_s, frame.eye_block);
     // Every cloud face lies within the radius plus a coarsest column's walls and the band's height from the camera.
-    const coarsest = lod.scale(lod.count() - 1);
+    const coarsest = lod.scale(lod.count - 1);
     const horizontal_reach = radius + 2 * coarsest;
-    const lowest = @as(f64, @floatFromInt(base)) - frame.eye_block[1] - @as(f64, @floatFromInt(top - base)) * result.bottom_extension;
-    const vertical_reach = @max(@abs(@as(f64, @floatFromInt(top)) - frame.eye_block[1]), @abs(lowest));
+    const vertical_reach: f64 = @max(@abs(result.base + result.height), @abs(result.base - result.height * result.bottom_extension));
     result.reach = @floatCast(std.math.hypot(horizontal_reach, vertical_reach + coarsest));
     if (options.shadows) result.shadow_extinction = shadowExtinction(options.shadow_strength, frame.material);
     return result;
@@ -120,7 +114,7 @@ fn tilesAcross(columns: f64) f64 {
 fn placeLevels(result: *gpu.CloudParams, eye: [3]f64, lod: Lod) bool {
     var half: f64 = 0;
     var first_tile: f64 = 0;
-    for (result.levels[0..lod.count()], 0..) |*level, index| {
+    for (result.levels[0..lod.count], 0..) |*level, index| {
         const scale = lod.scale(index);
         // Every square's edge lies on two of its own cubes, which are one cube of the next level, so a coarser column
         // lies wholly inside the finer square or wholly outside it. The camera lies at least `half - snap` from every
@@ -140,7 +134,7 @@ fn placeLevels(result: *gpu.CloudParams, eye: [3]f64, lod: Lod) bool {
         };
         first_tile += tiles;
     }
-    result.level_count = @intCast(lod.count());
+    result.level_count = @intCast(lod.count);
     result.tile_count = @intFromFloat(first_tile);
     return true;
 }

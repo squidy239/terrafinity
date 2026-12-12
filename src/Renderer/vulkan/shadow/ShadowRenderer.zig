@@ -130,13 +130,12 @@ pub const ScheduledTile = struct {
     view: gpu.View,
 };
 
-/// Timestamps of the tiles one frame slot recorded. `submitted` is false when a recording stopped early.
+/// Timestamps of the tiles one frame slot recorded. `count` is nonzero only once the recording finished every tile.
 const FrameTimings = struct {
     cascades: [gpu.max_shadow_tiles]u32 = undefined,
     /// Each tile's CPU recording time, held until the slot's GPU timestamps resolve.
     record_ms: [gpu.max_shadow_tiles]f32 = undefined,
     count: u32 = 0,
-    submitted: bool = false,
     /// When the previous tile finished recording, or the recording began.
     last_record_ns: i96 = 0,
 };
@@ -230,7 +229,7 @@ pub fn deinit(self: *ShadowRenderer) void {
 }
 
 /// Allocates (or recreates) the shadow depth array and tile pyramid from init or a config change, never mid-frame.
-pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !void {
+pub fn recreate(self: *ShadowRenderer, config: Csm.ShadowConfig) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "shadow_recreate" });
     defer zone.end();
     // Commit first, so `markValidTilesDirty` sees the last recording's tiles and a reset cannot get them.
@@ -272,11 +271,11 @@ pub fn recreate(self: *ShadowRenderer, io: std.Io, config: Csm.ShadowConfig) !vo
         self.destroyShadowImage();
         self.config_failed = config;
     }
-    try self.createShadowImage(io, grid.mapTexels(), config.cascade_count + 1);
-    self.tile_pyramid = try self.pyramid.createMips(io, .{ .width = grid.tile_texels, .height = grid.tile_texels }, .max);
+    try self.createShadowImage(grid.mapTexels(), config.cascade_count + 1);
+    self.tile_pyramid = try self.pyramid.createMips(.{ .width = grid.tile_texels, .height = grid.tile_texels }, .max);
 }
 
-fn createShadowImage(self: *ShadowRenderer, io: std.Io, size: u32, layer_count: u32) !void {
+fn createShadowImage(self: *ShadowRenderer, size: u32, layer_count: u32) !void {
     self.format = try self.pickDepthFormat();
     const image_info: vk.ImageCreateInfo = .{
         .image_type = .@"2d",
@@ -293,7 +292,7 @@ fn createShadowImage(self: *ShadowRenderer, io: std.Io, size: u32, layer_count: 
     self.image, self.image_memory = try core.allocateImageWithMemory(self.vk_ctx, &image_info);
     for (self.layer_views[0..layer_count], 0..) |*view, layer| view.* = try self.createImageView(.@"2d", @intCast(layer), 1);
     self.array_view = try self.createImageView(.@"2d_array", 0, layer_count);
-    try self.clearDepthArray(io, depthRange(0, layer_count));
+    try self.clearDepthArray(depthRange(0, layer_count));
 }
 
 fn pickDepthFormat(self: *ShadowRenderer) !vk.Format {
@@ -323,12 +322,12 @@ fn destroyShadowImage(self: *ShadowRenderer) void {
 }
 
 /// Clears the layers to far depth, leaving them in SHADER_READ_ONLY_OPTIMAL.
-fn clearDepthArray(self: *ShadowRenderer, io: std.Io, full_range: vk.ImageSubresourceRange) !void {
+fn clearDepthArray(self: *ShadowRenderer, full_range: vk.ImageSubresourceRange) !void {
     const cmd = try self.single_time.begin();
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(self.image, full_range, .undefined, .transfer_dst_optimal, .{ .top_of_pipe = true }, .{}, .{ .all_transfer = true }, .{ .transfer_write = true }))[0..1]);
     self.dev.cmdClearDepthStencilImage(cmd, self.image, .transfer_dst_optimal, &.{ .depth = 1.0, .stencil = 0 }, (&full_range)[0..1]);
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(self.image, full_range, .transfer_dst_optimal, .shader_read_only_optimal, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true }))[0..1]);
-    try self.single_time.end(io, cmd);
+    try self.single_time.end(cmd);
 }
 
 fn depthRange(base_layer: u32, layer_count: u32) vk.ImageSubresourceRange {
@@ -700,7 +699,7 @@ fn writePixelation(params: *ShadowParams, requested_size: f32, view_pos: Csm.Vec
 fn readTimings(self: *ShadowRenderer, frame_idx: u32) void {
     const timings = &self.timings[frame_idx];
     defer timings.count = 0;
-    if (timings.count == 0 or !timings.submitted) return;
+    if (timings.count == 0) return;
     var stamps: [2 * gpu.max_shadow_tiles]u64 = undefined;
     const query_count = 2 * timings.count;
     const result = self.dev.getQueryPoolResults(self.query_pool, firstQuery(frame_idx), query_count, query_count * @sizeOf(u64), &stamps, @sizeOf(u64), .{ .@"64" = true }) catch return;
@@ -719,7 +718,7 @@ fn firstQuery(frame_idx: u32) u32 {
 }
 
 pub fn recordTilesBegin(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer, frame_idx: u32) void {
-    // `submitted` stays false until every tile records, so the next frame ignores an interrupted recording.
+    // `count` stays 0 until every tile records, so the next frame ignores an interrupted recording.
     self.timings[frame_idx] = .{ .last_record_ns = std.Io.Timestamp.now(io, .awake).nanoseconds };
     self.drawn_on_frame = self.vk_ctx.frame_number.load(.acquire);
     // Reset only this frame's slot range. Nothing else writes or reads the rest of the pool this frame.
@@ -772,11 +771,10 @@ pub fn recordTileFinish(self: *ShadowRenderer, io: std.Io, cmd: vk.CommandBuffer
     self.dev.cmdWriteTimestamp2(cmd, .{ .all_commands = true }, self.query_pool, firstQuery(frame_idx) + 2 * tile_slot + 1);
     const timings = &self.timings[frame_idx];
     const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
-    timings.record_ms[timings.count] = @floatCast(@as(f64, @floatFromInt(now_ns - timings.last_record_ns)) / std.time.ns_per_ms);
+    timings.record_ms[tile_slot] = @floatCast(@as(f64, @floatFromInt(now_ns - timings.last_record_ns)) / std.time.ns_per_ms);
     timings.last_record_ns = now_ns;
-    timings.cascades[timings.count] = tile.cascade;
-    timings.count += 1;
-    timings.submitted = timings.count == self.frame_tile_count;
+    timings.cascades[tile_slot] = tile.cascade;
+    if (tile_slot + 1 == self.frame_tile_count) timings.count = self.frame_tile_count;
 
     // The tile turns valid only in `commitDrawnTiles`, once the frame submits.
     // A caster change published before then marks it dirty again.

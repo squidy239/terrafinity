@@ -71,7 +71,8 @@ fn mipExtent(size: u32, mip: u32) u32 {
 pub const TextureManager = struct {
     services: Services,
     sampler: vk.Sampler = .null_handle,
-    textures: std.enums.EnumArray(Block, ?Texture) = .initFill(null),
+    /// A block without a pack texture keeps the empty `Texture` and samples `default_texture`.
+    textures: std.enums.EnumArray(Block, Texture) = .initFill(.{}),
     default_texture: Texture = .{},
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     descriptor_pool: vk.DescriptorPool = .null_handle,
@@ -156,7 +157,7 @@ pub const TextureManager = struct {
             staging_slices.appendAssumeCapacity(try self.uploadEntry(io, cmd, dir, allocator, entry));
         }
 
-        const end_err = self.services.single_time.end(io, cmd);
+        const end_err = self.services.single_time.end(cmd);
         cmd_pending = false;
         try end_err;
 
@@ -178,10 +179,7 @@ pub const TextureManager = struct {
         var loaded_image = try zignal.Image(zignal.Rgba(u8)).loadFromBytes(io, allocator, content);
         defer loaded_image.deinit(allocator);
 
-        var texture: Texture = undefined;
-        const staging = try self.uploadSingleTexture(cmd, &texture, @intCast(loaded_image.cols), @intCast(loaded_image.rows), loaded_image.asBytes());
-        self.textures.set(entry.block, texture);
-        return staging;
+        return self.uploadSingleTexture(cmd, self.textures.getPtr(entry.block), @intCast(loaded_image.cols), @intCast(loaded_image.rows), loaded_image.asBytes());
     }
 
     fn createDescriptorResources(self: *TextureManager) !void {
@@ -221,7 +219,7 @@ pub const TextureManager = struct {
 
         var image_infos: [num_textures]vk.DescriptorImageInfo = undefined;
         for (&image_infos, self.textures.values) |*info, texture| {
-            info.* = .{ .sampler = self.sampler, .image_view = (texture orelse self.default_texture).view, .image_layout = .shader_read_only_optimal };
+            info.* = .{ .sampler = self.sampler, .image_view = (if (texture.view == .null_handle) self.default_texture else texture).view, .image_layout = .shader_read_only_optimal };
         }
 
         dev.updateDescriptorSets(&.{vk.WriteDescriptorSet{
@@ -355,7 +353,7 @@ pub const TextureManager = struct {
     /// Frees every texture the manager created. A second call frees nothing, because
     /// `destroyRenderTarget` clears the handles it frees.
     fn destroyTextures(self: *TextureManager) void {
-        for (&self.textures.values) |*texture| if (texture.*) |*owned| core.destroyRenderTarget(self.services.vk_ctx, owned);
+        for (&self.textures.values) |*texture| core.destroyRenderTarget(self.services.vk_ctx, texture);
         core.destroyRenderTarget(self.services.vk_ctx, &self.default_texture);
     }
 

@@ -881,6 +881,9 @@ fn isUniformInvisible(io: std.Io, chunk: *Chunk) !bool {
 /// Runs one streamer request and always reports it back, so a canceled or failed
 /// task never strands the chunk as loading.
 fn streamChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, request: ChunkStreamer.Request) !void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "streamChunk" });
+    defer zone.end();
+    zone.value(@intCast(request.pos.level + 64));
     var meshed = false;
     defer self.streamer.completions.push(io, .{ .pos = request.pos, .kind = request.kind, .meshed = meshed });
     // The task may start long after the streamer queued it, so skip a chunk the player has left.
@@ -933,7 +936,11 @@ fn meshChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos
     defer gen_mesh_add.end();
     const chunk = try self.world.loadChunk(io, allocator, chunk_pos, generate_structures);
     defer chunk.release();
-    if (generate_structures) try self.markLoadedFluid(io, allocator, chunk_pos, chunk);
+    if (generate_structures) {
+        const zone_fluid = tracy.Zone.begin(.{ .src = @src(), .name = "markLoadedFluid" });
+        defer zone_fluid.end();
+        try self.markLoadedFluid(io, allocator, chunk_pos, chunk);
+    }
 
     // Uniform invisible chunks produce no faces, so skip extraction unless an old mesh needs clearing. A concurrent edit queues its own pass, so this read cannot strand a mesh.
     if (try isUniformInvisible(io, chunk) and !self.vulkan_renderer.interface.hasMesh(io, chunk_pos)) return;
@@ -941,8 +948,12 @@ fn meshChunk(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chunk_pos
     {
         const zone_faces = tracy.Zone.begin(.{ .src = @src(), .name = "extract_faces" });
         defer zone_faces.end();
-        inline for (&neighbor_faces, std.enums.values(Chunk.Encoding.FaceRotation)) |*face, rotation|
-            face.* = try (try self.world.loadChunk(io, allocator, chunk_pos.offset(rotation), false)).extractFace(io, rotation.invert());
+        inline for (&neighbor_faces, std.enums.values(Chunk.Encoding.FaceRotation)) |*face, rotation| {
+            const neighbor = try self.world.loadChunk(io, allocator, chunk_pos.offset(rotation), false);
+            const zone_face = tracy.Zone.begin(.{ .src = @src(), .name = "extractFace" });
+            defer zone_face.end();
+            face.* = try neighbor.extractFace(io, rotation.invert());
+        }
     }
 
     const chunk_add = tracy.Zone.begin(.{ .src = @src(), .name = "chunk_add" });

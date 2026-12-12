@@ -16,11 +16,11 @@ const Vec4f = @Vector(4, f32);
 
 /// Column-major, as glTF stores it: `m[column][row]`.
 pub const Mat4 = [4][4]f32;
-pub const identity: Mat4 = .{ .{ 1, 0, 0, 0 }, .{ 0, 1, 0, 0 }, .{ 0, 0, 1, 0 }, .{ 0, 0, 0, 1 } };
+const identity: Mat4 = .{ .{ 1, 0, 0, 0 }, .{ 0, 1, 0, 0 }, .{ 0, 0, 1, 0 }, .{ 0, 0, 0, 1 } };
 
 /// A skin's joint index is one byte per vertex.
 pub const max_bones = 256;
-pub const max_nodes = 256;
+const max_nodes = 256;
 /// Clip times round down to this rate, so a pose repeats across frames and the voxelizer can reuse it.
 const sample_hz: f32 = 30;
 
@@ -39,7 +39,7 @@ const Node = struct {
     rest: union(enum) { matrix: Mat4, trs: Trs },
 };
 
-pub const Bone = struct {
+const Bone = struct {
     /// Model-local node.
     node: u16,
     inverse_bind: Mat4,
@@ -80,15 +80,16 @@ pub const Rig = struct {
 nodes: std.ArrayList(Node) = .empty,
 bones: std.ArrayList(Bone) = .empty,
 channels: std.ArrayList(Channel) = .empty,
-key_times: std.ArrayList(f32) = .empty,
-key_values: std.ArrayList(Vec4f) = .empty,
+keys: std.ArrayList(Key) = .empty,
+
+/// A keyframe: x, y, z, 0 for translation and scale, x, y, z, w for rotation.
+const Key = struct { time: f32, value: Vec4f };
 
 pub fn deinit(self: *Rigs, allocator: std.mem.Allocator) void {
     self.nodes.deinit(allocator);
     self.bones.deinit(allocator);
     self.channels.deinit(allocator);
-    self.key_times.deinit(allocator);
-    self.key_values.deinit(allocator);
+    self.keys.deinit(allocator);
 }
 
 /// A model's skeleton as loading builds it, with the maps from glTF nodes the rest of loading needs.
@@ -240,9 +241,8 @@ pub fn appendClips(self: *Rigs, file: gltf_read.File, rig: *Rig, rig_nodes: []co
             if (input.count == 0) continue;
             const per_key: usize = if (sampler.interpolation == .cubicspline) 3 else 1;
             if (output.count != input.count * per_key) return error.InvalidModel;
-            const first_key: u32 = @intCast(self.key_times.items.len);
-            try self.key_times.ensureUnusedCapacity(allocator, input.count);
-            try self.key_values.ensureUnusedCapacity(allocator, input.count);
+            const first_key: u32 = @intCast(self.keys.items.len);
+            try self.keys.ensureUnusedCapacity(allocator, input.count);
             try self.channels.ensureUnusedCapacity(allocator, 1);
             for (0..input.count) |key| {
                 const time = (try gltf_read.vectorElement(1, file, input, key))[0];
@@ -254,8 +254,7 @@ pub fn appendClips(self: *Rigs, file: gltf_read.File, rig: *Rig, rig_nodes: []co
                 };
                 // A NaN or infinite key would leave the posed bounds empty.
                 if (!std.math.isFinite(time) or !@reduce(.And, @abs(value) <= @as(Vec4f, @splat(std.math.floatMax(f32))))) return error.InvalidModel;
-                self.key_times.appendAssumeCapacity(time);
-                self.key_values.appendAssumeCapacity(value);
+                self.keys.appendAssumeCapacity(.{ .time = time, .value = value });
                 duration = @max(duration, time);
             }
             self.channels.appendAssumeCapacity(.{ .node = node, .property = property, .step = sampler.interpolation == .step, .first_key = first_key, .key_count = @intCast(input.count) });
@@ -358,19 +357,20 @@ pub fn clipTime(rig: Rig, playback: VoxelObject.Playback) ?f32 {
 }
 
 fn sampleChannel(self: *const Rigs, channel: Channel, time: f32) Vec4f {
-    const times = self.key_times.items[channel.first_key..][0..channel.key_count];
-    const values = self.key_values.items[channel.first_key..][0..channel.key_count];
+    const keys = self.keys.items[channel.first_key..][0..channel.key_count];
     var next: usize = 0;
-    while (next < times.len and times[next] <= time) next += 1;
-    if (next == 0) return values[0];
-    if (next == times.len or channel.step) return values[next - 1];
-    const span = times[next] - times[next - 1];
-    const fraction: f32 = if (span > 0) (time - times[next - 1]) / span else 0;
+    while (next < keys.len and keys[next].time <= time) next += 1;
+    if (next == 0) return keys[0].value;
+    const from = keys[next - 1];
+    if (next == keys.len or channel.step) return from.value;
+    const to = keys[next];
+    const span = to.time - from.time;
+    const fraction: f32 = if (span > 0) (time - from.time) / span else 0;
     if (channel.property == .rotation) {
-        const sign: f32 = if (@reduce(.Add, values[next - 1] * values[next]) < 0) -1 else 1;
-        return normalized(values[next - 1] * @as(Vec4f, @splat(1 - fraction)) + values[next] * @as(Vec4f, @splat(sign * fraction)));
+        const sign: f32 = if (@reduce(.Add, from.value * to.value) < 0) -1 else 1;
+        return normalized(from.value * @as(Vec4f, @splat(1 - fraction)) + to.value * @as(Vec4f, @splat(sign * fraction)));
     }
-    return values[next - 1] + (values[next] - values[next - 1]) * @as(Vec4f, @splat(fraction));
+    return from.value + (to.value - from.value) * @as(Vec4f, @splat(fraction));
 }
 
 /// The normalized box `bones` move the model's rest vertices into. A loaded model has a vertex, and every vertex a
@@ -518,7 +518,7 @@ fn scaleTranslate(scale: Vec3f, translation: Vec3f) Mat4 {
     return .{ .{ scale[0], 0, 0, 0 }, .{ 0, scale[1], 0, 0 }, .{ 0, 0, scale[2], 0 }, .{ translation[0], translation[1], translation[2], 1 } };
 }
 
-pub fn multiply(a: Mat4, b: Mat4) Mat4 {
+fn multiply(a: Mat4, b: Mat4) Mat4 {
     var result: Mat4 = undefined;
     for (&result, b) |*column, b_column| {
         var sum: Vec4f = @splat(0);
@@ -564,8 +564,7 @@ test "pose blends a sampled clip with the rest pose by weight" {
     // One node that a walk clip moves from x 0 to x 2 over one second.
     try rigs.nodes.append(allocator, .{ .parent = null, .rest = .{ .trs = .{} } });
     try rigs.bones.append(allocator, .{ .node = 0, .inverse_bind = identity });
-    try rigs.key_times.appendSlice(allocator, &.{ 0, 1 });
-    try rigs.key_values.appendSlice(allocator, &.{ .{ 0, 0, 0, 0 }, .{ 2, 0, 0, 0 } });
+    try rigs.keys.appendSlice(allocator, &.{ .{ .time = 0, .value = .{ 0, 0, 0, 0 } }, .{ .time = 1, .value = .{ 2, 0, 0, 0 } } });
     try rigs.channels.append(allocator, .{ .node = 0, .property = .translation, .step = false, .first_key = 0, .key_count = 2 });
     var rig: Rig = .{ .node_count = 1, .bone_count = 1 };
     rig.clips.set(.walk, .{ .first_channel = 0, .channel_count = 1, .duration = 1 });
@@ -588,8 +587,12 @@ test "sampleChannel holds step keys, clamps past the last key, and takes the sho
     defer rigs.deinit(std.testing.allocator);
     const s = @sin(std.math.pi / 4.0);
     // Translation keys x 0 then 2. Rotation keys identity then a quarter turn about z, stored negated.
-    try rigs.key_times.appendSlice(std.testing.allocator, &.{ 0, 1, 0, 1 });
-    try rigs.key_values.appendSlice(std.testing.allocator, &.{ .{ 0, 0, 0, 0 }, .{ 2, 0, 0, 0 }, .{ 0, 0, 0, 1 }, .{ 0, 0, -s, -s } });
+    try rigs.keys.appendSlice(std.testing.allocator, &.{
+        .{ .time = 0, .value = .{ 0, 0, 0, 0 } },
+        .{ .time = 1, .value = .{ 2, 0, 0, 0 } },
+        .{ .time = 0, .value = .{ 0, 0, 0, 1 } },
+        .{ .time = 1, .value = .{ 0, 0, -s, -s } },
+    });
     const step: Channel = .{ .node = 0, .property = .translation, .step = true, .first_key = 0, .key_count = 2 };
     try std.testing.expectEqual(@as(f32, 0), rigs.sampleChannel(step, 0.9)[0]);
     try std.testing.expectEqual(@as(f32, 2), rigs.sampleChannel(step, 5)[0]);
@@ -609,8 +612,7 @@ test "pose blends two near-opposite quaternions of one rotation into that rotati
     // so flipping each toward the rest would let them cancel.
     try rigs.nodes.append(allocator, .{ .parent = null, .rest = .{ .trs = .{} } });
     try rigs.bones.append(allocator, .{ .node = 0, .inverse_bind = identity });
-    try rigs.key_times.appendSlice(allocator, &.{ 0, 0 });
-    try rigs.key_values.appendSlice(allocator, &.{ .{ 1, 0, 0, 0.01 }, .{ -1, 0, 0, 0.01 } });
+    try rigs.keys.appendSlice(allocator, &.{ .{ .time = 0, .value = .{ 1, 0, 0, 0.01 } }, .{ .time = 0, .value = .{ -1, 0, 0, 0.01 } } });
     try rigs.channels.appendSlice(allocator, &.{
         .{ .node = 0, .property = .rotation, .step = false, .first_key = 0, .key_count = 1 },
         .{ .node = 0, .property = .rotation, .step = false, .first_key = 1, .key_count = 1 },

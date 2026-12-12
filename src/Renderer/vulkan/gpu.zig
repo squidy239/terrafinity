@@ -142,8 +142,9 @@ const Region = struct {
 pub const GpuRegionAllocator = struct {
     pub const AllocResult = struct {
         offset: vk.DeviceSize,
-        buffer: vk.Buffer,
-        buffer_offset: vk.DeviceSize,
+        /// The face buffer and its offset, which `MeshUploader.reserveUpload` fills from one `binding` so a grow cannot split them.
+        buffer: vk.Buffer = .null_handle,
+        buffer_offset: vk.DeviceSize = 0,
         /// 0 for a fresh (never-read) region. The free-time graphics value for a reused one.
         safe_graphics: u64,
     };
@@ -181,18 +182,13 @@ pub const GpuRegionAllocator = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const buffer = self.buffer.load(.monotonic);
-        const buffer_offset = self.buffer_offset.load(.monotonic);
-
-        if (self.findFreeRegion(length)) |found| {
-            return .{ .offset = found.offset, .buffer = buffer, .buffer_offset = buffer_offset, .safe_graphics = found.safe_graphics };
-        }
+        if (self.findFreeRegion(length)) |found| return .{ .offset = found.offset, .safe_graphics = found.safe_graphics };
         const current_used = self.used.load(.monotonic);
         const new_used, const overflow = @addWithOverflow(current_used, length);
         if (overflow != 0 or new_used > self.buffer_slice.len) return null;
         // Release pairs with `binding`: a reader seeing a grown size also sees the seq change.
         self.used.store(new_used, .release);
-        return .{ .offset = current_used, .buffer = buffer, .buffer_offset = buffer_offset, .safe_graphics = 0 };
+        return .{ .offset = current_used, .safe_graphics = 0 };
     }
 
     /// A consistent buffer, offset, and used size. Lock-free, retrying only while a grow swaps the buffer.
@@ -516,7 +512,7 @@ pub fn bufferAddress(dev: DeviceProxy, buffer: vk.Buffer) u64 {
     return dev.getBufferDeviceAddress(&.{ .buffer = buffer });
 }
 
-pub const max_batch = 512;
+const max_batch = 512;
 
 /// Upper bound on transfer back-pressure waits. A timeout means the GPU stalled and must be reported.
 pub const transfer_wait_timeout_ns: u64 = 5 * std.time.ns_per_s;
@@ -528,17 +524,6 @@ pub const MeshBuffer = struct {
     byte_count: vk.DeviceSize,
     group_ends: [meshlet.group_count]u16,
     gpu_index: u32,
-
-    /// Task batches the mesh needs when every direction is visible, plus its grass batches.
-    pub fn batchCount(self: MeshBuffer) u32 {
-        var count: u32 = 0;
-        var start: u32 = 0;
-        for (self.group_ends) |end| {
-            count += std.math.divCeil(u32, end - start, batch_meshlets) catch unreachable;
-            start = end;
-        }
-        return count;
-    }
 };
 
 pub const UploadResult = struct {
@@ -586,9 +571,6 @@ pub const MeshUploader = struct {
     open_reservations: std.atomic.Value(u32) = .init(0),
 
     flusher: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, std.Io) anyerror!void } = null,
-    /// Monotonic ns of the last transfer-stall log, to throttle repeated warnings.
-    /// Under `admission_mutex`: only `reserveUpload` waits on transfers.
-    last_transfer_stall_log: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -726,15 +708,8 @@ pub const MeshUploader = struct {
         if (completed >= last_submitted) return;
         const wait_value = completed + 1;
         const result = try waitTimelineValue(self.dev, self.vk_ctx.transfer_semaphore, wait_value, transfer_wait_timeout_ns);
-        if (result != .success) self.logTransferStall(io, wait_value, completed, last_submitted);
-    }
-
-    /// Logs a stalled transfer wait at most once per second. The counter did not advance within the timeout.
-    fn logTransferStall(self: *MeshUploader, io: std.Io, wait_value: u64, completed: u64, last_submitted: u64) void {
-        const now_ns: u64 = @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
-        if (now_ns -| self.last_transfer_stall_log < std.time.ns_per_s) return;
-        self.last_transfer_stall_log = now_ns;
-        std.log.warn("MeshUploader: transfer queue stalled {d}s waiting for value {d} (counter {d}, submitted {d}); GPU may be stuck", .{
+        // Callers hold `admission_mutex` and each stall already waited the full timeout, so no log throttle is needed.
+        if (result != .success) std.log.warn("MeshUploader: transfer queue stalled {d}s waiting for value {d} (counter {d}, submitted {d}); GPU may be stuck", .{
             transfer_wait_timeout_ns / std.time.ns_per_s,
             wait_value,
             completed,
@@ -811,10 +786,14 @@ pub const MeshUploader = struct {
 
             std.log.info("growing face data buffer...", .{});
             const face_buf_info = self.memory.backing_allocator.getBufferAndOffset(.gpu_only, new_slice.ptr);
-            const grow_info = self.region_allocator.grow(io, new_slice, face_buf_info.buffer, face_buf_info.offset) orelse continue;
+            // Begin before the swap: a failure after it would strand the old contents uncopied and the old buffer unretired.
+            const cmd = try self.single_time.begin();
+            const grow_info = self.region_allocator.grow(io, new_slice, face_buf_info.buffer, face_buf_info.offset) orelse {
+                self.single_time.free(cmd);
+                continue;
+            };
             unused_slice = null;
 
-            const cmd = try self.single_time.begin();
             self.dev.cmdCopyBuffer2(cmd, &.{
                 .src_buffer = grow_info.old_buffer,
                 .dst_buffer = face_buf_info.buffer,
@@ -988,6 +967,20 @@ pub const Instance = extern struct {
 
     pub const inactive: Instance = .{ .origin_scale = @splat(0), .data_word = 0, .meshlet_count = 0, .flags = .{ .transparent = false }, .group_ends = @splat(0) };
 
+    /// Task batches the instance needs when every direction is visible, plus its grass batches. Zero when inactive.
+    fn batchCount(self: Instance) u32 {
+        if (self.meshlet_count == 0) return 0;
+        if (self.flags.dynamic) return meshlet.direction_count;
+        var count: u32 = 0;
+        var start: u32 = 0;
+        for (0..meshlet.group_count) |group| {
+            const end = (self.group_ends[group / 2] >> @intCast(16 * (group % 2))) & 0xFFFF;
+            count += std.math.divCeil(u32, end - start, batch_meshlets) catch unreachable;
+            start = end;
+        }
+        return count;
+    }
+
     pub fn packGroupEnds(ends: [meshlet.group_count]u16) [4]u32 {
         var padded: [8]u16 = @splat(0);
         padded[0..ends.len].* = ends;
@@ -1083,7 +1076,6 @@ pub const Stats = extern struct {
     _pad: [2]u32 = @splat(0),
 };
 
-/// The per-frame root shaders reach via push constants, followed by `max_views` views. Mirrors `GlobalsBuffer` in meshlet.glsl.
 /// The wave layers `WaterParams` holds. Mirrors `max_wave_layers` in meshlet.glsl.
 pub const max_wave_layers = 3;
 
@@ -1309,11 +1301,11 @@ pub const voxel_brick_size: u32 = Chunk.ChunkSize;
 pub const voxel_brick_columns: u32 = voxel_brick_size * voxel_brick_size;
 pub const voxel_brick_cells: u32 = voxel_brick_columns * voxel_brick_size;
 /// Palette words every voxelized meshlet reserves: one material per face at most. Must equal voxelize.comp.
-pub const voxel_palette_words: u32 = meshlet.max_faces / 2;
+const voxel_palette_words: u32 = meshlet.max_faces / 2;
 pub const voxel_meshlet_stride: u32 = meshlet.header_words + voxel_palette_words + meshlet.max_faces;
 /// A voxel instance's stub meshlet count, which only needs to be nonzero: voxelize.comp writes the real count before
 /// any cull. This is the uncolored checkerboard bound (half the voxels show all six faces).
-pub const voxel_brick_max_meshlets: u32 = 3 * voxel_brick_cells / meshlet.max_faces;
+const voxel_brick_max_meshlets: u32 = 3 * voxel_brick_cells / meshlet.max_faces;
 /// Per-brick state words (voxelize.comp `state_words`) and result words (`result_words`).
 pub const voxel_state_words: u32 = 4;
 pub const voxel_result_words: u32 = 5;
@@ -1454,7 +1446,7 @@ comptime {
 
 /// Shadow tiles one frame can render. Each gets its own view and pair of lists.
 pub const max_shadow_tiles = 128;
-pub const max_views = 1 + max_shadow_tiles;
+const max_views = 1 + max_shadow_tiles;
 pub const main_view: u32 = 0;
 
 /// Main view's three lists and its grass list, then the shadow early region the tiles split and the late region they
@@ -1463,12 +1455,10 @@ const BatchRegion = enum(u32) { main_early, main_late, main_transparent, main_gr
 const batch_region_count = std.enums.values(BatchRegion).len;
 /// Each main list's index is its region's, so the shadow lists start after them.
 const main_list_count = @backingInt(BatchRegion.shadow_early);
-pub const list_count = main_list_count + 2 * max_shadow_tiles;
+const list_count = main_list_count + 2 * max_shadow_tiles;
 
 /// Lists of the main view: early, late, transparent.
-pub fn mainLists() [3]u32 {
-    return .{ 0, 1, 2 };
-}
+pub const main_lists: [3]u32 = .{ 0, 1, 2 };
 
 /// The main view's grass batches, which the final opaque pass draws. Must equal `grass_list` in meshlet.glsl.
 pub const grass_list = @backingInt(BatchRegion.main_grass);
@@ -1537,8 +1527,7 @@ pub const MeshletScene = struct {
     /// The last recorded upload and its frame number. A match at the next upload means that
     /// frame never reached submit, so its range must upload again.
     recorded_upload: ?struct { range: SlotRange, frame: u64 } = null,
-    /// Task batches each slot's mesh needs. Their sum plus `voxel_batches` bounds every batch list.
-    slot_batches: []u32 = &.{},
+    /// The sum of every instance's `batchCount` plus `voxel_batches` bounds every batch list; `setInstance` keeps it.
     voxel_batches: u32 = 0,
     total_batches: u32 = 0,
     /// Free slots as a stack: pop allocates and append frees. Lowest first so the scene stays dense from 0.
@@ -1579,8 +1568,6 @@ pub const MeshletScene = struct {
 
         self.index_pool = try .initCapacity(allocator, initial_instances);
         for (0..initial_instances) |i| self.index_pool.appendAssumeCapacity(@intCast(initial_instances - 1 - i));
-        self.slot_batches = try allocator.alloc(u32, initial_instances);
-        @memset(self.slot_batches, 0);
         try self.allocInstanceBuffers(initial_instances);
         for (&self.frames) |*frame| frame.* = try self.allocFrame();
         try self.replaceBatchDevice(self.batch_capacity);
@@ -1591,7 +1578,6 @@ pub const MeshletScene = struct {
         if (self.batch_device.len > 0) self.memory.gpuOnly().free(self.batch_device);
         self.allocator.free(self.instances);
         self.freeInstanceBuffers();
-        self.allocator.free(self.slot_batches);
         self.index_pool.deinit(self.allocator);
     }
 
@@ -1686,15 +1672,21 @@ pub const MeshletScene = struct {
     /// Publishes `mesh` in its slot at the given anchor-relative chunk origin and block scale.
     pub fn writeInstance(self: *MeshletScene, mesh: MeshBuffer, transparent: bool, origin: @Vector(3, f32), scale: f32) void {
         std.debug.assert(mesh.byte_offset % @sizeOf(u32) == 0);
-        self.instances[mesh.gpu_index] = .{
+        self.setInstance(mesh.gpu_index, .{
             .origin_scale = .{ origin[0], origin[1], origin[2], scale },
             .data_word = @intCast(mesh.byte_offset / @sizeOf(u32)),
             .meshlet_count = mesh.group_ends[meshlet.group_count - 1],
             .flags = .{ .transparent = transparent },
             .group_ends = Instance.packGroupEnds(mesh.group_ends),
-        };
+        });
         self.markSlotDirty(mesh.gpu_index);
-        self.setSlotBatches(mesh.gpu_index, mesh.batchCount());
+    }
+
+    /// Replaces a slot's CPU instance and moves `total_batches` with it.
+    fn setInstance(self: *MeshletScene, gpu_index: u32, instance: Instance) void {
+        const slot = &self.instances[gpu_index];
+        self.total_batches = self.total_batches - slot.batchCount() + instance.batchCount();
+        slot.* = instance;
     }
 
     /// Activates a slot for a voxelized object. voxelize.comp writes the whole device instance for its brick before
@@ -1702,13 +1694,12 @@ pub const MeshletScene = struct {
     /// (`tryShrinkMaxAllocatedIndex` reads it) plus one partial batch per direction. `reserveVoxelBatches` covers the
     /// meshlets themselves.
     pub fn activateVoxelInstance(self: *MeshletScene, gpu_index: u32) void {
-        const instance = &self.instances[gpu_index];
-        instance.* = .inactive;
+        var instance: Instance = .inactive;
         instance.meshlet_count = voxel_brick_max_meshlets;
         instance.flags.dynamic = true;
+        self.setInstance(gpu_index, instance);
         // A release may have shrunk the bound past this slot while it was inactive.
         self.max_allocated_index = @max(self.max_allocated_index, gpu_index + 1);
-        self.setSlotBatches(gpu_index, meshlet.direction_count);
     }
 
     /// Reserves batches for every full batch of voxelized meshlets a frame can draw. The voxel meshlet pool bounds
@@ -1720,9 +1711,10 @@ pub const MeshletScene = struct {
 
     /// Deactivates a slot without freeing its index (retirement happens later).
     pub fn markInactive(self: *MeshletScene, gpu_index: u32) void {
-        self.instances[gpu_index].meshlet_count = 0;
+        var instance = self.instances[gpu_index];
+        instance.meshlet_count = 0;
+        self.setInstance(gpu_index, instance);
         self.markSlotDirty(gpu_index);
-        self.setSlotBatches(gpu_index, 0);
     }
 
     fn markSlotDirty(self: *MeshletScene, gpu_index: u32) void {
@@ -1766,11 +1758,6 @@ pub const MeshletScene = struct {
         self.tryShrinkMaxAllocatedIndex(gpu_index);
     }
 
-    fn setSlotBatches(self: *MeshletScene, gpu_index: u32, batches: u32) void {
-        self.total_batches = self.total_batches - self.slot_batches[gpu_index] + batches;
-        self.slot_batches[gpu_index] = batches;
-    }
-
     /// Grows the shared batch regions so a list holds every live batch. Frame-thread only.
     pub fn ensureBatchCapacity(self: *MeshletScene) !void {
         if (self.total_batches <= self.batch_capacity) return;
@@ -1795,11 +1782,9 @@ pub const MeshletScene = struct {
         // Growth runs on the frame thread before it records, so nothing reads the old buffers.
         try self.vk_ctx.waitSubmittedFrames();
 
-        // Each step leaves a consistent scene: the pool hands slots out only once both arrays cover them.
+        // Each step leaves a consistent scene: the pool hands slots out only once the instances cover them.
         const old_capacity = self.instances.len;
         try self.allocInstanceBuffers(new_capacity);
-        self.slot_batches = try self.allocator.realloc(self.slot_batches, new_capacity);
-        @memset(self.slot_batches[old_capacity..], 0);
         try self.index_pool.ensureTotalCapacity(self.allocator, new_capacity);
         // The pool pops from the end, so push descending to hand out the lowest new index first.
         var index = new_capacity;
@@ -1818,7 +1803,6 @@ pub const MeshletScene = struct {
         self.max_allocated_index = new_max;
     }
 
-    /// Writes this frame's globals. `faces_address` is the face buffer's device address.
     /// What `writeGlobals` takes from outside the scene.
     pub const GlobalsInputs = struct {
         /// The face buffer's device address.
@@ -1999,7 +1983,7 @@ test "initialCounters point every list at its region" {
     var scene: MeshletScene = undefined;
     scene.batch_capacity = 100;
     const lists = scene.initialCounters(4).lists;
-    for (mainLists(), [3]u32{ 0, 100, 200 }) |list, base| try std.testing.expectEqual(base, lists[list].base);
+    for (main_lists, [3]u32{ 0, 100, 200 }) |list, base| try std.testing.expectEqual(base, lists[list].base);
     try std.testing.expectEqual(@as(u32, 300), lists[grass_list].base);
     const tile_lists = shadowLists(3);
     try std.testing.expectEqual(@as(u32, 475), lists[tile_lists[0]].base);

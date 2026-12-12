@@ -575,7 +575,7 @@ pub fn renderingInfoArea(
     };
 }
 
-pub const DepthDynamicState = struct {
+const DepthDynamicState = struct {
     compare_op: vk.CompareOp,
     write: bool,
 };
@@ -657,9 +657,9 @@ pub const SingleTime = struct {
         _ = try dev.waitForFences((&self.fence)[0..1], .true, std.math.maxInt(u64));
     }
 
-    pub fn end(self: *SingleTime, io: std.Io, cmd: vk.CommandBuffer) !void {
-        self.vk_ctx.queue_mutex.lockUncancelable(io);
-        defer self.vk_ctx.queue_mutex.unlock(io);
+    pub fn end(self: *SingleTime, cmd: vk.CommandBuffer) !void {
+        self.vk_ctx.queue_mutex.lockUncancelable(self.io);
+        defer self.vk_ctx.queue_mutex.unlock(self.io);
         try self.endLocked(cmd);
     }
 };
@@ -680,7 +680,7 @@ pub fn createShaderModule(vk_ctx: *const VulkanContext, spv: []const u32) !vk.Sh
 }
 
 /// Sampler options that vary between call sites. `createSampler` fixes the rest for clamped image sampling.
-pub const SamplerOptions = struct {
+const SamplerOptions = struct {
     mag_filter: vk.Filter = .linear,
     min_filter: vk.Filter = .linear,
     mipmap_mode: vk.SamplerMipmapMode = .linear,
@@ -725,14 +725,14 @@ pub const opaque_blend_attachment: vk.PipelineColorBlendAttachmentState = .{
     .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
 };
 
-pub const DepthBias = struct {
+const DepthBias = struct {
     constant: f32 = 0,
     slope: f32 = 0,
     clamp: f32 = 0,
 };
 
 /// Graphics pipeline state that varies between passes. Cull, viewport, and scissor are always dynamic.
-pub const GraphicsPipelineDesc = struct {
+const GraphicsPipelineDesc = struct {
     geometry: Geometry,
     /// Null builds a depth-only pipeline. Pair it with empty `color_formats`.
     frag_module: ?vk.ShaderModule = null,
@@ -890,30 +890,6 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
 
 pub fn createDescriptorSetLayout(dev: DeviceProxy, vkalloc: *const vk.AllocationCallbacks, flags: vk.DescriptorSetLayoutCreateFlags, bindings: []const vk.DescriptorSetLayoutBinding) !vk.DescriptorSetLayout {
     return dev.createDescriptorSetLayout(&.{ .flags = flags, .binding_count = @intCast(bindings.len), .p_bindings = bindings.ptr }, vkalloc);
-}
-
-/// Destroys a per-frame descriptor pool and frees its descriptor-set array.
-pub fn destroyFrameDescriptorResources(dev: DeviceProxy, allocator: std.mem.Allocator, vkalloc: *const vk.AllocationCallbacks, pool: *vk.DescriptorPool, sets: *[]vk.DescriptorSet) void {
-    destroyIfValid(dev, pool, vkalloc);
-    if (sets.len > 0) {
-        allocator.free(sets.*);
-        sets.* = &.{};
-    }
-}
-
-pub fn createFrameDescriptorPool(dev: DeviceProxy, allocator: std.mem.Allocator, vkalloc: *const vk.AllocationCallbacks, pool: *vk.DescriptorPool, layout: vk.DescriptorSetLayout, sets: *[]vk.DescriptorSet, pool_sizes: []const vk.DescriptorPoolSize) !void {
-    const num_frames = VulkanContext.max_frames_in_flight;
-    pool.* = try dev.createDescriptorPool(&.{ .max_sets = @intCast(num_frames), .pool_size_count = @intCast(pool_sizes.len), .p_pool_sizes = pool_sizes.ptr }, vkalloc);
-    errdefer destroyIfValid(dev, pool, vkalloc);
-
-    sets.* = try allocator.alloc(vk.DescriptorSet, num_frames);
-    errdefer {
-        allocator.free(sets.*);
-        sets.* = &.{};
-    }
-
-    const layouts: [VulkanContext.max_frames_in_flight]vk.DescriptorSetLayout = @splat(layout);
-    try dev.allocateDescriptorSets(&.{ .descriptor_pool = pool.*, .descriptor_set_count = @intCast(num_frames), .p_set_layouts = &layouts }, sets.ptr);
 }
 
 test "computeViewProjection right axis follows yaw at any pitch" {

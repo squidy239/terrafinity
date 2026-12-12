@@ -26,7 +26,7 @@ struct ShadowCascade {
     uvec4 valid[2];
 };
 
-// Set 2 is the pushed frame set shared by every chunk pipeline: binding 0 opaque depth,
+// Set 1 is the pushed frame set shared by every chunk pipeline: binding 0 opaque depth,
 // binding 1 the shadow array + comparison sampler, binding 2 the params, binding 3 the occlusion pyramid.
 layout(set = 1, binding = 1) uniform sampler2DArrayShadow shadow_map;
 layout(set = 1, binding = 2, std140) uniform ShadowParamsBuffer {

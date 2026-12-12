@@ -42,13 +42,11 @@ float gradientNoise(ivec3 cell, vec3 fraction, uint seed) {
 // The slope along x and y, in cells, of 3D gradient noise at `fraction` inside lattice cell `cell`. The flow's fade
 // is linear.
 vec2 gradientNoiseSlope(ivec3 cell, vec3 fraction, uint seed) {
-    vec3 fade = fraction;
-    vec3 slope = vec3(1.0);
     vec2 sum = vec2(0.0);
     for (uint corner = 0u; corner < 8u; corner++) {
         vec3 offset = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
-        vec3 weight = mix(1.0 - fade, fade, offset);
-        vec3 weight_slope = mix(-slope, slope, offset);
+        vec3 weight = mix(1.0 - fraction, fraction, offset);
+        vec3 weight_slope = mix(vec3(-1.0), vec3(1.0), offset);
         vec3 gradient = latticeGradient(cornerKey(cell, corner, seed));
         float along = dot(gradient, fraction - offset);
         sum += vec2(weight_slope.x * weight.y, weight.x * weight_slope.y) * (weight.z * along) + (weight.x * weight.y * weight.z) * gradient.xy;

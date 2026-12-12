@@ -118,8 +118,17 @@ pub const Block = enum(Tag) {
 
     /// `base` of every lane.
     pub inline fn baseVector(comptime len: usize, vector: @Vector(len, Tag)) @Vector(len, Tag) {
-        const fluid = vector -% @as(@Vector(len, Tag), @splat(water_level_start - 1)) <= @as(@Vector(len, Tag), @splat(max_fluid_level));
-        return @select(Tag, fluid, @as(@Vector(len, Tag), @splat(@backingInt(Block.water_16))), vector);
+        return @select(Tag, isFluidVector(len, vector), @as(@Vector(len, Tag), @splat(@backingInt(Block.water_16))), vector);
+    }
+
+    /// `isFluid` of every lane.
+    pub inline fn isFluidVector(comptime len: usize, vector: @Vector(len, Tag)) @Vector(len, bool) {
+        return vector -% @as(@Vector(len, Tag), @splat(water_level_start - 1)) <= @as(@Vector(len, Tag), @splat(max_fluid_level));
+    }
+
+    /// Whether each lane is a fluid less than one full block deep: `water_1` up to the level below `water_16`.
+    pub inline fn isPartialFluidVector(comptime len: usize, vector: @Vector(len, Tag)) @Vector(len, bool) {
+        return vector -% @as(@Vector(len, Tag), @splat(water_level_start)) < @as(@Vector(len, Tag), @splat(max_fluid_level - 1));
     }
 
     pub inline fn isVisibleVector(comptime len: usize, vector: @Vector(len, Tag)) @Vector(len, bool) {

@@ -389,7 +389,7 @@ fn loadModels(self: *VoxelObjects, io: std.Io, single_time: *core.SingleTime, se
             .rig = rig,
         });
     }
-    try self.uploadModels(io, single_time, &data);
+    try self.uploadModels(single_time, &data);
 }
 
 /// Appends one entry per material number, in order: the base color factor, and the base color texture when there is
@@ -566,7 +566,7 @@ fn appendPrimitive(file: gltf_read.File, primitive: Gltf.Primitive, skin: Primit
 }
 
 /// Allocates the model buffers, copies `data` into them, and waits for the copy.
-fn uploadModels(self: *VoxelObjects, io: std.Io, single_time: *core.SingleTime, data: *const ModelData) !void {
+fn uploadModels(self: *VoxelObjects, single_time: *core.SingleTime, data: *const ModelData) !void {
     var sources: std.EnumArray(ModelBuffer, []const u8) = undefined;
     inline for (@typeInfo(ModelData).@"struct".field_names) |name| sources.set(@field(ModelBuffer, name), std.mem.sliceAsBytes(@field(data, name).items));
     var staging_bytes: usize = 0;
@@ -588,7 +588,7 @@ fn uploadModels(self: *VoxelObjects, io: std.Io, single_time: *core.SingleTime, 
     }
     // Later frames run on the same queue, so this barrier orders the copies before every voxelize pass.
     core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .compute_shader = true }, .{ .shader_read = true });
-    try single_time.end(io, cmd);
+    try single_time.end(cmd);
 }
 
 /// Block palette entries voxelize.comp sees for an object. Zero paints it with its model's own materials.

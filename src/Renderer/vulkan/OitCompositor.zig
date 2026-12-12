@@ -1,8 +1,6 @@
 const std = @import("std");
 const vk = @import("vulkan");
 
-const DeviceProxy = vk.DeviceProxy;
-
 const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
 const core = @import("core.zig");
 
@@ -15,7 +13,6 @@ const color_aspect: vk.ImageAspectFlags = .{ .color = true };
 /// render targets, and the barriers around the composition into the swapchain. The composite pipeline itself shares
 /// the chunk pipeline layout (`ChunkRenderer.recordComposition`), so it reads the targets through the frame set.
 pub const OitCompositor = struct {
-    dev: DeviceProxy,
     vk_ctx: *VulkanContext,
 
     accum: RenderTarget = .{},
@@ -23,7 +20,7 @@ pub const OitCompositor = struct {
     volume_weight: RenderTarget = .{},
 
     pub fn init(vk_ctx: *VulkanContext) OitCompositor {
-        return .{ .dev = vk_ctx.dev, .vk_ctx = vk_ctx };
+        return .{ .vk_ctx = vk_ctx };
     }
 
     pub fn deinit(self: *OitCompositor) void {
@@ -40,13 +37,13 @@ pub const OitCompositor = struct {
     }
 
     /// Recreates the OIT targets for the swapchain's extent.
-    pub fn recreate(self: *OitCompositor, extent: vk.Extent2D) !void {
+    pub fn recreate(self: *OitCompositor) !void {
         self.destroyTargets();
         const oit_usage: vk.ImageUsageFlags = .{ .color_attachment = true, .sampled = true };
         const oit_formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16g16_sfloat };
         errdefer self.destroyTargets();
         for (self.oitTargets(), oit_formats) |target, format| {
-            target.* = try core.createImageWithMemory(self.vk_ctx, extent, format, oit_usage, color_aspect, .{ .@"1" = true });
+            target.* = try core.createImageWithMemory(self.vk_ctx, self.vk_ctx.swapchain_extent, format, oit_usage, color_aspect, .{ .@"1" = true });
         }
     }
 
@@ -70,16 +67,16 @@ pub const OitCompositor = struct {
             .{ .color_attachment_write = true, .color_attachment_read = true },
             color_aspect,
         );
-        core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, &barriers);
+        core.pipelineBarrier(cmd, self.vk_ctx.dev, vk.ImageMemoryBarrier2, &barriers);
 
         const swapchain_attachment = core.renderingAttachmentColor(output_view, .dont_care, .{ 0.0, 0.0, 0.0, 0.0 });
-        self.dev.cmdBeginRendering(cmd, &core.renderingInfo(self.vk_ctx.swapchain_extent, &.{swapchain_attachment}, null));
+        self.vk_ctx.dev.cmdBeginRendering(cmd, &core.renderingInfo(self.vk_ctx.swapchain_extent, &.{swapchain_attachment}, null));
     }
 
     /// Ends the composition and moves `output_image` to the present layout.
     pub fn endComposition(self: *OitCompositor, cmd: vk.CommandBuffer, output_image: vk.Image) void {
-        self.dev.cmdEndRendering(cmd);
-        core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(output_image, .color_attachment_optimal, .present_src_khr, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color_attachment_output = true }, .{}, color_aspect))[0..1]);
+        self.vk_ctx.dev.cmdEndRendering(cmd);
+        core.pipelineBarrier(cmd, self.vk_ctx.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(output_image, .color_attachment_optimal, .present_src_khr, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color_attachment_output = true }, .{}, color_aspect))[0..1]);
     }
 };
 

@@ -103,7 +103,7 @@ pub const BlockMaterials = struct {
         // `single_time.end` waits for the copy's fence, so every later frame's read sees it.
         const cmd = try single_time.begin();
         materials.recordUpload(self.memory, self.dev, cmd);
-        try single_time.end(io, cmd);
+        try single_time.end(cmd);
 
         self.materials = materials;
     }

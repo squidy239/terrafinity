@@ -219,10 +219,7 @@ pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, assets: MoonTexture.
 
 pub fn deinit(self: *SkyRenderer) void {
     self.moon.deinit(self.memory);
-    for (&self.params) |*params| {
-        params.deinit(self.memory);
-        params.* = .{};
-    }
+    for (self.params) |params| params.deinit(self.memory);
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
     core.destroyIfValid(self.dev, &self.pipeline_layout, &self.vk_ctx.vkalloc);
 }

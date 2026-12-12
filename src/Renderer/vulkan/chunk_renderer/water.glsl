@@ -190,12 +190,6 @@ float volumeLight(uint material, vec3 frag_pos) {
     return 1.0;
 }
 
-// The depth the sunlight lighting `bed` crossed below a surface at camera-relative height `surface_y`. A bed takes it
-// on top of its view ray, seen from above or from inside the medium alike.
-float bedDepth(vec3 bed, float surface_y) {
-    return max(surface_y - bed.y, 0.0);
-}
-
 // The optical depth, per unit of absorption, a face of `mat` at view depth `depth` adds to its pixel: entering (front)
 // it adds the material's density over the ray from the face to the opaque background at raw depth `raw`, and exiting
 // it subtracts that, so every pair leaves only the part of the ray inside the volume. `slant` is the ray length per
@@ -205,7 +199,7 @@ float faceOpticalDepth(Material mat, float raw, float depth, float slant, bool f
     float distance = backgroundDistance(raw, depth, slant) * (front ? 1.0 : -1.0);
     // Only a body with a surface (water) runs on down to its bed. A material without one, like a cloud, is a volume
     // with air below it, so its top faces would add a slab of depth down to the ground that reads as a surface.
-    if (front && top && raw > 0.0 && mat.reflectance > 0.0) distance += bedDepth(bed, face_y);
+    if (front && top && raw > 0.0 && mat.reflectance > 0.0) distance += max(face_y - bed.y, 0.0);
     return clamp(distance * mat.density, -max_optical_depth, max_optical_depth);
 }
 

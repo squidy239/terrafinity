@@ -91,11 +91,9 @@ const CloudBuffers = struct {
 const GrassWind = struct {
     memory: *gpu.GpuMemory,
     cells: []u32,
-    address: u64,
 
-    fn init(memory: *gpu.GpuMemory, dev: DeviceProxy) !GrassWind {
-        const cells = try memory.gpuOnly().alloc(u32, gpu.grass_wind_max_cells * gpu.grass_wind_max_cells);
-        return .{ .memory = memory, .cells = cells, .address = memory.deviceAddress(dev, .gpu_only, cells.ptr) };
+    fn init(memory: *gpu.GpuMemory) !GrassWind {
+        return .{ .memory = memory, .cells = try memory.gpuOnly().alloc(u32, gpu.grass_wind_max_cells * gpu.grass_wind_max_cells) };
     }
 
     fn deinit(self: GrassWind) void {
@@ -252,7 +250,7 @@ voxel_objects: VoxelObjects,
 grass_wind: GrassWind,
 cloud_buffers: CloudBuffers,
 pipelines: Pipelines = .{},
-meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
+meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32) = .init,
 pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
 pending_uploads_queue_buffer: [pending_queue_size]PendingMeshUpload = undefined,
 peeked_upload: ?PendingMeshUpload = null,
@@ -261,12 +259,11 @@ submission_batch: SubmissionBatch = .{},
 submit_order_mutex: std.Io.Mutex = .init,
 retire_mutex: std.Io.Mutex = .init,
 retired_meshes_mutex: std.Io.Mutex = .init,
-retired_meshes: std.ArrayList(RetiredMeshEntry) = undefined,
+retired_meshes: std.ArrayList(RetiredMeshEntry) = .empty,
 /// Recorded publications, under `retire_mutex`.
-pending_publications: std.ArrayList(Publication) = undefined,
-/// Frame-thread-only backlog in record order. Publications before `publish_head` already applied.
-publish_scratch: std.ArrayList(Publication) = undefined,
-publish_head: usize = 0,
+pending_publications: std.ArrayList(Publication) = .empty,
+/// Frame-thread-only backlog in record order, applied from the front.
+publish_backlog: std.Deque(Publication) = .empty,
 /// Frame-thread-only: the keys that hold a mesh once every taken publication applies. At a
 /// remove's turn it matches `meshes`, so it drops a remove of any other key without applying it.
 shown_keys: KeySet = .empty,
@@ -301,10 +298,6 @@ pub fn init(
         .oit = oit,
         .shadow = shadow,
         .pyramid = pyramid,
-        .meshes = .init,
-        .retired_meshes = .empty,
-        .pending_publications = .empty,
-        .publish_scratch = .empty,
         .texture_manager = undefined,
         .block_materials = undefined,
         .voxel_objects = undefined,
@@ -331,7 +324,7 @@ pub fn init(
     try self.voxel_objects.init(io, allocator, vk_ctx, memory, single_time, selected_pack);
     errdefer self.voxel_objects.deinit();
 
-    self.grass_wind = try .init(memory, vk_ctx.dev);
+    self.grass_wind = try .init(memory);
     errdefer self.grass_wind.deinit();
 
     self.cloud_buffers = try .init(memory);
@@ -368,8 +361,9 @@ pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
     collectPublications(self.allocator, self.pending_publications.items, &regions);
     self.pending_publications.deinit(self.allocator);
     // publishPending keeps unapplied publications here. Collect those meshes too.
-    collectPublications(self.allocator, self.publish_scratch.items[self.publish_head..], &regions);
-    self.publish_scratch.deinit(self.allocator);
+    var backlog = self.publish_backlog.iterator();
+    while (backlog.next()) |publication| collectPublications(self.allocator, &.{publication}, &regions);
+    self.publish_backlog.deinit(self.allocator);
     self.shown_keys.deinit(self.allocator);
 
     var it = self.meshes.iterator();
@@ -453,7 +447,7 @@ pub fn hasMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos) bool {
 }
 
 /// Records an upload of both mesh halves, or a clear when both hold no meshlet.
-pub fn addMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, opaque_mesh: *const meshlet.Mesh, transparent_mesh: *const meshlet.Mesh) !void {
+fn addMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, opaque_mesh: *const meshlet.Mesh, transparent_mesh: *const meshlet.Mesh) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "addMesh" });
     defer zone.end();
 
@@ -831,54 +825,39 @@ pub fn publishPending(self: *ChunkRenderer, io: std.Io) void {
     self.applyBacklog(io);
 }
 
-/// Moves the drain's publications behind the unapplied backlog.
+/// Moves the drain's publications behind the unapplied backlog, dropping the removes that would remove nothing.
 fn takePublications(self: *ChunkRenderer, io: std.Io) void {
-    const start = self.publish_scratch.items.len;
-    {
-        // A retire pass can hold the lock for milliseconds, so skip a take rather than stall
-        // the frame, but wait once `max_take_skips` frames in a row skipped so nothing starves.
-        if (!self.retire_mutex.tryLock()) {
-            if (self.take_skips < max_take_skips) {
-                self.take_skips += 1;
-                return;
-            }
-            self.retire_mutex.lockUncancelable(io);
+    // A retire pass can hold the lock for milliseconds, so skip a take rather than stall
+    // the frame, but wait once `max_take_skips` frames in a row skipped so nothing starves.
+    if (!self.retire_mutex.tryLock()) {
+        if (self.take_skips < max_take_skips) {
+            self.take_skips += 1;
+            return;
         }
-        self.take_skips = 0;
-        defer self.retire_mutex.unlock(io);
-        const recorded = &self.pending_publications;
-        // A failed reserve leaves the publications with the drain until a later frame. Each
-        // taken publication adds at most one shown key.
-        self.shown_keys.ensureUnusedCapacity(self.allocator, @intCast(recorded.items.len)) catch return;
-        if (start == 0) {
-            // Swap whole lists, never steal a slice: the drain keeps appending to its own buffer.
-            std.mem.swap(std.ArrayList(Publication), &self.publish_scratch, recorded);
-        } else {
-            self.publish_scratch.appendSlice(self.allocator, recorded.items) catch return;
-            recorded.clearRetainingCapacity();
-        }
+        self.retire_mutex.lockUncancelable(io);
     }
-    const kept = dropNoOpRemoves(&self.shown_keys, self.publish_scratch.items[start..]);
-    self.publish_scratch.items.len = start + kept;
+    self.take_skips = 0;
+    defer self.retire_mutex.unlock(io);
+    const recorded = &self.pending_publications;
+    // A failed reserve leaves the publications with the drain until a later frame. Each
+    // taken publication adds at most one shown key.
+    self.shown_keys.ensureUnusedCapacity(self.allocator, @intCast(recorded.items.len)) catch return;
+    self.publish_backlog.ensureUnusedCapacity(self.allocator, recorded.items.len) catch return;
+    for (recorded.items) |publication| if (keepsPublication(&self.shown_keys, publication)) self.publish_backlog.pushBackAssumeCapacity(publication);
+    recorded.clearRetainingCapacity();
 }
 
 const KeySet = std.AutoHashMapUnmanaged(RenderBufferKey, void);
 
-/// Tracks the keys the newly taken publications leave shown, in record order, and compacts
-/// `taken` to the publications that change something: a remove of a key that is not shown
-/// would remove nothing. `shown` must have room for one insert per publication.
-fn dropNoOpRemoves(shown: *KeySet, taken: []Publication) usize {
-    var kept: usize = 0;
-    for (taken) |publication| {
-        switch (publication) {
-            .retire => |retire| shown.putAssumeCapacity(retire.key, {}),
-            .remove => |key| if (!shown.remove(key)) continue,
-            .free_index => {},
-        }
-        taken[kept] = publication;
-        kept += 1;
+/// Tracks the key the publication leaves shown, in record order, and returns whether it changes
+/// something: a remove of a key that is not shown would remove nothing. `shown` must have room for one insert.
+fn keepsPublication(shown: *KeySet, publication: Publication) bool {
+    switch (publication) {
+        .retire => |retire| shown.putAssumeCapacity(retire.key, {}),
+        .remove => |key| return shown.remove(key),
+        .free_index => {},
     }
-    return kept;
+    return true;
 }
 
 /// Applies publications in record order until `publish_budget_ns` runs out.
@@ -887,29 +866,19 @@ fn applyBacklog(self: *ChunkRenderer, io: std.Io) void {
     // Each publication retires at most one mesh. Reserving a batch at a time takes one lock per
     // batch and keeps every append below infallible.
     var reserved: usize = 0;
-    while (self.publish_head < self.publish_scratch.items.len) {
+    while (self.publish_backlog.frontPtr()) |publication| {
         if (reserved == 0) {
             self.reserveRetiredMeshes(io, publish_reserve_batch) catch |err| return logPublishRetry(err);
             reserved = publish_reserve_batch;
         }
-        self.applyPublication(io, self.publish_scratch.items[self.publish_head]) catch |err| {
+        self.applyPublication(io, publication.*) catch |err| {
             logPublishRetry(err);
             break;
         };
-        self.publish_head += 1;
+        _ = self.publish_backlog.popFront();
         reserved -= 1;
         if (std.Io.Timestamp.now(io, .awake).nanoseconds >= deadline) break;
     }
-    self.compactBacklog();
-}
-
-/// Drops the applied prefix once it outgrows the rest, so each publication moves O(1) times.
-fn compactBacklog(self: *ChunkRenderer) void {
-    const remaining = self.publish_scratch.items.len - self.publish_head;
-    if (remaining > self.publish_head) return;
-    @memmove(self.publish_scratch.items[0..remaining], self.publish_scratch.items[self.publish_head..]);
-    self.publish_scratch.items.len = remaining;
-    self.publish_head = 0;
 }
 
 fn logPublishRetry(err: anyerror) void {
@@ -1484,7 +1453,7 @@ pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     self.recordGrassWind(ctx);
     self.recordClouds(ctx);
 
-    const main_lists = gpu.mainLists();
+    const main_lists = gpu.main_lists;
     {
         const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "cull" });
         defer gpu_zone.end();
@@ -1559,7 +1528,7 @@ fn recordLateOcclusion(self: *ChunkRenderer, ctx: *const PassContext, list: u32,
 /// Writes this frame's globals, the main view, and one view per scheduled shadow tile.
 fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: bool) void {
     var grass = ctx.grass;
-    grass.wind = self.grass_wind.address;
+    grass.wind = self.grass_wind.memory.deviceAddress(self.dev, .gpu_only, self.grass_wind.cells.ptr);
     self.scene.writeGlobals(ctx.frame_idx, .{
         .faces = gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset,
         .voxel = self.voxel_objects.globalsAddresses(ctx.frame_idx),
@@ -1590,7 +1559,7 @@ fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: b
         .flags = .{ .occlusion = hiz_enabled, .shadow = false },
         .direction_mask = gpu.View.all_directions,
         .visibility_bit = 0,
-        .lists = gpu.mainLists(),
+        .lists = gpu.main_lists,
     });
     for (self.shadow.frameTiles(), 0..) |tile, slot| self.scene.writeView(ctx.frame_idx, shadowViewIndex(@intCast(slot)), tile.view);
 }
@@ -1822,7 +1791,7 @@ fn testRetire(key: RenderBufferKey) Publication {
     return .{ .retire = .{ .mesh = mesh, .key = key } };
 }
 
-test "dropNoOpRemoves drops removes of keys that are not shown at their turn" {
+test "keepsPublication drops removes of keys that are not shown at their turn" {
     const gpa = std.testing.allocator;
     var shown: KeySet = .empty;
     defer shown.deinit(gpa);
@@ -1831,17 +1800,22 @@ test "dropNoOpRemoves drops removes of keys that are not shown at their turn" {
     const water: RenderBufferKey = .{ .transparent = chunk_pos };
 
     // The water retire lands between the two water removes, so only the later one stays.
-    var taken: [7]Publication = .{ testRetire(solid), .{ .remove = water }, testRetire(water), .{ .remove = water }, .{ .remove = solid }, .{ .free_index = 7 }, .{ .remove = solid } };
-    try shown.ensureUnusedCapacity(gpa, taken.len);
-    const kept = dropNoOpRemoves(&shown, &taken);
+    const taken: [7]Publication = .{ testRetire(solid), .{ .remove = water }, testRetire(water), .{ .remove = water }, .{ .remove = solid }, .{ .free_index = 7 }, .{ .remove = solid } };
     const expected: [5]Publication = .{ testRetire(solid), testRetire(water), .{ .remove = water }, .{ .remove = solid }, .{ .free_index = 7 } };
-    try std.testing.expectEqualDeep(&expected, taken[0..kept]);
+    try shown.ensureUnusedCapacity(gpa, taken.len);
+    var kept: usize = 0;
+    for (taken) |publication| {
+        if (!keepsPublication(&shown, publication)) continue;
+        try std.testing.expectEqualDeep(expected[kept], publication);
+        kept += 1;
+    }
+    try std.testing.expectEqual(expected.len, kept);
     try std.testing.expectEqual(@as(u32, 0), shown.count());
 
     // Shown keys carry over to later takes.
-    var later: [2]Publication = .{ testRetire(solid), .{ .remove = solid } };
-    try shown.ensureUnusedCapacity(gpa, later.len);
-    try std.testing.expectEqual(@as(usize, 2), dropNoOpRemoves(&shown, &later));
+    try shown.ensureUnusedCapacity(gpa, 2);
+    try std.testing.expect(keepsPublication(&shown, testRetire(solid)));
+    try std.testing.expect(keepsPublication(&shown, .{ .remove = solid }));
 }
 
 test {

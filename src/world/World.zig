@@ -233,10 +233,12 @@ pub fn loadChunk(
     chunk_pos: ChunkPos,
     structures: bool,
 ) error{ OutOfMemory, Unrecoverable, Canceled }!*Chunk {
-    const zone = tracy.Zone.begin(.{ .src = @src() });
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "World.loadChunk" });
     defer zone.end();
 
     const chunk = try self.fetchChunk(io, chunk_pos) orelse blk: {
+        const zone_miss = tracy.Zone.begin(.{ .src = @src(), .name = "loadChunk_miss" });
+        defer zone_miss.end();
         var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
         const encoding, const metadata = try self.getBlocks(io, allocator, chunk_pos, &grid_buffer);
         const new_chunk: Chunk = .{
@@ -861,6 +863,8 @@ fn getBlocks(
     chunk_pos: ChunkPos,
     grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block,
 ) error{ Unrecoverable, OutOfMemory, Canceled }!struct { Chunk.Encoding, ChunkSource.GetBlocksMetadata } {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "World.getBlocks" });
+    defer zone.end();
     var encoding: Chunk.Encoding = .{ .uniform = .null };
     for (self.chunk_sources) |source| {
         if (source) |s| if (s.getBlocks) |get_blocks_fn| {

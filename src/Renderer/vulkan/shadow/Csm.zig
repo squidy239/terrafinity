@@ -8,7 +8,7 @@ pub const max_cascades = 31;
 /// Largest tile grid per cascade. The shader's valid mask holds 256 bits.
 pub const max_tiles_per_side = 16;
 /// A window must be wider than the drift band it moves by (`recenter_tiles` each way).
-pub const min_tiles_per_side = 2;
+const min_tiles_per_side = 2;
 /// Bounds of the shadow map side the settings allow.
 pub const min_map_size = 512;
 pub const max_map_size = 8192;
@@ -17,7 +17,7 @@ pub const min_tile_size = 64;
 pub const min_budget_ms = 0.1;
 /// Memory the depth array may take. Over it, the settings trim the cascade count instead of
 /// letting the allocation fail. The default 4096 map with 12 cascades needs 832 MiB.
-pub const max_image_bytes = 1 << 30;
+const max_image_bytes = 1 << 30;
 /// Bytes per texel of the widest depth format `pickDepthFormat` may fall back to.
 const max_texel_bytes = 4;
 
@@ -39,7 +39,7 @@ const degenerate_length_eps: f32 = 1e-6;
 
 /// Tiles the camera may drift from the window center before it moves. The value is past half a
 /// tile, so an oscillating camera does not redraw a row each frame.
-pub const recenter_tiles: f64 = 0.625;
+const recenter_tiles: f64 = 0.625;
 
 /// Live-editable quality and cost knobs. The defaults mirror Config.zon, and an image change needs `recreate()`.
 pub const ShadowConfig = struct {

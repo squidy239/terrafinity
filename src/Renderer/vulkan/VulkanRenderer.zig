@@ -2,7 +2,6 @@ const std = @import("std");
 
 const tracy = @import("tracy");
 const vk = @import("vulkan");
-const DeviceProxy = vk.DeviceProxy;
 
 const Renderer = @import("../../Renderer.zig");
 const FrameDrawContext = Renderer.FrameDrawContext;
@@ -73,7 +72,6 @@ const FrameDebugStats = struct {
 pub const VulkanRenderer = @This();
 
 vk_ctx: *VulkanContext,
-dev: DeviceProxy,
 
 targets: core.SceneTargets = .{},
 
@@ -101,7 +99,6 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
 
     self.* = .{
         .vk_ctx = vk_ctx,
-        .dev = vk_ctx.dev,
         .render_options = render_options,
         .render_options_lock = render_options_lock,
         .interface = undefined,
@@ -126,7 +123,7 @@ pub fn init(self: *VulkanRenderer, io: std.Io, allocator: std.mem.Allocator, vk_
     errdefer self.shadow.deinit();
 
     const options = self.snapshotOptions(io);
-    try self.shadow.recreate(io, options.shadow);
+    try self.shadow.recreate(options.shadow);
 
     self.oit = .init(vk_ctx);
     errdefer self.oit.deinit();
@@ -158,12 +155,12 @@ pub fn deinit(self: *VulkanRenderer, io: std.Io) void {
         defer self.vk_ctx.transfer_queue_mutex.unlock(io);
         self.vk_ctx.queue_mutex.lockUncancelable(io);
         defer self.vk_ctx.queue_mutex.unlock(io);
-        self.dev.deviceWaitIdle() catch {
+        self.vk_ctx.dev.deviceWaitIdle() catch {
             @panic("VulkanRenderer.deinit: deviceWaitIdle failed - cannot safely release GPU resources");
         };
 
-        self.dev.resetCommandPool(self.vk_ctx.upload_command_pool, .{}) catch |err| std.log.err("upload command pool reset failed during deinit: {}", .{err});
-        self.dev.resetCommandPool(self.vk_ctx.command_pool, .{ .release_resources = true }) catch |err| std.log.err("command pool reset failed during deinit: {}", .{err});
+        self.vk_ctx.dev.resetCommandPool(self.vk_ctx.upload_command_pool, .{}) catch |err| std.log.err("upload command pool reset failed during deinit: {}", .{err});
+        self.vk_ctx.dev.resetCommandPool(self.vk_ctx.command_pool, .{ .release_resources = true }) catch |err| std.log.err("command pool reset failed during deinit: {}", .{err});
         // The UI command pool stays as it is: main owns it and may be mid-recording when deinit
         // runs from a failed openGame in the UI record path. A reset faults the next drawClippedTriangles.
         self.single_time.deinit();
@@ -193,7 +190,7 @@ fn recreateSwapchainResourcesLocked(self: *VulkanRenderer, io: std.Io) !void {
     const options = self.snapshotOptions(io);
 
     try self.vk_ctx.waitSubmittedFrames();
-    try self.dev.resetCommandPool(self.vk_ctx.command_pool, .{});
+    try self.vk_ctx.dev.resetCommandPool(self.vk_ctx.command_pool, .{});
 
     const old_swapchain = self.vk_ctx.swapchain;
     try self.vk_ctx.createSwapchainLocked(io, options.present_mode);
@@ -205,16 +202,17 @@ fn recreateSwapchainResourcesLocked(self: *VulkanRenderer, io: std.Io) !void {
 
     self.targets.destroy(self.vk_ctx);
 
-    const msaa_samples = try self.createRenderTargets(io, self.vk_ctx.swapchain_extent, options.anti_aliasing);
+    const msaa_samples = try self.createRenderTargets(options.anti_aliasing);
     try self.chunk.createPipelines(self.targets.depth_format, msaa_samples);
     try self.sky.createPipelines(msaa_samples);
 }
 
 /// Creates the scene targets and returns the sample count the scene pipelines draw with.
-fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, anti_aliasing: Renderer.AntiAliasing) !vk.SampleCountFlags {
+fn createRenderTargets(self: *VulkanRenderer, anti_aliasing: Renderer.AntiAliasing) !vk.SampleCountFlags {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createRenderTargets" });
     defer zone.end();
     const targets = &self.targets;
+    const extent = self.vk_ctx.swapchain_extent;
     errdefer targets.destroy(self.vk_ctx);
 
     // Nothing uses stencil, so a depth-only format comes first: less bandwidth, and float depth suits reversed-Z.
@@ -238,9 +236,9 @@ fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, a
     const msaa_samples = core.sampleCountToFlags(sample_count);
 
     targets.color = try core.createImageWithMemory(self.vk_ctx, extent, self.vk_ctx.swapchain_format, .{ .color_attachment = true, .sampled = true }, .{ .color = true }, .{ .@"1" = true });
-
+terrafinity — zig build --zig-lib=/home…
     targets.depth = try core.createImageWithMemory(self.vk_ctx, extent, targets.depth_format, .{ .depth_stencil_attachment = true, .sampled = true }, targets.depthAspectMask(), .{ .@"1" = true });
-    targets.depth_sampled_view = try self.dev.createImageView(&core.imageViewCreateInfo(targets.depth.image, targets.depth_format, .{ .depth = true }), &self.vk_ctx.vkalloc);
+    targets.depth_sampled_view = try self.vk_ctx.dev.createImageView(&core.imageViewCreateInfo(targets.depth.image, targets.depth_format, .{ .depth = true }), &self.vk_ctx.vkalloc);
 
     if (sample_count > 1) {
         // Set before the depth target so the errdefer destroys the color target if it fails.
@@ -255,9 +253,9 @@ fn createRenderTargets(self: *VulkanRenderer, io: std.Io, extent: vk.Extent2D, a
         std.log.info("VulkanRenderer: MSAA disabled", .{});
     }
 
-    try self.pyramid.recreate(io, extent);
+    try self.pyramid.recreate(extent);
 
-    try self.oit.recreate(extent);
+    try self.oit.recreate();
 
     std.log.info("VulkanRenderer.createRenderTargets: SUCCESS - Created render targets: color {any}, depth {any}, msaa {any}, accum {any}, reveal {any}\n", .{ targets.color.image, targets.depth.image, targets.msaa, self.oit.accum.image, self.oit.reveal.image });
     return msaa_samples;
@@ -293,6 +291,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     defer zone.end();
 
     const current_frame = frame_ctx.frame_index;
+    const dev = self.vk_ctx.dev;
 
     // The drain runs on a background task: publish before starting the next pass, or a pass
     // first holds `retire_mutex` while the publish waits for it.
@@ -310,7 +309,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     const projview = core.computeViewProjection(view_front, aspect, fov);
 
     // No-op when unchanged. Must run before any command buffer records.
-    try self.shadow.recreate(io, options.shadow);
+    try self.shadow.recreate(options.shadow);
 
     // Off-screen objects take no voxelize work, pool space, or scene slots: `prepareVoxelObjects`
     // culls first. `beginFrame` waited on this slot, so its voxel demand readback is complete.
@@ -318,9 +317,9 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
     // `prepareVoxelObjects` and `publishPending` add to the batch total checked here.
     try self.scene.ensureBatchCapacity();
 
-    try self.dev.resetCommandBuffer(frame_ctx.cmd_buffer, .{});
-    try self.dev.beginCommandBuffer(frame_ctx.cmd_buffer, &.{ .flags = .{ .one_time_submit = true }, .p_inheritance_info = null });
-    errdefer self.dev.endCommandBuffer(frame_ctx.cmd_buffer) catch |err| std.log.err("VulkanRenderer: endCommandBuffer during unwind failed: {any}", .{err});
+    try dev.resetCommandBuffer(frame_ctx.cmd_buffer, .{});
+    try dev.beginCommandBuffer(frame_ctx.cmd_buffer, &.{ .flags = .{ .one_time_submit = true }, .p_inheritance_info = null });
+    errdefer dev.endCommandBuffer(frame_ctx.cmd_buffer) catch |err| std.log.err("VulkanRenderer: endCommandBuffer during unwind failed: {any}", .{err});
     self.vk_ctx.gpu_profiler.resetFrame(frame_ctx.cmd_buffer, current_frame);
 
     const frame_start_ns: u64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
@@ -375,7 +374,7 @@ fn draw(self: *VulkanRenderer, io: std.Io, frame_ctx: FrameDrawContext, scene: R
 
     self.publishFrameStats(io, view_pos, view_front, frame_start_ns);
 
-    try self.dev.endCommandBuffer(frame_ctx.cmd_buffer);
+    try dev.endCommandBuffer(frame_ctx.cmd_buffer);
 }
 
 /// The grass shaders' inputs from the saved options and the loaded block `materials`, with every value in the range the

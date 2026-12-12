@@ -68,7 +68,7 @@ pub fn init(dev: vk.DeviceProxy, memory: *gpu.GpuMemory, assets: Assets) !MoonTe
     const copy: vk.BufferCopy = .{ .src_offset = src.offset, .dst_offset = dst.offset, .size = texel_bytes.len };
     dev.cmdCopyBuffer(cmd, src.buffer, dst.buffer, (&copy)[0..1]);
     // `end` waits for the copy, so the staging slice is free to release after it.
-    try assets.single_time.end(io, cmd);
+    try assets.single_time.end(cmd);
     return .{ .texels = texels };
 }
 

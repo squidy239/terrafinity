@@ -5,7 +5,7 @@
 
 #extension GL_EXT_buffer_reference : require
 
-// The moon's RGBA8 texels, rows top first (`SkyRenderer.loadMoon`).
+// The moon's RGBA8 texels, rows top first (`MoonTexture`).
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer MoonTexels {
     uint texels[];
 };

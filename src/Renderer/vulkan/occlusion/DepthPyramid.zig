@@ -45,7 +45,7 @@ pub const Mips = struct {
     }
 
     /// Mip `mip` is the source halved `mip + 1` times.
-    pub fn mipExtent(self: Mips, mip: usize) vk.Extent2D {
+    fn mipExtent(self: Mips, mip: usize) vk.Extent2D {
         return .{ .width = @max(1, self.source_extent.width >> @intCast(mip + 1)), .height = @max(1, self.source_extent.height >> @intCast(mip + 1)) };
     }
 
@@ -56,14 +56,14 @@ pub const Mips = struct {
 };
 
 /// The depth region a build reduces into mip 0. Its extent is the pyramid's `source_extent`.
-pub const Source = struct {
+const Source = struct {
     view: vk.ImageView,
     layout: vk.ImageLayout,
     offset: [2]u32 = .{ 0, 0 },
 };
 
 /// The reduce direction: reversed-Z depth reduces with MIN (far is 0.0), shadow tiles with MAX (far is 1.0).
-pub const Reduce = enum(u32) {
+const Reduce = enum(u32) {
     min = 0,
     max = 1,
 };
@@ -132,18 +132,18 @@ pub fn deinit(self: *DepthPyramid) void {
 }
 
 /// (Re)creates the main pyramid for `depth_extent`. The caller must guarantee device idle.
-pub fn recreate(self: *DepthPyramid, io: std.Io, depth_extent: vk.Extent2D) !void {
+pub fn recreate(self: *DepthPyramid, depth_extent: vk.Extent2D) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "DepthPyramid.recreate" });
     defer zone.end();
     if (std.meta.eql(depth_extent, self.main.source_extent)) return;
 
     self.destroyMips(&self.main);
-    self.main = try self.createMips(io, depth_extent, .min);
+    self.main = try self.createMips(depth_extent, .min);
     std.log.info("DepthPyramid.recreate: pyramid image {any}", .{self.main.image});
 }
 
 /// Creates a pyramid for `source_extent` whose builds reduce with `reduce`. The caller must guarantee device idle.
-pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, reduce: Reduce) !Mips {
+pub fn createMips(self: *DepthPyramid, source_extent: vk.Extent2D, reduce: Reduce) !Mips {
     var mips: Mips = .{ .source_extent = source_extent, .reduce = reduce };
     errdefer self.destroyMips(&mips);
     const extent = mips.mipExtent(0);
@@ -177,7 +177,7 @@ pub fn createMips(self: *DepthPyramid, io: std.Io, source_extent: vk.Extent2D, r
     // leaves behind. Contents stay undefined: an occlusion test only reads a pyramid built earlier in the frame.
     const cmd = try self.single_time.begin();
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&core.imageBarrier2Range(mips.image, fullRange(mips), .undefined, .shader_read_only_optimal, .{ .top_of_pipe = true }, .{}, occlusion_readers, .{ .shader_read = true }))[0..1]);
-    try self.single_time.end(io, cmd);
+    try self.single_time.end(cmd);
     return mips;
 }
 
