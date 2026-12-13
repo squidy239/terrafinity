@@ -103,7 +103,7 @@ pub const DebugOverlay = struct {
 
 pub const RenderOptions = struct {
     fov: f32 = 90,
-    day_length_sec: f32 = 100000000,
+    day_length_sec: f32 = 1000000,
     present_mode: VulkanContext.PresentMode = .mailbox,
     selected_pack: []const u8 = "default",
     inside_transparent: bool = false,
@@ -128,20 +128,20 @@ pub const CloudOptions = struct {
     base_altitude: i32 = 300,
     top_altitude: i32 = 640,
     /// How far each cloud bottom extends below the original base, as a multiple of that column's noise height.
-    bottom_extension: f32 = 0.1,
+    bottom_extension: f32 = 0.2,
     /// Direct-light extinction per block below a cloud's top. Zero keeps every level equally bright.
-    bottom_darkness: f32 = 0.005,
+    bottom_darkness: f32 = 0,
     /// How much of the sky the clouds cover, from 0 (none) to 1 (overcast).
-    coverage: f32 = 0.54,
+    coverage: f32 = 0.64,
     /// How thick the cloud volume is: the `cloud` material's density, which this replaces every frame.
-    density: f32 = 0.2,
+    density: f32 = 0.03,
     /// The nearest level's cloud cube size as subdivisions of a block, as for grass: cubes are 2^-subdivisions blocks
     /// wide, so 0 gives whole blocks and each step below 0 doubles them (-2 is 4 blocks).
     subdivisions: i32 = -3,
     /// Levels of detail, as for grass: each level farther out has one subdivision fewer, down to `end_subdivisions`
     /// (never above `subdivisions`), at most `max_levels`. The nearest level reaches `lod_near_radius` blocks, the last
     /// `radius`, and `lod_lambda` blends the splits between even (0) and logarithmic (1) spacing.
-    end_subdivisions: i32 = -6,
+    end_subdivisions: i32 = -7,
     lod_near_radius: f32 = 1024,
     lod_lambda: f32 = 1,
     /// The size in blocks of the largest cloud shapes.
@@ -151,7 +151,7 @@ pub const CloudOptions = struct {
     /// points per noise cell (`feature_size`).
     lattice_spacing: f32 = 3,
     /// Layers of finer detail, each twice as fine and half as strong as the last.
-    octaves: u32 = 3,
+    octaves: u32 = 5,
     /// How slowly the clouds change shape: the seconds the noise takes per time step, a quarter of its time cell.
     morph_seconds: f32 = 20,
     /// The swirling flow that moves the clouds: the curl of a smooth noise, so clouds swirl and shear without bunching.
@@ -161,8 +161,8 @@ pub const CloudOptions = struct {
     /// The clouds follow the flow for `flow_cycle_seconds`, then blend smoothly into a fresh trace, so a longer cycle
     /// carries them farther before the blend but lets eddies wind them up more.
     flow_size: f32 = 64000,
-    flow_speed: f32 = 64,
-    flow_seconds: f32 = 20,
+    flow_speed: f32 = 4,
+    flow_seconds: f32 = 40,
     flow_cycle_seconds: f32 = 64,
     flow_octaves: u32 = 2,
     /// Clouds dim direct light on everything below them.
@@ -172,7 +172,7 @@ pub const CloudOptions = struct {
     shadow_strength: f32 = 1,
     /// The fraction of direct light that passes through clouds regardless of thickness: 0 is the full cloud shadow,
     /// 1 lets everything through.
-    light_transmission: f32 = 0,
+    light_transmission: f32 = 0.55,
 
     /// The finest and coarsest cube sizes the settings allow.
     pub const max_subdivisions = 10;
@@ -188,13 +188,13 @@ pub const GrassOptions = struct {
     enabled: bool = true,
     /// Blocks from the camera within which grass draws: the far end of the last level of detail. Chunks of every
     /// streaming level draw it, on their own larger blocks.
-    radius: f32 = 256,
+    radius: f32 = 512,
     /// How much grass grows out of each open top or side face of a grass block: the share of the face the blades'
     /// roots cover. It does not depend on the blades' height, and coarser cubes give fewer, thicker blades covering the
     /// same share. Up to 4^subdivisions blades stand apart on a face; more share sub-cells.
     density: f32 = 0.1,
     /// How far, in blocks, the wind leans a blade's tip at most.
-    sway: f32 = 0.5,
+    sway: f32 = 0.2,
     /// Blocks from the camera past which blades do not sway.
     sway_radius: f32 = 128,
     /// Blocks from the camera past which every blade of a block leans together, by the wind at the block's center.
@@ -208,9 +208,9 @@ pub const GrassOptions = struct {
     /// `end_subdivisions` (signed like `subdivisions`, and never above it), so there are
     /// `subdivisions - end_subdivisions + 1` levels, at most `max_levels`. The nearest level reaches `lod_near_radius`
     /// blocks, the last `radius`, and `lod_lambda` blends the splits between even (0) and logarithmic (1) spacing.
-    end_subdivisions: i32 = 2,
+    end_subdivisions: i32 = 0,
     lod_near_radius: f32 = 48,
-    lod_lambda: f32 = 0.92,
+    lod_lambda: f32 = 1,
     /// The wind is smooth 2D noise over the ground that scrolls across it, read at each blade. These set the size in
     /// blocks of the regions that lean one way, and how fast that pattern travels (noise cells per second).
     direction_size: f32 = 40,
@@ -231,7 +231,7 @@ pub const GrassOptions = struct {
     side_droop: f32 = 0.6,
     /// How long grass blades grow, in blocks. A grass block's materials.zon `grass_height` scales it: the default grass
     /// has 1, and a material with 0.5 grows half as long.
-    height: f32 = 0.75,
+    height: f32 = 1,
 
     /// The finest and coarsest cube sizes the settings allow; `grassParams` caps the subdivisions to them.
     pub const max_subdivisions = 10;

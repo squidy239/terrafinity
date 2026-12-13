@@ -92,7 +92,7 @@ debug_overlay: Renderer.DebugOverlay = .{},
 
 pub const Options = struct {
     mouse_sensitivity: f32 = 0.5,
-    scroll_sensitivity: f32 = 0.1,
+    scroll_sensitivity: f32 = 0.29,
 
     lowest_level: i32 = 0,
     highest_level: i32 = 12,
@@ -117,8 +117,8 @@ pub const Options = struct {
     grid_cache_bytes: u64 = 1073741824,
     entity_cache_bytes: u64 = 67108864,
 
-    sphere_size: u32 = 16,
-    sphere_block: World.Block = .water_16,
+    sphere_size: u32 = 128,
+    sphere_block: World.Block = .snow,
 
     save_mode: World.WorldStorage.SaveMode = .only_modified,
 

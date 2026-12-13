@@ -23,21 +23,21 @@ const min_day_length_sec: f32 = 0.001;
 pub const SkyConfig = struct {
     sun_color: [4]f32 = .{ 1.0, 0.95, 0.85, 0.0 },
     sun_glow_color: [4]f32 = .{ 1.0, 0.6, 0.3, 0.0 },
-    sun_angular_radius: f32 = 0.1,
-    sun_glow_power: f32 = 400.0,
-    sun_intensity: f32 = 1.07,
+    sun_angular_radius: f32 = 0.05,
+    sun_glow_power: f32 = 200.0,
+    sun_intensity: f32 = 1.32,
     /// Pixels across the sun's disc. The disc and its glow are drawn in pixels of this size.
-    sun_pixels: f32 = 16,
+    sun_pixels: f32 = 4,
     moon_color: [4]f32 = .{ 0.9, 0.9, 0.95, 0.0 },
-    moon_angular_radius: f32 = std.math.degreesToRadians(1.4),
+    moon_angular_radius: f32 = 0.14,
     /// The lit fraction of the moon's disc: 0 is new, 0.5 half, 1 full.
-    moon_phase: f32 = 1.0,
+    moon_phase: f32 = 0.68,
     /// The light in shadow on terrain and volumes: 0 is pitch black, 1 is the texture at full brightness.
-    ambient: f32 = 0.25,
+    ambient: f32 = 0.2,
     /// Direct sunlight brightness on terrain, before the elevation ramp and facing term.
     sun_brightness: f32 = 1.25,
     /// Direct moonlight brightness on terrain, on the same terms as the sun: equal values look like day.
-    moon_brightness: f32 = 0.3,
+    moon_brightness: f32 = 0.42,
     star_density: f32 = 55.0,
     star_seed: f32 = 1.0,
     star_brightness_min: f32 = 0.02,
