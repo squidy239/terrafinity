@@ -304,17 +304,29 @@ const embedded_generators: [5]struct { file_name: []const u8, bytes: []const u8 
     .{ .file_name = "sponge.generator", .bytes = @embedFile("sponge_generator_bin") },
 };
 
+/// Writes every embedded generator library into `generators/`. Another running instance keeps these files mapped,
+/// and truncating a mapped file kills it with a bus error, so each library goes to a uniquely named temp file that a
+/// rename then swaps in: the running instance keeps the old inode.
 fn writeEmbeddedGenerators(io: std.Io) !void {
     var generators_dir = try std.Io.Dir.cwd().createDirPathOpen(io, "generators", .{});
     defer generators_dir.close(io);
 
     for (embedded_generators) |embedded| {
-        const file = try generators_dir.createFile(io, embedded.file_name, .{ .lock = .exclusive });
-        defer file.close(io);
-        var buffer: [512]u8 = undefined;
-        var writer = file.writer(io, &buffer);
-        try writer.interface.writeAll(embedded.bytes);
-        try writer.end();
+        var unique: u64 = undefined;
+        io.random(std.mem.asBytes(&unique));
+        var tmp_buffer: [128]u8 = undefined;
+        const tmp_name = std.mem.print(&tmp_buffer, "{s}.{x}.tmp", .{ embedded.file_name, unique }) catch unreachable;
+        {
+            const file = try generators_dir.createFile(io, tmp_name, .{});
+            defer file.close(io);
+            errdefer generators_dir.deleteFile(io, tmp_name) catch {};
+            var buffer: [512]u8 = undefined;
+            var writer = file.writer(io, &buffer);
+            try writer.interface.writeAll(embedded.bytes);
+            try writer.end();
+        }
+        errdefer generators_dir.deleteFile(io, tmp_name) catch {};
+        try generators_dir.rename(tmp_name, generators_dir, embedded.file_name, io);
     }
 }
 

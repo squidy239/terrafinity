@@ -820,11 +820,16 @@ fn clearPoint(self: *@This(), io: std.Io, origin: Vec3d, direction: Vec3d, max_d
     var reader: World.Reader = .{ .world = &self.world };
     defer reader.clear(io);
     var distance: f64 = camera_probe_step;
+    const level = self.world.standardLevel();
+    // A probe step is much shorter than a cell, so most steps land in the cell the last one checked.
+    var last_cell: ?World.BlockPos = null;
     const clear_distance = while (distance <= max_distance + gap) : (distance += camera_probe_step) {
         const point = origin + direction * @as(Vec3d, @splat(distance));
         // Block centers sit on whole coordinates. An unloaded chunk counts as air, so the frame never loads one.
-        const level = self.world.standardLevel();
-        const block = try reader.getCachedBlock(io, World.cellAt(level, point), level) orelse continue;
+        const cell = World.cellAt(level, point);
+        if (last_cell) |last| if (@reduce(.And, last == cell)) continue;
+        last_cell = cell;
+        const block = try reader.getCachedBlock(io, cell, level) orelse continue;
         if (block.isSolid()) break std.math.clamp(distance - gap, 0, max_distance);
     } else max_distance;
     return origin + direction * @as(Vec3d, @splat(clear_distance));
@@ -945,11 +950,17 @@ fn markLoadedFluid(self: *@This(), io: std.Io, allocator: std.mem.Allocator, chu
     // Only the finest level simulates (`FluidSim.markChunk`), and most streamed chunks are coarser, so skip their
     // scans and neighbor reads.
     if (chunk_pos.level != self.world.standardLevel()) return;
-    const view = self.snapshotView(io);
-    if (!view.keeps(chunk_pos)) return;
     try chunk.lockShared(io);
     const has_fluid = chunk.encoding.containsFluid();
+    // Fluid only moves into air or its own kind (`FluidSim.room`), so a solid uniform chunk gives its neighbors no room.
+    const solid_uniform = switch (chunk.encoding) {
+        .uniform => |block| block != .air and block != .null and !block.isFluid(),
+        .grid => false,
+    };
     chunk.unlockShared(io);
+    if (solid_uniform) return;
+    const view = self.snapshotView(io);
+    if (!view.keeps(chunk_pos)) return;
     if (has_fluid) try self.fluid_sim.markChunk(io, allocator, chunk_pos);
     inline for (comptime std.enums.values(Chunk.Encoding.FaceRotation)) |rotation| {
         const neighbor_pos = chunk_pos.offset(rotation);

@@ -375,7 +375,6 @@ pub const DefaultGenerator = struct {
         placer: JitteredGrid(2, i32) = .{},
         enabled: bool = true,
         size_variation: f32 = 0.5,
-        /// Hidden from the config tree (unreflectable), so it stays at the defaults.
         tree: Tree.Config = .small,
     };
 
@@ -795,6 +794,9 @@ pub const DefaultGenerator = struct {
         }
     }
 
+    /// Far below any value the cave noise takes, since its fractal output is normalized to about [-1, 1].
+    const cave_noise_floor: f32 = -1000;
+
     fn caveThresholdAt(real_y: f32, cave_threshold: f32, cave_expansion_max: f32) f32 {
         return cave_threshold + (1.0 - 1.0 / @max(1.0, 1.0 - real_y / cave_expansion_max)) * 2.0;
     }
@@ -802,6 +804,9 @@ pub const DefaultGenerator = struct {
     fn generateCavesInterpolate(chunk_blocks: *[ChunkSize][ChunkSize][ChunkSize]Block, chunk_pos: ChunkPos, chunk_scale: f32, gen_params: *const Params) void {
         const zone = tracy.Zone.begin(.{ .src = @src() });
         defer zone.end();
+        // `caveThresholdAt` never exceeds the setting by more than 2, so such a threshold carves nothing. The default
+        // of -10000 turns caves off this way, and skipping them saves the whole noise fill and interpolation.
+        if (gen_params.cave_threshold + 2 < cave_noise_floor) return;
         switch (gen_params.cave_interp_h) {
             inline else => |htag| switch (gen_params.cave_interp_v) {
                 inline else => |vtag| sampleCavesInterpolate(htag.size(), vtag.size(), chunk_blocks, chunk_pos, chunk_scale, gen_params),
@@ -1311,7 +1316,7 @@ pub const DefaultGenerator = struct {
                         var random = std.Random.DefaultPrng.init(@bitCast(tree_seed));
                         const rand = random.random();
                         const factor = (rand.float(f32) + 0.5) * tree_conf.size_variation;
-                        const lod = -chunk_pos.level + std.math.log2_int(u32, @trunc(tree_conf.tree.trunk_height));
+                        const lod = -chunk_pos.level + trunkLod(tree_conf.tree.trunk_height);
                         if (lod < min_full_tree_lod) {
                             try placeLowResTree(&world_editor, center_pos, scale * factor, tree_conf.tree.trunk_height, chunk_pos.level);
                             continue;
@@ -1333,6 +1338,13 @@ pub const DefaultGenerator = struct {
         const mask: i32 = (@as(i32, 1) << shift) - 1;
         if (cell[0] & mask != center or cell[1] & mask != center) return null;
         return placer.getStructure(.{ cell[0] >> shift, cell[1] >> shift }, 0);
+    }
+
+    /// The base-2 size of a trunk height, with heights under one block counting as one.
+    fn trunkLod(trunk_height: f32) i32 {
+        // @max and @min drop a NaN operand, so a NaN height counts as one block.
+        const clamped = @min(@max(@trunc(trunk_height), 1), 1 << 30);
+        return std.math.log2_int(u32, @intFromFloat(clamped));
     }
 
     fn placeLowResTree(editor: *World.Editor, pos: World.BlockPos, scale: f32, height: f32, level: i32) !void {
@@ -1473,10 +1485,36 @@ const field_specs = .{
     .grass_detail_gradient_interp = .{ .label = "Grass Gradient Resolution", .description = "Sampling density of the grass slope lattice; coarser is faster and smoother. Full disables interpolation." },
     .snow_slope_gain = .{ .label = "Snow Slope Gain", .description = "How much the snow line rises per unit slope. Steep faces need more altitude to hold snow.", .min = 0, .max = 2 },
     .snow_cliff_slope = .{ .label = "Snow Cliff Slope", .description = "Slope at or above which high ground sheds snow and dirt to bare stone.", .min = 0, .max = 4 },
-    .size_variation = .{ .min = 0, .max = 2 },
-    .box_size = .{ .min = 16, .max = 4096 },
-    .inner_box_size = .{ .min = 16, .max = 4096 },
-    .tree = .{ .skip = true },
+    .trees = .{ .label = "Trees", .description = "Each item is one kind of tree with its own placement and shape." },
+    .placer = .{ .label = "Placement" },
+    .box_size = .{ .label = "Spacing (blocks)", .description = "Side of the square cell that holds one tree, so trees stand about this far apart.", .min = 1 },
+    .inner_box_size = .{ .label = "Scatter (blocks)", .description = "How far from its cell's corner a tree may stand. Smaller than the spacing leaves gaps between trees.", .min = 1 },
+    .size_variation = .{ .label = "Size Multiplier", .description = "Scales every tree of this kind by a random 0.5 to 1.5 times this value.", .min = 0 },
+    .tree = .{ .label = "Shape" },
+    .trunk_height = .{ .label = "Trunk Length (blocks)", .description = "Length of the first branch, which the rest scale from.", .min = 0 },
+    .trunk_height_variation = .{ .label = "Trunk Length Variation (blocks)", .description = "Random length added to the trunk, up to this much.", .min = 0 },
+    .base_radius = .{ .label = "Trunk Radius (blocks)", .min = 0 },
+    .base_radius_variation = .{ .label = "Trunk Radius Variation (blocks)", .description = "Random radius added to the trunk, up to this much.", .min = 0 },
+    .max_recursion_depth = .{ .label = "Branching Levels", .description = "How many times branches split before the leaves. Steps beyond the last one in the list never grow." },
+    .leaf_size = .{ .label = "Leaf Cluster Size (blocks)", .description = "Side of the cube of leaves at each branch tip.", .min = 0 },
+    .leaf_density = .{ .label = "Leaf Density", .description = "Share of the leaf cube that holds leaves.", .min = 0, .max = 1 },
+    .min_radius = .{ .label = "Thinnest Branch Radius (blocks)", .min = 0, .advanced = true },
+    .min_length = .{ .label = "Shortest Branch (blocks)", .description = "A branch that would be shorter ends in leaves instead.", .min = 0, .advanced = true },
+    .steps = .{ .label = "Branch Steps", .description = "Step 1 shapes the trunk, step 2 the branches off it, and so on. Each step sets the branches grown at one level." },
+    .length_percent = .{ .label = "Length (share of parent)", .description = "A branch's length as a multiple of its parent's. Below 1 shortens each level.", .min = 0 },
+    .length_percent_randomness = .{ .label = "Length Randomness", .description = "Random share of the parent's length added, up to this much.", .min = 0 },
+    .radius_percent = .{ .label = "Tip Radius (share of parent)", .description = "The radius at the branch's far end as a multiple of its parent's.", .min = 0 },
+    .radius_percent_randomness = .{ .label = "Tip Radius Randomness", .min = 0 },
+    .base_radius_percent = .{ .label = "Base Radius (share of parent)", .description = "The radius where the branch leaves its parent, as a multiple of the parent's.", .min = 0 },
+    .branch_count_min = .{ .label = "Fewest Branches", .description = "Each branch of the level above grows between the fewest and the most." },
+    .branch_count_max = .{ .label = "Most Branches" },
+    .branch_randomness = .{ .label = "Direction Randomness", .description = "Random tilt of each branch, up to this much on each axis.", .min = 0 },
+    .branch_range = .{ .label = "Spread", .description = "How far branches fan out from the parent's direction on each axis. 0 keeps them straight along it.", .advanced = false },
+    .x = .{ .label = "Spread X", .min = 0 },
+    .y = .{ .label = "Spread Up", .min = 0 },
+    .z = .{ .label = "Spread Z", .min = 0 },
+    .block_type = .{ .label = "Branch Block" },
+    .end_block = .{ .label = "Leaf Block", .description = "The block of the leaf cluster where a branch ends." },
 };
 
 const TerrainInstance = struct {
@@ -1656,7 +1694,14 @@ test "config values round trip through the tree and zon" {
     try std.testing.expectApproxEqAbs(1.5, restored.grass_detail_slope_scale, 1e-6);
     try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, restored.grass_detail_gradient_interp);
 
-    var buf: [16384]u8 = undefined;
+    // The tree shapes survive the tree, including their block choices and branch spreads.
+    try std.testing.expectEqual(@as(usize, 2), restored.trees.len);
+    try std.testing.expectEqual(params.trees[0].tree.trunk_height, restored.trees[0].tree.trunk_height);
+    try std.testing.expectEqual(params.trees[0].tree.steps.len, restored.trees[0].tree.steps.len);
+    try std.testing.expectEqual(params.trees[1].tree.steps[1].branch_range, restored.trees[1].tree.steps[1].branch_range);
+    try std.testing.expectEqual(Block.leaves, restored.trees[1].tree.steps[1].end_block);
+
+    var buf: [131072]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try generator_api.emitZon(&w, tree);
     try w.writeByte(0);

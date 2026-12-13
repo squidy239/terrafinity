@@ -279,14 +279,20 @@ fn recenter(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, player
     var visitor: Visitor(@TypeOf(host)) = .{ .streamer = streamer, .io = io, .gpa = gpa, .host = host, .level = undefined };
     for (clipmap.levels, 0..) |*lvl, index| {
         visitor.level = clipmap.levelIndex(index);
-        const new_window = clipmap.window(ChunkClipmap.centerFor(player_block, visitor.level));
+        const new_center = ChunkClipmap.centerFor(player_block, visitor.level);
+        // Coarse levels move on a small share of chunk crossings, and an unmoved window leaves nothing.
+        if (@reduce(.And, new_center == lvl.center)) continue;
+        const new_window = clipmap.window(new_center);
         try clipmap.window(lvl.center).forEachDifference(new_window, visitor, @TypeOf(visitor).evict);
     }
 
     for (clipmap.levels, 0..) |*lvl, index| {
         const level_index = clipmap.levelIndex(index);
+        const new_center = ChunkClipmap.centerFor(player_block, level_index);
+        // The keep region follows the center alone, so an unmoved level has no difference to visit.
+        if (@reduce(.And, new_center == lvl.center)) continue;
         const old_keep = current.settings.keepRegion(level_index, lvl.center);
-        lvl.center = ChunkClipmap.centerFor(player_block, level_index);
+        lvl.center = new_center;
         const new_keep = current.settings.keepRegion(level_index, lvl.center);
         visitor.level = level_index;
         try old_keep.forEachDifference(new_keep, visitor, @TypeOf(visitor).leave);

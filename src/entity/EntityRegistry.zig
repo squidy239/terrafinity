@@ -325,6 +325,8 @@ pub fn drain(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *W
                 return err;
             };
         }
+        // A short batch means the detach scanned the whole wheel, and re-armed timers carry this pass's sequence.
+        if (batch_len < batch.len) break;
     }
 }
 

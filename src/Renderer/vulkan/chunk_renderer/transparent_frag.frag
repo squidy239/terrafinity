@@ -250,8 +250,11 @@ void main() {
     // it takes no shadow taps. Sun and moon light a face alike; the cascades serve the brighter one.
     bool has_surface = unlit_color.a > 0.0 || mat.reflectance > 0.0 || mat.caustics > 0.0;
     SkyParams sky_params = SkyParams(pc.globals.sky);
-    float sun_shadow = lightShadow(pc.sun.xyz, sky_params.sun_light, !moonShadows(sky_params), has_surface, frag_pos, normal);
-    float moon_shadow = lightShadow(sky_params.moon_dir.xyz, sky_params.moon_light, moonShadows(sky_params), has_surface, frag_pos, normal);
+    // Only a front face and an exit face of the camera's own reflective medium read the light below, so every other
+    // back face skips its shadow taps.
+    bool lit_face = gl_FrontFacing || (mat.reflectance > 0.0 && cameraMedium().material == block_array_layer);
+    float sun_shadow = lit_face ? lightShadow(pc.sun.xyz, sky_params.sun_light, !moonShadows(sky_params), has_surface, frag_pos, normal) : 0.0;
+    float moon_shadow = lit_face ? lightShadow(sky_params.moon_dir.xyz, sky_params.moon_light, moonShadows(sky_params), has_surface, frag_pos, normal) : 0.0;
     float sun = sky_params.sun_light * sun_shadow;
     float moon = sky_params.moon_light * moon_shadow;
     if (shadow_params.cascade_count != 0u && shadow_params.debug_colors != 0u) unlit_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
@@ -305,5 +308,5 @@ void main() {
 
     out_accum = vec4(channel_optical_depth, surface_revealage);
     out_reveal = surface_accum;
-    out_volume = vec2(optical_depth, optical_depth * volumeLight(block_array_layer, frag_pos));
+    out_volume = vec2(optical_depth, 0.0);
 }

@@ -426,6 +426,22 @@ fn paramFromTypeValue(comptime T: type, allocator: std.mem.Allocator, comptime n
     return param;
 }
 
+/// The position of `value` among `T`'s fields, which is what a `.choice` holds. It differs from the tag for an enum
+/// whose tags are not 0, 1, 2, ... (such as `Block`).
+fn enumIndex(comptime T: type, value: T) usize {
+    inline for (@typeInfo(T).@"enum".field_names, 0..) |name, index| {
+        if (value == @field(T, name)) return index;
+    }
+    unreachable;
+}
+
+fn enumAt(comptime T: type, index: usize) T {
+    inline for (@typeInfo(T).@"enum".field_names, 0..) |name, i| {
+        if (i == index) return @field(T, name);
+    }
+    unreachable;
+}
+
 fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: anytype, comptime field_specs: anytype) error{OutOfMemory}!?Value {
     const field_type = @typeInfo(@TypeOf(field_value));
     const value = if (field_type == .pointer and field_type.pointer.size != .slice) field_value.* else field_value;
@@ -436,7 +452,7 @@ fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: a
             return if (info.bits <= 32) .{ .u32 = @intCast(value) } else .{ .u64 = @intCast(value) };
         },
         .bool => return .{ .bool = value },
-        .@"enum" => return .{ .choice = @backingInt(value) },
+        .@"enum" => return .{ .choice = enumIndex(T, value) },
         .optional => |info| {
             // Optional integers encode null as 0, the value that also marks an unset seed.
             if (@typeInfo(info.child) != .int) return null;
@@ -453,7 +469,8 @@ fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: a
             const items: []const Child = value;
             const element = try allocator.create(Param);
             errdefer allocator.destroy(element);
-            const sample: *const Child = if (items.len > 0) &items[0] else &.{};
+            // A new item starts as a copy of the last one.
+            const sample: *const Child = if (items.len > 0) &items[items.len - 1] else &.{};
             element.* = (try paramFromTypeValue(Child, allocator, "item", sample, .{}, field_specs)) orelse {
                 allocator.destroy(element);
                 return null;
@@ -503,7 +520,7 @@ fn applyField(comptime T: type, allocator: std.mem.Allocator, field_ptr: *T, par
         },
         .@"enum" => {
             if (param.value != .choice or param.value.choice >= @typeInfo(T).@"enum".field_names.len) return;
-            field_ptr.* = @fromBackingInt(@intCast(param.value.choice));
+            field_ptr.* = enumAt(T, param.value.choice);
         },
         .optional => |info| {
             if (param.value != .u64 or @typeInfo(info.child) != .int) return;

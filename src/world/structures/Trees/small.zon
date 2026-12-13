@@ -12,7 +12,7 @@
             .radius_percent = 1.0,
             .branch_count_max = 1,
             .branch_count_min = 1,
-            .branch_range = .{ 0, 0, 0 },
+            .branch_range = .{ .x = 0, .y = 0, .z = 0 },
             .length_percent_randomness = 0.5,
         },
         .{
@@ -23,7 +23,7 @@
             .branch_count_min = 5,
             .length_percent_randomness = 0.4,
             .base_radius_percent = 0.75,
-            .branch_range = .{ 1, 1, 1 },
+            .branch_range = .{ .x = 1, .y = 1, .z = 1 },
         },
         .{
             .length_percent = 0.6,
@@ -33,7 +33,7 @@
             .branch_count_min = 5,
             .length_percent_randomness = 0.4,
             .base_radius_percent = 0.75,
-            .branch_range = .{ 0.6, 0.6, 0.6 },
+            .branch_range = .{ .x = 0.6, .y = 0.6, .z = 0.6 },
         },
         .{
             .length_percent = 0.6,
@@ -42,7 +42,7 @@
             .branch_count_min = 3,
             .branch_randomness = 0.3,
             .length_percent_randomness = 0.3,
-            .branch_range = .{ 0.6, 0.6, 0.6 },
+            .branch_range = .{ .x = 0.6, .y = 0.6, .z = 0.6 },
         },
         .{
             .length_percent = 0.0,
@@ -51,7 +51,7 @@
             .branch_count_min = 3,
             .branch_randomness = 0.3,
             .length_percent_randomness = 0.3,
-            .branch_range = .{ 0.7, 0.7, 0.7 },
+            .branch_range = .{ .x = 0.7, .y = 0.7, .z = 0.7 },
         },
         .{
             .length_percent = 0.0,
@@ -60,7 +60,7 @@
             .branch_count_min = 3,
             .branch_randomness = 0.3,
             .length_percent_randomness = 0.3,
-            .branch_range = .{ 0.6, 0.6, 0.6 },
+            .branch_range = .{ .x = 0.6, .y = 0.6, .z = 0.6 },
         },
         .{
             .length_percent = 0.0,
@@ -69,7 +69,7 @@
             .branch_count_min = 3,
             .branch_randomness = 0.3,
             .length_percent_randomness = 0.3,
-            .branch_range = .{ 0.6, 0.6, 0.6 },
+            .branch_range = .{ .x = 0.6, .y = 0.6, .z = 0.6 },
         },
     },
 }

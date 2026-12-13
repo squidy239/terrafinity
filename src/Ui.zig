@@ -568,18 +568,18 @@ const SettingsGroup = enum {
     entities,
     rendering,
     sky,
+    clouds,
     wind,
     grass,
     shadows,
-    screenshots,
     world_streaming,
-    storage,
-    tools,
     admin,
 
     fn title(group: SettingsGroup) []const u8 {
         return switch (group) {
             .wind => "Air and Water",
+            .rendering => "Display and Camera",
+            .world_streaming => "World",
             inline else => |tag| comptime itemName(@tagName(tag)),
         };
     }
@@ -588,8 +588,8 @@ const SettingsGroup = enum {
 /// The group list's headings and their buttons, in page order.
 const settings_categories = [_]struct { title: []const u8, groups: []const SettingsGroup }{
     .{ .title = "Gameplay", .groups = &.{ .controls, .key_bindings, .player, .entities } },
-    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .wind, .grass, .shadows, .screenshots } },
-    .{ .title = "World", .groups = &.{ .world_streaming, .storage, .tools, .admin } },
+    .{ .title = "Graphics", .groups = &.{ .rendering, .sky, .clouds, .wind, .grass, .shadows } },
+    .{ .title = "World", .groups = &.{ .world_streaming, .admin } },
 };
 
 fn settingsMenu(self: *Ui, io: std.Io, allocator: std.mem.Allocator, settings: *SettingsPage) !void {
@@ -734,6 +734,16 @@ fn collapsibleSection(self: *Ui, src: std.lang.SourceLocation, label: []const u8
     return configBox(src, id, config_fill, .{ .x = 16, .w = 16, .y = padding_y, .h = padding_y });
 }
 
+/// A slider where the spec bounds the value on both sides, otherwise a text entry that honors whichever bound it has.
+fn configNumber(comptime T: type, name: []const u8, value: *T, spec: generator_api.Spec, id: usize) void {
+    const min: ?T = if (spec.min) |bound| std.math.lossyCast(T, bound) else null;
+    const max: ?T = if (spec.max) |bound| std.math.lossyCast(T, bound) else null;
+    if (min == null or max == null) return settingsNumber(T, name, value, min, max, id);
+    if (T == f32) {
+        _ = configSlider(name, value, spec, 0, 1, id);
+    } else configSliderInt(name, value, spec, 0, 1, id);
+}
+
 fn configSliderInt(name: []const u8, value: anytype, spec: generator_api.Spec, min: f64, max: f64, id: usize) void {
     var float_value: f32 = @floatFromInt(value.*);
     if (!configSlider(name, &float_value, spec, min, max, id)) return;
@@ -829,40 +839,6 @@ fn settingsColor(name: []const u8, color: *[4]f32, id: usize) void {
 /// One 0..1 color channel as the byte the hex field shows.
 fn colorByte(channel: f32) u8 {
     return @intFromFloat(@round(std.math.clamp(channel, 0, 1) * 255));
-}
-
-fn drawAdvancedShadowSettings(shadow: *Csm.ShadowConfig, root_id: usize) void {
-    settingsSubheading("Cascade Distribution", configId(root_id, "distribution"));
-    settingsEnums(shadow, root_id, "", .{.{ "Depth Format", "depth_format" }});
-    settingsSliders(shadow, root_id, "", .{.{ "Distribution Balance", "pssm_lambda", 0, 1 }});
-    settingsNumbers(shadow, root_id, "", .{.{ "Nearest Cascade Radius (blocks)", "min_split_radius", 1, 1000 }});
-
-    settingsSubheading("Tile Cache", configId(root_id, "tiles"));
-    settingsNumbers(shadow, root_id, "", .{.{ "Tile Size (texels)", "shadow_tile_size", Csm.min_tile_size, 2048 }});
-
-    settingsSubheading("Sun Tracking", configId(root_id, "relatch"));
-    settingsSliders(shadow, root_id, "", .{.{ "Relatch Distribution", "relatch_lambda", 0, 1 }});
-    settingsNumbers(shadow, root_id, "", .{
-        .{ "Nearest Relatch (frames)", "relatch_min_frames", 1, null },
-        .{ "Farthest Relatch (frames)", "relatch_max_frames", 1, null },
-        .{ "Min Sun Movement (texels)", "light_step_texels", 0, null },
-    });
-
-    settingsSubheading("Shadow Bias", configId(root_id, "bias"));
-    settingsNumbers(shadow, root_id, "", .{
-        .{ "Constant Bias", "depth_bias_constant", -16, 16 },
-        .{ "Slope Bias", "depth_bias_slope", -16, 16 },
-        .{ "Bias Clamp", "depth_bias_clamp", 0, 16 },
-        .{ "Normal Bias", "normal_bias_scale", 0, 16 },
-    });
-
-    settingsSubheading("Limits", configId(root_id, "limits"));
-    settingsNumbers(shadow, root_id, "", .{
-        .{ "Minimum Sun Elevation (degrees)", "min_sun_elevation_deg", 0, 45 },
-        .{ "Maximum Depth Range (blocks)", "max_depth_range", 1, 131072 },
-        .{ "Minimum Chunk Size (texels)", "min_chunk_texels", 0, 16 },
-    });
-    settingsToggles(shadow, root_id, "", .{.{ "Debug Cascade Colors", "debug_cascade_colors" }});
 }
 
 fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator) void {
@@ -1050,39 +1026,28 @@ fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?wio.Button, uses: *const But
 fn drawSettingsGroup(self: *Ui, io: std.Io, allocator: std.mem.Allocator, options: *Game.Options, settings: *SettingsPage) void {
     const render_options = &options.render_options;
     switch (settings.group.?) {
-        .controls => settingsSliders(options, settings_root_id, "controls.", .{
-            .{ "Mouse Sensitivity", "mouse_sensitivity", 0, 5 },
-            .{ "Scroll Sensitivity", "scroll_sensitivity", 0, 5 },
+        .controls => settingsNumbers(options, settings_root_id, "controls.", .{
+            .{ "Mouse Sensitivity", "mouse_sensitivity", 0, null },
+            .{ "Scroll Sensitivity", "scroll_sensitivity", 0, null },
         }),
         .key_bindings => self.drawKeyBindings(io),
-        .player => drawPlayerSettings(options),
-        .entities => drawEntitySettings(options),
-        .rendering => drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
+        .player => self.drawPlayerSettings(options),
+        .entities => self.drawEntitySettings(options),
+        .rendering => self.drawRenderingSettings(io, allocator, render_options, &settings.pack_entry),
         .sky => self.drawSkySettings(render_options),
-        .wind => drawWindSettings(&render_options.wind),
-        .grass => drawGrassSettings(&render_options.grass),
+        .clouds => self.drawCloudSettings(&render_options.clouds),
+        .wind => self.drawWindSettings(&render_options.wind),
+        .grass => self.drawGrassSettings(&render_options.grass),
         .shadows => self.drawShadowSettings(&render_options.shadow),
-        .screenshots => {
-            settingsEnums(render_options, settings_root_id, "screenshots.", .{.{ "Screenshot Resolution", "screenshot_resolution" }});
-            dvui.labelNoFmt(@src(), "Press F2 to take screenshot. Saved to screenshots/ folder as PNG", .{}, .{ .padding = .{ .y = 4, .h = 4 } });
-        },
-        .world_streaming => drawStreamingSettings(options),
-        .storage => {
-            settingsSubheading("Cache Budgets (bytes)", settingsId("storage.caches"));
-            settingsNumbers(options, settings_root_id, "storage.", .{
-                .{ "Terrain Height Cache", "terrain_height_cache_bytes", 1, null },
-                .{ "Chunk Cache", "chunk_cache_bytes", 1, null },
-                .{ "Grid Cache", "grid_cache_bytes", 1, null },
-                .{ "Entity Cache", "entity_cache_bytes", 1, null },
-            });
-            settingsEnums(options, settings_root_id, "storage.", .{.{ "Save Mode", "save_mode" }});
-        },
-        .tools => {
-            settingsNumbers(options, settings_root_id, "tools.", .{.{ "Sphere Tool Size (blocks)", "sphere_size", 1, 512 }});
-            settingsEnums(options, settings_root_id, "tools.", .{.{ "Sphere Tool Block", "sphere_block" }});
-        },
+        .world_streaming => self.drawStreamingSettings(options),
         .admin => self.drawAdminSettings(),
     }
+}
+
+/// Draws the page's collapsed-by-default section for settings most players never touch.
+fn advancedSection(self: *Ui, src: std.lang.SourceLocation, page: []const u8) ?*dvui.BoxWidget {
+    var id_buffer: [64]u8 = undefined;
+    return self.collapsibleSection(src, "Advanced", settingsId(std.mem.print(&id_buffer, "{s}.advanced", .{page}) catch unreachable), false, 8);
 }
 
 /// The open world's own settings. The group list shows Admin only while a game is open.
@@ -1104,7 +1069,7 @@ fn drawAdminSettings(self: *Ui) void {
     self.game.setGridSizes(sizes) catch |err| std.log.err("resizing the player's grids failed: {any}", .{err});
 }
 
-fn drawPlayerSettings(options: *Game.Options) void {
+fn drawPlayerSettings(self: *Ui, options: *Game.Options) void {
     settingsSubheading("Body", settingsId("player.body"));
     settingsNumbers(options, settings_root_id, "player.", .{
         // Only a positive size is a box. A zero or negative one would collide with nothing.
@@ -1114,21 +1079,27 @@ fn drawPlayerSettings(options: *Game.Options) void {
 
     settingsSubheading("Movement", settingsId("player.movement"));
     settingsNumbers(options, settings_root_id, "player.", .{
-        .{ "Step Height (blocks)", "step_height", 0, 4 },
-        .{ "Step Climb Speed (blocks/s)", "step_climb_speed", 1, 64 },
-        .{ "Jump Height (blocks)", "jump_height", 0, 8 },
-        .{ "Movement Speed (blocks/s)", "move_speed", 0, 64 },
-        .{ "Sprint Multiplier", "sprint_multiplier", 1, 3 },
+        .{ "Movement Speed (blocks/s)", "move_speed", 0, null },
+        .{ "Sprint Multiplier", "sprint_multiplier", 1, null },
+        .{ "Jump Height (blocks)", "jump_height", 0, null },
     });
+
+    settingsSubheading("Sphere Tool", settingsId("player.tools"));
+    settingsNumbers(options, settings_root_id, "player.", .{.{ "Size (cells)", "sphere_size", 1, null }});
+    settingsEnums(options, settings_root_id, "player.", .{.{ "Block", "sphere_block" }});
+
+    if (self.advancedSection(@src(), "player")) |advanced| {
+        defer advanced.deinit();
+        settingsNumbers(options, settings_root_id, "player.", .{
+            .{ "Step Height (blocks)", "step_height", 0, null },
+            .{ "Step Climb Speed (blocks/s)", "step_climb_speed", 0.1, null },
+        });
+    }
 }
 
-/// One resolution for every entity, and a paint per model.
-fn drawEntitySettings(options: *Game.Options) void {
+/// One paint per model, and the resolution every entity shares.
+fn drawEntitySettings(self: *Ui, options: *Game.Options) void {
     const style = &options.entity_style;
-    settingsNumbers(style, settings_root_id, "entities.", .{
-        .{ "Resolution (log2 voxels per block)", "voxel_shift", Config.voxel_shift_range.min, Config.voxel_shift_range.max },
-    });
-    settingsToggles(style, settings_root_id, "entities.", .{.{ "Snap Voxels To World Grid", "snap_to_grid" }});
     // One section per model, so a new model gets its paint settings without UI changes.
     inline for (comptime std.enums.values(VoxelObject.EntityModel)) |model| {
         const id = settingsId("entities." ++ @tagName(model));
@@ -1138,35 +1109,58 @@ fn drawEntitySettings(options: *Game.Options) void {
         settingsEnums(paint, id, "", .{.{ "Block", "block" }});
         if (model == .rolling_cube) settingsNumbers(options, id, "", .{.{ "Scale", "voxel_cube_scale", Config.min_entity_size, null }});
     }
+
+    if (self.advancedSection(@src(), "entities")) |advanced| {
+        defer advanced.deinit();
+        settingsNumbers(style, settings_root_id, "entities.", .{
+            .{ "Resolution (log2 voxels per block)", "voxel_shift", Config.voxel_shift_range.min, Config.voxel_shift_range.max },
+        });
+        settingsToggles(style, settings_root_id, "entities.", .{.{ "Snap Voxels To World Grid", "snap_to_grid" }});
+    }
 }
 
-fn drawStreamingSettings(options: *Game.Options) void {
-    settingsSubheading("Detail", settingsId("streaming.detail"));
+fn drawStreamingSettings(self: *Ui, options: *Game.Options) void {
+    settingsSubheading("Render Distance", settingsId("streaming.distance"));
     settingsNumbers(options, settings_root_id, "streaming.", .{
-        .{ "Minimum Detail Level", "lowest_level", Config.lowest_level_range.min, Config.lowest_level_range.max },
-        .{ "Maximum Detail Level", "highest_level", Config.highest_level_range.min, Config.highest_level_range.max },
-        .{ "Horizontal Render Distance (chunks)", "render_distance_x", 6, 64 },
-        .{ "Vertical Render Distance (chunks)", "render_distance_y", 6, 64 },
-        .{ "LOD Overlap (chunks)", "lod_overlap", Config.lod_overlap_range.min, Config.lod_overlap_range.max },
-    });
-
-    settingsSubheading("Timing", settingsId("streaming.timing"));
-    settingsNumbers(options, settings_root_id, "streaming.", .{
-        .{ "Mesh Unload Interval (ms)", "mesh_unload_frequency_ms", 1, null },
-        .{ "Autosave Interval (ms)", "save_frequency_ms", 1, null },
+        .{ "Horizontal (chunks)", "render_distance_x", 6, null },
+        .{ "Vertical (chunks)", "render_distance_y", 6, null },
     });
 
     settingsSubheading("Water Flow", settingsId("streaming.water_flow"));
-    settingsNumbers(options, settings_root_id, "streaming.", .{
-        .{ "Water Updates Per Second (Hz, 0 pauses)", "water_update_hz", 0, null },
-        .{ "Water Levels Moved Per Update", "water_max_levels_moved", Game.Options.water_levels_moved_range.min, Game.Options.water_levels_moved_range.max },
-    });
+    settingsNumbers(options, settings_root_id, "streaming.", .{.{ "Updates Per Second (0 pauses)", "water_update_hz", 0, null }});
     settingsToggles(options, settings_root_id, "streaming.", .{.{ "Infinite Fluid", "infinite_fluid" }});
+
+    settingsSubheading("Saving", settingsId("streaming.saving"));
+    settingsEnums(options, settings_root_id, "streaming.", .{.{ "Save Mode", "save_mode" }});
+
+    if (self.advancedSection(@src(), "streaming")) |advanced| {
+        defer advanced.deinit();
+        settingsSubheading("Detail Levels", settingsId("streaming.detail"));
+        settingsNumbers(options, settings_root_id, "streaming.", .{
+            .{ "Minimum Detail Level", "lowest_level", Config.lowest_level_range.min, Config.lowest_level_range.max },
+            .{ "Maximum Detail Level", "highest_level", Config.highest_level_range.min, Config.highest_level_range.max },
+            .{ "LOD Overlap (chunks)", "lod_overlap", Config.lod_overlap_range.min, Config.lod_overlap_range.max },
+        });
+        settingsSubheading("Timing", settingsId("streaming.timing"));
+        settingsNumbers(options, settings_root_id, "streaming.", .{
+            .{ "Mesh Unload Interval (ms)", "mesh_unload_frequency_ms", 1, null },
+            .{ "Autosave Interval (ms)", "save_frequency_ms", 1, null },
+            .{ "Water Levels Moved Per Update", "water_max_levels_moved", Game.Options.water_levels_moved_range.min, Game.Options.water_levels_moved_range.max },
+        });
+        settingsSubheading("Cache Budgets (bytes)", settingsId("streaming.caches"));
+        settingsNumbers(options, settings_root_id, "streaming.", .{
+            .{ "Terrain Height Cache", "terrain_height_cache_bytes", 1, null },
+            .{ "Chunk Cache", "chunk_cache_bytes", 1, null },
+            .{ "Grid Cache", "grid_cache_bytes", 1, null },
+            .{ "Entity Cache", "entity_cache_bytes", 1, null },
+        });
+    }
 }
 
-fn drawRenderingSettings(io: std.Io, allocator: std.mem.Allocator, render_options: *RenderOptions, pack_entry: *?[256]u8) void {
+fn drawRenderingSettings(self: *Ui, io: std.Io, allocator: std.mem.Allocator, render_options: *RenderOptions, pack_entry: *?[256]u8) void {
     settingsSubheading("Camera", settingsId("rendering.camera"));
-    settingsSliders(render_options, settings_root_id, "rendering.", .{.{ "Field of View (degrees)", "fov", 30, 150 }});
+    // A field of view of 180 degrees or more has no projection.
+    settingsNumbers(render_options, settings_root_id, "rendering.", .{.{ "Field of View (degrees)", "fov", 1, 179 }});
 
     settingsSubheading("Display", settingsId("rendering.display"));
     settingsEnums(render_options, settings_root_id, "rendering.", .{
@@ -1175,11 +1169,17 @@ fn drawRenderingSettings(io: std.Io, allocator: std.mem.Allocator, render_option
     });
     texturePackField(io, allocator, pack_entry, &render_options.selected_pack);
 
-    settingsSubheading("Visibility", settingsId("rendering.visibility"));
-    settingsToggles(render_options, settings_root_id, "rendering.", .{
-        .{ "See Through Transparent Blocks", "inside_transparent" },
-        .{ "Occlusion Culling", "occlusion_culling" },
-    });
+    settingsSubheading("Screenshots", settingsId("rendering.screenshots"));
+    settingsEnums(render_options, settings_root_id, "rendering.", .{.{ "Resolution", "screenshot_resolution" }});
+    dvui.labelNoFmt(@src(), "Press F2 to take a screenshot. It is saved as a PNG in the screenshots folder.", .{}, .{ .padding = .{ .y = 4, .h = 4 } });
+
+    if (self.advancedSection(@src(), "rendering")) |advanced| {
+        defer advanced.deinit();
+        settingsToggles(render_options, settings_root_id, "rendering.", .{
+            .{ "See Through Transparent Blocks", "inside_transparent" },
+            .{ "Occlusion Culling", "occlusion_culling" },
+        });
+    }
 }
 
 fn skySection(self: *Ui, comptime name: []const u8, default_open: bool) ?*dvui.BoxWidget {
@@ -1188,143 +1188,146 @@ fn skySection(self: *Ui, comptime name: []const u8, default_open: bool) ?*dvui.B
 
 fn drawSkySettings(self: *Ui, render_options: *RenderOptions) void {
     const sky = &render_options.sky;
-    if (self.skySection("sun", true)) |box| {
+    if (self.skySection("light", true)) |box| {
         defer box.deinit();
         settingsNumbers(render_options, settings_root_id, "sky.", .{.{ "Day/Night Cycle Length (seconds)", "day_length_sec", 0.001, null }});
-        settingsSliders(sky, settings_root_id, "sky.", .{.{ "Sun Disc Brightness (sky only)", "sun_intensity", 0, 10 }});
         settingsNumbers(sky, settings_root_id, "sky.", .{
-            .{ "Sun Glow Strength", "sun_glow_power", 0, 1000 },
-            .{ "Sun Size (radians)", "sun_angular_radius", 0, 0.2 },
-            .{ "Sun Resolution (pixels across)", "sun_pixels", 1, 256 },
+            .{ "Ambient (light in shadow)", "ambient", 0, null },
+            .{ "Sun Brightness", "sun_brightness", 0, null },
+            .{ "Moon Brightness", "moon_brightness", 0, null },
         });
-        settingsColors(sky, settings_root_id, "sky.", .{ .{ "Sun", "sun_color" }, .{ "Sun Glow", "sun_glow_color" } });
+    }
+
+    if (self.skySection("sun", false)) |box| {
+        defer box.deinit();
+        settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Size (radians)", "sun_angular_radius", 0, null }});
+        settingsColors(sky, settings_root_id, "sky.", .{.{ "Color", "sun_color" }});
     }
 
     if (self.skySection("moon", false)) |box| {
         defer box.deinit();
-        settingsSliders(sky, settings_root_id, "sky.", .{
-            .{ "Moon Size (radians)", "moon_angular_radius", 0, 0.2 },
-            .{ "Moon Phase (lit fraction)", "moon_phase", 0, 1 },
-        });
-        settingsColors(sky, settings_root_id, "sky.", .{.{ "Moon", "moon_color" }});
-    }
-
-    if (self.skySection("light", false)) |box| {
-        defer box.deinit();
-        settingsSliders(sky, settings_root_id, "sky.", .{
-            .{ "Ambient (light in shadow)", "ambient", 0, 3 },
-            .{ "Sun Brightness", "sun_brightness", 0, 10 },
-            .{ "Moon Brightness", "moon_brightness", 0, 10 },
-        });
+        settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Size (radians)", "moon_angular_radius", 0, null }});
+        settingsSliders(sky, settings_root_id, "sky.", .{.{ "Phase (lit fraction)", "moon_phase", 0, 1 }});
+        settingsColors(sky, settings_root_id, "sky.", .{.{ "Color", "moon_color" }});
     }
 
     if (self.skySection("atmosphere", false)) |box| {
         defer box.deinit();
-        settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Horizon Transition", "transition_power", 0, 8 }});
         settingsColors(sky, settings_root_id, "sky.", .{
             .{ "Zenith", "zenith_color" },
             .{ "Horizon", "horizon_color" },
             .{ "Ground", "ground_color" },
-            .{ "Sun Scattering", "sun_scatter" },
         });
     }
 
     if (self.skySection("stars", false)) |box| {
-        const star_range = Config.star_brightness_range;
         defer box.deinit();
+        settingsNumbers(sky, settings_root_id, "sky.", .{.{ "Density", "star_density", 0, null }});
+    }
+
+    if (self.advancedSection(@src(), "sky")) |advanced| {
+        defer advanced.deinit();
+        const star_range = Config.star_brightness_range;
         settingsNumbers(sky, settings_root_id, "sky.", .{
-            .{ "Star Density", "star_density", 0, 200 },
-            .{ "Star Pattern Seed", "star_seed", 0, null },
-        });
-        settingsSliders(sky, settings_root_id, "sky.", .{
+            .{ "Sun Disc Brightness (sky only)", "sun_intensity", 0, null },
+            .{ "Sun Glow Strength", "sun_glow_power", 0, null },
+            .{ "Sun Resolution (pixels across)", "sun_pixels", 1, null },
+            .{ "Horizon Transition", "transition_power", 0, null },
             .{ "Star Brightness Minimum", "star_brightness_min", star_range.min, star_range.max },
             .{ "Star Brightness Maximum", "star_brightness_max", star_range.min, star_range.max },
+            .{ "Star Pattern Seed", "star_seed", 0, null },
+        });
+        settingsColors(sky, settings_root_id, "sky.", .{ .{ "Sun Glow", "sun_glow_color" }, .{ "Sun Scattering", "sun_scatter" } });
+    }
+}
+
+fn drawWindSettings(self: *Ui, wind: *WindOptions) void {
+    settingsNumbers(wind, settings_root_id, "wind.", .{
+        .{ "Wind Speed (m/s: 3 calm, 7 breeze, 12 strong, 20 gale)", "speed", 0, null },
+        .{ "Wave Size (blocks, longest waves)", "wave_size", 0.5, null },
+    });
+    if (self.advancedSection(@src(), "wind")) |advanced| {
+        defer advanced.deinit();
+        // Above this gain every octave adds more than the one before and the waves diverge.
+        settingsSliders(wind, settings_root_id, "wind.", .{.{ "Choppiness (smooth swell to fine chop)", "choppiness", 0.2, 0.9 }});
+        settingsNumbers(wind, settings_root_id, "wind.", .{
+            .{ "Wave Speed", "wave_speed", 0, null },
+            .{ "Turbulence (blocks the waves bend)", "turbulence", 0, null },
         });
     }
-
-    if (self.skySection("clouds", false)) |box| {
-        defer box.deinit();
-        drawCloudSettings(&render_options.clouds);
-    }
 }
 
-fn drawWindSettings(wind: *WindOptions) void {
-    settingsNumbers(wind, settings_root_id, "wind.", .{
-        .{ "Wind Speed (m/s: 3 calm, 7 breeze, 12 strong, 20 gale)", "speed", 0, 40 },
-        .{ "Wave Size (blocks, longest waves)", "wave_size", 0.5, 40 },
-    });
-    settingsSliders(wind, settings_root_id, "wind.", .{
-        .{ "Choppiness (smooth swell to fine chop)", "choppiness", 0.2, 0.9 },
-        .{ "Wave Speed", "wave_speed", 0, 4 },
-        .{ "Turbulence (blocks the waves bend)", "turbulence", 0, 6 },
-    });
-}
-
-fn drawCloudSettings(clouds: *CloudOptions) void {
+fn drawCloudSettings(self: *Ui, clouds: *CloudOptions) void {
     settingsToggles(clouds, settings_root_id, "clouds.", .{ .{ "Enabled", "enabled" }, .{ "Shadows (clouds dim the sunlight below)", "shadows" } });
+    settingsSliders(clouds, settings_root_id, "clouds.", .{.{ "Coverage", "coverage", 0, 1 }});
     settingsNumbers(clouds, settings_root_id, "clouds.", .{
         .{ "Base Altitude (blocks)", "base_altitude", null, null },
         .{ "Top Altitude (blocks)", "top_altitude", null, null },
-        .{ "Bottom Extension (multiple of each column's noise height)", "bottom_extension", 0, null },
-        .{ "Bottom Darkness (extinction per block below the top)", "bottom_darkness", 0, null },
         .{ "Density (how thick the cloud volume is)", "density", 0, null },
-        .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
-        .{ "Feature Size (blocks)", "feature_size", 1, null },
-        .{ "Lattice Spacing (cubes of each level between interpolated noise points)", "lattice_spacing", 0.001, null },
-        .{ "Noise Octaves (finer detail)", "octaves", 1, CloudOptions.max_octaves },
-        .{ "Morph Time (seconds per noise time step; higher changes shape slower)", "morph_seconds", 0.1, null },
-        .{ "Flow Eddy Size (voxels of each level)", "flow_size", 1, null },
-        .{ "Flow Speed (blocks per second)", "flow_speed", 0, null },
-        .{ "Flow Change Time (seconds per flow time step)", "flow_seconds", 0.1, null },
-        .{ "Flow Trace Cycle (seconds clouds follow the flow before blending into a fresh trace)", "flow_cycle_seconds", 0.1, null },
-        .{ "Flow Octaves (finer eddies)", "flow_octaves", 1, CloudOptions.max_octaves },
+        .{ "Cloud Distance (blocks)", "radius", 0, null },
         .{ "Shadow Strength (0 none, higher is darker)", "shadow_strength", 0, null },
     });
-    settingsSliders(clouds, settings_root_id, "clouds.", .{
-        .{ "Coverage", "coverage", 0, 1 },
-        .{ "Light Through Clouds (0 none gets through, 1 all)", "light_transmission", 0, 1 },
-    });
+    settingsSliders(clouds, settings_root_id, "clouds.", .{.{ "Light Through Clouds (0 none gets through, 1 all)", "light_transmission", 0, 1 }});
 
+    const advanced = self.advancedSection(@src(), "clouds") orelse return;
+    defer advanced.deinit();
+    settingsSubheading("Shape", settingsId("clouds.shape"));
+    settingsNumbers(clouds, settings_root_id, "clouds.", .{
+        .{ "Feature Size (blocks)", "feature_size", 1, null },
+        .{ "Noise Octaves (finer detail)", "octaves", 1, CloudOptions.max_octaves },
+        .{ "Bottom Extension (multiple of each column's noise height)", "bottom_extension", 0, null },
+        .{ "Morph Time (seconds per noise time step; higher changes shape slower)", "morph_seconds", 0.1, null },
+    });
+    settingsSubheading("Flow", settingsId("clouds.flow"));
+    settingsNumbers(clouds, settings_root_id, "clouds.", .{
+        .{ "Flow Speed (blocks per second)", "flow_speed", 0, null },
+        .{ "Flow Eddy Size (voxels of each level)", "flow_size", 1, null },
+        .{ "Flow Octaves (finer eddies)", "flow_octaves", 1, CloudOptions.max_octaves },
+        .{ "Flow Change Time (seconds per flow time step)", "flow_seconds", 0.1, null },
+        .{ "Flow Trace Cycle (seconds clouds follow the flow before blending into a fresh trace)", "flow_cycle_seconds", 0.1, null },
+    });
     settingsSubheading("Detail Levels (one fewer subdivision each, down to the end level)", settingsId("clouds.lod"));
     settingsNumbers(clouds, settings_root_id, "clouds.", .{
-        .{ "End Level (subdivisions of the farthest level; -1 = 2-block cubes)", "end_subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
+        .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
+        .{ "End Level (subdivisions of the farthest level)", "end_subdivisions", CloudOptions.min_subdivisions, CloudOptions.max_subdivisions },
         .{ "Nearest Level Radius (blocks)", "lod_near_radius", 0, null },
-        .{ "Cloud Distance (blocks, end of the last level)", "radius", 0, null },
+        .{ "Lattice Spacing (cubes of each level between interpolated noise points)", "lattice_spacing", 0.001, null },
     });
     settingsSliders(clouds, settings_root_id, "clouds.", .{.{ "Split Lambda (0 even, 1 logarithmic)", "lod_lambda", 0, 1 }});
 }
 
-fn drawGrassSettings(grass: *GrassOptions) void {
+fn drawGrassSettings(self: *Ui, grass: *GrassOptions) void {
     settingsToggles(grass, settings_root_id, "grass.", .{ .{ "Enabled", "enabled" }, .{ "Side Grass (blades out of block sides)", "side_grass" } });
     settingsNumbers(grass, settings_root_id, "grass.", .{
         .{ "Density (share of a face the blade roots cover)", "density", 0, null },
         .{ "Height (blocks)", "height", null, null },
         .{ "Sway (blocks)", "sway", null, null },
-        .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", GrassOptions.min_subdivisions, GrassOptions.max_subdivisions },
+        .{ "Grass Distance (blocks)", "radius", 0, null },
     });
-    settingsSliders(grass, settings_root_id, "grass.", .{
-        .{ "Side Droop (share of a side blade's length its tip sags)", "side_droop", 0, 1 },
-    });
+
+    const advanced = self.advancedSection(@src(), "grass") orelse return;
+    defer advanced.deinit();
+    settingsSliders(grass, settings_root_id, "grass.", .{.{ "Side Droop (share of a side blade's length its tip sags)", "side_droop", 0, 1 }});
 
     settingsSubheading("Detail Levels (one fewer subdivision each, down to the end level)", settingsId("grass.lod"));
     settingsNumbers(grass, settings_root_id, "grass.", .{
-        .{ "End Level (subdivisions of the farthest level; -1 = 2-block cubes)", "end_subdivisions", GrassOptions.min_subdivisions, GrassOptions.max_subdivisions },
+        .{ "Voxel Subdivisions (0 = 1 block, +1 halves the size, -1 = 2 blocks)", "subdivisions", GrassOptions.min_subdivisions, GrassOptions.max_subdivisions },
+        .{ "End Level (subdivisions of the farthest level)", "end_subdivisions", GrassOptions.min_subdivisions, GrassOptions.max_subdivisions },
         .{ "Nearest Level Radius (blocks)", "lod_near_radius", 0, null },
-        .{ "Grass Distance (blocks, end of the last level)", "radius", 0, null },
     });
     settingsSliders(grass, settings_root_id, "grass.", .{.{ "Split Lambda (0 even, 1 logarithmic)", "lod_lambda", 0, 1 }});
 
     settingsSubheading("Wind", settingsId("grass.wind"));
     settingsNumbers(grass, settings_root_id, "grass.", .{
         .{ "Direction Size (blocks leaning one way)", "direction_size", 1, null },
+        .{ "Direction Change Speed", "direction_speed", 0, null },
         .{ "Gust Size (blocks)", "gust_size", 1, null },
+        .{ "Gust Speed", "gust_speed", 0, null },
         .{ "Noise Octaves (finer detail)", "wind_octaves", 1, GrassOptions.max_octaves },
         .{ "Sway Distance (blocks; past it blades do not sway)", "sway_radius", 0, null },
         .{ "Per-Block Sway Distance (blocks; past it a block's blades lean together)", "block_sway_radius", 0, null },
     });
     settingsSliders(grass, settings_root_id, "grass.", .{
-        .{ "Direction Change Speed", "direction_speed", 0, 1 },
-        .{ "Gust Speed", "gust_speed", 0, 2 },
         .{ "Gust Strength (0 steady, 1 calm between gusts)", "gust_strength", 0, 1 },
         .{ "Underwater Wind (share of the wind under water)", "underwater_wind", 0, 1 },
     });
@@ -1332,35 +1335,57 @@ fn drawGrassSettings(grass: *GrassOptions) void {
 
 fn drawShadowSettings(self: *Ui, shadow: *Csm.ShadowConfig) void {
     settingsToggles(shadow, settings_root_id, "shadows.", .{.{ "Enabled", "enabled" }});
+    settingsSliders(shadow, settings_root_id, "shadows.", .{.{ "Shadow Opacity", "shadow_strength", 0, 1 }});
+    settingsNumbers(shadow, settings_root_id, "shadows.", .{
+        .{ "Shadow Distance (blocks)", "max_shadow_distance", 1, null },
+        .{ "Blur Radius (blocks)", "blur_radius", 0, null },
+        .{ "Pixelation (blocks)", "shadow_pixel_size", 0, null },
+    });
 
-    settingsSubheading("Cascade Map", settingsId("shadows.map"));
+    const advanced = self.advancedSection(@src(), "shadows") orelse return;
+    defer advanced.deinit();
+    const root_id = settingsId("shadows.advanced");
+    settingsSubheading("Cascades", configId(root_id, "cascades"));
     settingsNumbers(shadow, settings_root_id, "shadows.", .{
         .{ "Cascade Count", "cascade_count", 1, Csm.max_cascades },
         .{ "Lowest Shadow Level", "lowest_shadow_level", -4, 24 },
         .{ "Shadow Map Resolution (texels)", "shadow_map_size", Csm.min_map_size, Csm.max_map_size },
-        .{ "Shadow Distance (blocks)", "max_shadow_distance", 1000, 250000 },
+        .{ "Redraw Budget (ms)", "shadow_budget_ms", Csm.min_budget_ms, null },
     });
-
-    settingsSubheading("Shading", settingsId("shadows.shading"));
     settingsSliders(shadow, settings_root_id, "shadows.", .{
-        .{ "Shadow Opacity", "shadow_strength", 0, 1 },
         .{ "Cascade Blend", "cascade_blend", 0, 1 },
         .{ "Outer Fade", "last_cascade_fade", 0, 1 },
     });
-
-    settingsSubheading("Filtering", settingsId("shadows.filtering"));
-    settingsNumbers(shadow, settings_root_id, "shadows.", .{
-        .{ "Blur Radius (blocks)", "blur_radius", 0, 32 },
-        .{ "Pixelation (blocks)", "shadow_pixel_size", 0, 1 },
+    settingsEnums(shadow, root_id, "", .{.{ "Depth Format", "depth_format" }});
+    settingsSliders(shadow, root_id, "", .{.{ "Distribution Balance", "pssm_lambda", 0, 1 }});
+    settingsNumbers(shadow, root_id, "", .{
+        .{ "Nearest Cascade Radius (blocks)", "min_split_radius", 1, null },
+        .{ "Tile Size (texels)", "shadow_tile_size", Csm.min_tile_size, null },
     });
 
-    settingsSubheading("Redraw", settingsId("shadows.redraw"));
-    settingsNumbers(shadow, settings_root_id, "shadows.", .{.{ "Redraw Budget (ms)", "shadow_budget_ms", Csm.min_budget_ms, 16 }});
+    settingsSubheading("Sun Tracking", configId(root_id, "relatch"));
+    settingsSliders(shadow, root_id, "", .{.{ "Relatch Distribution", "relatch_lambda", 0, 1 }});
+    settingsNumbers(shadow, root_id, "", .{
+        .{ "Nearest Relatch (frames)", "relatch_min_frames", 1, null },
+        .{ "Farthest Relatch (frames)", "relatch_max_frames", 1, null },
+        .{ "Min Sun Movement (texels)", "light_step_texels", 0, null },
+    });
 
-    if (self.collapsibleSection(@src(), "Advanced", settingsId("shadows.advanced"), false, 8)) |advanced| {
-        defer advanced.deinit();
-        drawAdvancedShadowSettings(shadow, settingsId("shadows.advanced"));
-    }
+    settingsSubheading("Shadow Bias", configId(root_id, "bias"));
+    settingsNumbers(shadow, root_id, "", .{
+        .{ "Constant Bias", "depth_bias_constant", null, null },
+        .{ "Slope Bias", "depth_bias_slope", null, null },
+        .{ "Bias Clamp", "depth_bias_clamp", 0, null },
+        .{ "Normal Bias", "normal_bias_scale", 0, null },
+    });
+
+    settingsSubheading("Limits", configId(root_id, "limits"));
+    settingsNumbers(shadow, root_id, "", .{
+        .{ "Minimum Sun Elevation (degrees)", "min_sun_elevation_deg", 0, null },
+        .{ "Maximum Depth Range (blocks)", "max_depth_range", 1, null },
+        .{ "Minimum Chunk Size (texels)", "min_chunk_texels", 0, null },
+    });
+    settingsToggles(shadow, root_id, "", .{.{ "Debug Cascade Colors", "debug_cascade_colors" }});
 }
 
 /// Edits the pack name in `pack_entry` and commits it to `selected_pack` only once it names a
@@ -2012,10 +2037,10 @@ fn drawParam(self: *Ui, allocator: std.mem.Allocator, param: *generator_api.Para
             drawParams(self, allocator, &group.params, id);
         },
         .array => |*array| drawArray(self, allocator, label, array, id),
-        .f32 => _ = configSlider(label, &param.value.f32, param.spec, 0, 1, id),
-        .i32 => configSliderInt(label, &param.value.i32, param.spec, -100, 100, id),
-        .u32 => configSliderInt(label, &param.value.u32, param.spec, 0, 100, id),
-        .u64 => settingsNumber(u64, label, &param.value.u64, null, null, id),
+        .f32 => configNumber(f32, label, &param.value.f32, param.spec, id),
+        .i32 => configNumber(i32, label, &param.value.i32, param.spec, id),
+        .u32 => configNumber(u32, label, &param.value.u32, param.spec, id),
+        .u64 => configNumber(u64, label, &param.value.u64, param.spec, id),
         .bool => _ = dvui.checkbox(@src(), &param.value.bool, label, .{ .id_extra = id }),
         .string => configTextString(allocator, label, &param.value.string, id),
         .choice => configChoiceDropdown(label, param.spec, &param.value.choice, id),
@@ -2041,7 +2066,7 @@ fn drawArray(self: *Ui, allocator: std.mem.Allocator, name: []const u8, array: *
             .color_fill = solid(61, 107, 61, 255),
             .margin = .{ .y = 4 },
             .padding = .{ .y = 6, .h = 6 },
-        }, "Item {d}", .{i + 1})) continue;
+        }, "{s} {d}", .{ itemTitle(name), i + 1 })) continue;
 
         const item_box = configBox(@src(), configId(item_id, "contents"), config_fill, .{ .x = 12, .w = 12, .y = 4, .h = 4 });
         defer item_box.deinit();
@@ -2053,6 +2078,11 @@ fn drawArray(self: *Ui, allocator: std.mem.Allocator, name: []const u8, array: *
     }
 
     if (dvui.button(@src(), "Add item", .{}, .{ .id_extra = configId(id, "add"), .margin = .{ .y = 6 } })) generator_api.arrayAdd(allocator, array) catch |err| std.log.warn("Ui: adding array item failed: {any}", .{err});
+}
+
+/// The singular of an array's label, which names its items: "Trees" gives "Tree".
+fn itemTitle(array_label: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, array_label, "s")) array_label[0 .. array_label.len - 1] else array_label;
 }
 
 /// Writes `source` with underscores as spaces and each word capitalized, truncated to `buffer`.

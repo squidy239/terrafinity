@@ -160,10 +160,4 @@ float cloudDirectLight(vec3 to_light, vec3 frag_pos, vec3 eye_fraction) {
     return mix(exp(-cloudAbove(crossing, y) / to_light.y * extinction), 1.0, pc.globals.clouds.light_transmission);
 }
 
-// Direct light remaining at camera-relative `frag_pos`, from its depth below the cloud top. Cloud faces integrate this
-// over the view ray, so only lower parts of the volume darken.
-float cloudBottomLight(vec3 frag_pos, vec3 eye_fraction) {
-    return exp(-cloudAbove(frag_pos.xz + eye_fraction.xz, eye_fraction.y + frag_pos.y) * pc.globals.clouds.bottom_darkness);
-}
-
 #endif

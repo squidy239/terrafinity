@@ -129,8 +129,6 @@ pub const CloudOptions = struct {
     top_altitude: i32 = 640,
     /// How far each cloud bottom extends below the original base, as a multiple of that column's noise height.
     bottom_extension: f32 = 0.2,
-    /// Direct-light extinction per block below a cloud's top. Zero keeps every level equally bright.
-    bottom_darkness: f32 = 0,
     /// How much of the sky the clouds cover, from 0 (none) to 1 (overcast).
     coverage: f32 = 0.64,
     /// How thick the cloud volume is: the `cloud` material's density, which this replaces every frame.

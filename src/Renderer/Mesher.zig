@@ -157,12 +157,17 @@ fn meshGrid(allocator: std.mem.Allocator, blocks: Blocks, grass: GrassBlocks, ou
 
     var groups: std.enums.EnumArray(Pass, Groups) = .initFill(@splat(.empty));
     defer for (&groups.values) |*pass_groups| for (pass_groups) |*group| group.deinit(allocator);
-    for (grass_directions) |direction| {
+    // Grass only grows at some surfaces, so most chunks have no grass cell to scan for.
+    var grass_bits: Row = 0;
+    for (&exposure.grass_rows) |*plane| grass_bits |= @reduce(.Or, @as(@Vector(ChunkSize, Row), plane.*));
+    if (grass_bits != 0) for (grass_directions) |direction| {
         try appendGrassCells(allocator, blocks, direction, &exposure, &groups.getPtr(.@"opaque")[meshlet.grass_group]);
-    }
+    };
     for (std.enums.values(Pass)) |pass| {
         inline for (directions, exposure.planes.getPtr(pass), groups.getPtr(pass)[0..meshlet.direction_count]) |direction, *layers, *group| {
             for (layers, 0..) |*rows, layer| {
+                // Most layers hold no face, and merging an empty one appends nothing.
+                if (@reduce(.Or, @as(@Vector(ChunkSize, Row), rows.*)) == 0) continue;
                 try mergeLayer(allocator, Layer(direction){ .blocks = blocks, .masks = &masks, .index = layer }, rows, group);
             }
         }

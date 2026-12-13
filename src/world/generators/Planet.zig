@@ -114,6 +114,8 @@ pub const Generator = struct {
                 if (sampler.insideBall(planet.center, planet.stone_floor_sq)) return blocks.mergeUniform(.stone);
                 self.fillPlanetChunk(&block_grid, sampler, planet);
             } else {
+                // Without stars, empty space is all air, so the per-block evaluation can only repeat that.
+                if (!self.params.stars) return blocks.mergeUniform(.air);
                 self.fillSpaceChunk(&block_grid, sampler);
             }
         } else {

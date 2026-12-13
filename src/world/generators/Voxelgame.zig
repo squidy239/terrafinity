@@ -113,13 +113,20 @@ pub const Generator = struct {
         const pos = chunk_pos.position;
         const chunk_offset: @Vector(3, f32) = @floatFromInt(pos * @as(@Vector(3, i32), @splat(ChunkSize)));
 
+        const terrain_heights = self.getTerrainHeight(io, .{ pos[0], pos[2] }, chunk_pos.level) catch return error.Unrecoverable;
+
+        // Above world zero a chunk over every column's surface holds only air, and nothing grows in it.
+        if (pos[1] >= 0) {
+            var highest: i32 = std.math.minInt(i32);
+            for (terrain_heights) |row| highest = @max(highest, @reduce(.Max, @as(@Vector(ChunkSize, i32), row)));
+            if (@divFloor(highest, @as(i32, ChunkSize)) < pos[1]) return blocks.mergeUniform(.air);
+        }
+
         // Everything below world zero starts as sea, its top block just below zero.
         var has_terrain = pos[1] < 0;
         for (&block_grid) |*plane| for (plane, 0..) |*row, y| {
             row.* = @splat(Block.sea(@intCast(y), -1 - pos[1] * ChunkSize));
         };
-
-        const terrain_heights = self.getTerrainHeight(io, .{ pos[0], pos[2] }, chunk_pos.level) catch return error.Unrecoverable;
 
         var prng = std.Random.DefaultPrng.init(self.seed +% @as(u64, @truncate(@as(u96, @bitCast(pos)))));
 

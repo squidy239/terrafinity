@@ -71,7 +71,6 @@ pub fn params(options: Renderer.CloudOptions, frame: Frame) gpu.CloudParams {
         .base = @floatCast(@as(f64, @floatFromInt(base)) - frame.eye_block[1]),
         .height = @floatFromInt(top - base),
         .bottom_extension = @max(options.bottom_extension, 0),
-        .bottom_darkness = @max(options.bottom_darkness, 0),
         .light_transmission = std.math.clamp(options.light_transmission, 0, 1),
         .coverage = std.math.clamp(options.coverage, 0, 1),
         .radius = @floatCast(radius),

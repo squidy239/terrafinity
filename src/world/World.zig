@@ -357,6 +357,9 @@ fn saveShard(self: *World, shard: *ChunkMapType.Shard, lock: *std.Io.Mutex, io: 
             c.chunk.addRef();
             window.appendAssumeCapacity(.{ .chunk = &c.chunk, .pos = c.keyFromValue() });
         }
+        // A window that is not full came from a scan of the whole shard, so a rescan would only find chunks
+        // modified since, which the next save picks up.
+        const scanned_all = window.items.len < window.capacity;
         lock.unlock(io);
 
         if (window.items.len == 0) return;
@@ -384,7 +387,7 @@ fn saveShard(self: *World, shard: *ChunkMapType.Shard, lock: *std.Io.Mutex, io: 
             item.chunk.release();
         }
 
-        if (save_failed or chunk_contended) return;
+        if (save_failed or chunk_contended or scanned_all) return;
     }
 }
 

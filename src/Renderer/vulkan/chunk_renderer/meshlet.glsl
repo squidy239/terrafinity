@@ -222,9 +222,8 @@ struct CloudParams {
     float flow_cycle;
     float flow_phase;
     float bottom_extension;
-    float bottom_darkness;
     float light_transmission;
-    uint _pad;
+    uint _pad[3];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer MaterialBuffer {

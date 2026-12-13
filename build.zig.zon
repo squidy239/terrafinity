@@ -25,8 +25,8 @@
             .hash = "dvui-0.6.0-dev-AQFJmUYMBAEH-1VIlNmvI6nz6zH6ZSU4WVZCKrZMnry0",
         },
         .tracy = .{
-            .url = "git+https://codeberg.org/Games-by-Mason/tracy_zig#70132c371693dc30c86992b87cc842f7f653cf35",
-            .hash = "tracy-1.0.0+0.13.1-R7l8BXtBAQDkKtyPiCPtQn0WW5BVJodhxx6OKG39_T1K",
+            .url = "git+https://codeberg.org/Games-by-Mason/tracy_zig#f8860592606ab60058b6d9c787a3e0bb1b6ffd4f",
+            .hash = "tracy-1.1.1+0.13.1-R7l8BZlBAQDn7wMCS2DZk2s6YXXiBxqnFtWTS9gGwWk3",
         },
         .vulkan_headers = .{
             .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#c46850864f4661461b0f6cb9922c058ffea4915e",

@@ -1231,12 +1231,10 @@ pub const CloudParams = extern struct {
     flow_phase: f32 = 0,
     /// Each column's bottom extension as a multiple of its noise height.
     bottom_extension: f32 = 0,
-    /// Direct-light extinction per block below a cloud's top.
-    bottom_darkness: f32 = 0,
     /// The fraction of direct light that passes through clouds regardless of thickness.
     light_transmission: f32 = 0,
     /// Keeps `Globals` a multiple of the `View` alignment that follows it.
-    _pad: u32 = 0,
+    _pad: [3]u32 = @splat(0),
 };
 
 /// The medium in the camera's column (chunk_renderer/water.zig `eyeMedium`). Mirrors `EyeMedium` in meshlet.glsl.
@@ -1416,7 +1414,7 @@ comptime {
         .{ Stats, 56, .{ .{ "frustum_culled", 0 }, .{ "occluded_instances", 4 }, .{ "occluded_meshlets", 8 }, .{ "batch_overflow", 12 }, .{ "main_meshlets", 16 }, .{ "main_faces", 28 }, .{ "shadow_meshlets", 40 }, .{ "shadow_faces", 44 }, .{ "_pad", 48 } } },
         .{ Globals, 1472, .{ .{ "instances", 0 }, .{ "instance_visibility", 8 }, .{ "faces", 16 }, .{ "batches", 24 }, .{ "lists", 32 }, .{ "stats", 40 }, .{ "instance_count", 48 }, .{ "debug_flags", 52 }, .{ "shadow_history", 56 }, .{ "dynamic_faces", 64 }, .{ "voxel_frame", 72 }, .{ "materials", 80 }, .{ "sky", 88 }, .{ "water", 96 }, .{ "grass", 240 }, .{ "clouds", 336 } } },
         .{ CloudLevel, 64, .{ .{ "low", 0 }, .{ "scale", 12 }, .{ "columns", 16 }, .{ "first_tile", 20 }, .{ "lattice_origin", 24 }, .{ "lattice_size", 32 }, .{ "lattice_shift", 40 }, .{ "lattice_spacing", 48 }, .{ "noise_cells", 52 }, .{ "octaves", 56 }, .{ "first_point", 60 } } },
-        .{ CloudParams, 1136, .{ .{ "levels", 0 }, .{ "base", 1024 }, .{ "height", 1028 }, .{ "level_count", 1032 }, .{ "tile_count", 1036 }, .{ "lattice_points", 1040 }, .{ "octaves", 1044 }, .{ "time_step", 1048 }, .{ "time_fraction", 1052 }, .{ "coverage", 1056 }, .{ "radius", 1060 }, .{ "material", 1064 }, .{ "shadow_extinction", 1068 }, .{ "reach", 1072 }, .{ "flow_shift", 1076 }, .{ "lattice", 1080 }, .{ "flow_speed", 1088 }, .{ "flow_octaves", 1092 }, .{ "flow_time_step", 1096 }, .{ "flow_time_fraction", 1100 }, .{ "flow_seconds", 1104 }, .{ "flow_cycle", 1108 }, .{ "flow_phase", 1112 }, .{ "bottom_extension", 1116 }, .{ "bottom_darkness", 1120 }, .{ "light_transmission", 1124 }, .{ "_pad", 1128 } } },
+        .{ CloudParams, 1136, .{ .{ "levels", 0 }, .{ "base", 1024 }, .{ "height", 1028 }, .{ "level_count", 1032 }, .{ "tile_count", 1036 }, .{ "lattice_points", 1040 }, .{ "octaves", 1044 }, .{ "time_step", 1048 }, .{ "time_fraction", 1052 }, .{ "coverage", 1056 }, .{ "radius", 1060 }, .{ "material", 1064 }, .{ "shadow_extinction", 1068 }, .{ "reach", 1072 }, .{ "flow_shift", 1076 }, .{ "lattice", 1080 }, .{ "flow_speed", 1088 }, .{ "flow_octaves", 1092 }, .{ "flow_time_step", 1096 }, .{ "flow_time_fraction", 1100 }, .{ "flow_seconds", 1104 }, .{ "flow_cycle", 1108 }, .{ "flow_phase", 1112 }, .{ "bottom_extension", 1116 }, .{ "light_transmission", 1120 }, .{ "_pad", 1124 } } },
         .{ WaterParams, 144, .{ .{ "eye_block", 0 }, .{ "time", 8 }, .{ "layer_count", 12 }, .{ "octave_gain", 16 }, .{ "warp_reach", 20 }, .{ "warp_phase", 24 }, .{ "_pad", 28 }, .{ "layers", 32 }, .{ "eye", 128 } } },
         .{ EyeMedium, 16, .{ .{ "material", 0 }, .{ "surface_material", 4 }, .{ "height", 8 }, .{ "_pad", 12 } } },
         .{ GrassParams, 96, .{ .{ "radius", 0 }, .{ "sway", 4 }, .{ "density", 8 }, .{ "shift", 12 }, .{ "turn_frequency", 16 }, .{ "turn_speed", 20 }, .{ "gust_frequency", 24 }, .{ "gust_speed", 28 }, .{ "gust_strength", 32 }, .{ "octaves", 36 }, .{ "lod_near_radius", 40 }, .{ "lod_lambda", 44 }, .{ "underwater_wind", 48 }, .{ "side_grass", 52 }, .{ "side_droop", 56 }, .{ "height", 60 }, .{ "max_height", 64 }, .{ "end_shift", 68 }, .{ "sway_radius", 72 }, .{ "block_sway_radius", 76 }, .{ "wind_size", 80 }, .{ "wind_shift", 84 }, .{ "wind", 88 } } },

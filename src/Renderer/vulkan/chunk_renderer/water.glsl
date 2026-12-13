@@ -182,14 +182,6 @@ vec3 opaquePoint(vec3 unit_ray, float raw) {
     return unit_ray * (near_plane / raw);
 }
 
-// The direct-light share a volume face contributes to scattering. Clouds attenuate only by depth below their tops.
-float volumeLight(uint material, vec3 frag_pos) {
-    if (material == pc.globals.clouds.material && pc.globals.clouds.level_count > 0u) {
-        return cloudBottomLight(frag_pos, eyeFraction(pc.globals.views[pc.view]));
-    }
-    return 1.0;
-}
-
 // The optical depth, per unit of absorption, a face of `mat` at view depth `depth` adds to its pixel: entering (front)
 // it adds the material's density over the ray from the face to the opaque background at raw depth `raw`, and exiting
 // it subtracts that, so every pair leaves only the part of the ray inside the volume. `slant` is the ray length per
