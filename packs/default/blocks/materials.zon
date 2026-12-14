@@ -6,6 +6,8 @@
     .grass = .{
         .density = 0.0,
         .volume_color = .{ 0.3, 0.7, 0.3 },
+        .grass_height = 1.0,
+        .grass_color = .{ 0.4, 0.66, 0.28 },
     },
     .dirt = .{
         .density = 0.0,
@@ -19,17 +21,21 @@
         .density = 0.0,
         .volume_color = .{ 1.0, 1.0, 1.0 },
     },
-    .water = .{
-        .density = 0.05,
-        .volume_color = .{ 0.1, 0.3, 0.3 },
-        .fresnel_power = 5.0,
-        .min_opacity = 0.1,
+    .water_16 = .{
+        .density = 0.1,
+        .volume_color = .{ 0.12, 0.32, 0.26 },
+        .reflectance = 0.02,
+        .waves = 1.0,
+        .caustics = 0.3,
+        .refraction_index = 1.33,
+    },
+    // The Clouds settings page sets the cloud density.
+    .cloud = .{
+        .volume_color = .{ 0.92, 0.93, 0.95 },
     },
     .leaves = .{
         .density = 0.0,
         .volume_color = .{ 0.125, 0.25, 0.0 },
-        .fresnel_power = 100.0,
-        .min_opacity = 1.0,
     },
     .sand = .{
         .density = 0.0,

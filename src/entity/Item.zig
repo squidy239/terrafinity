@@ -41,8 +41,8 @@ pub const Inventory = struct {
         return &self.items[self.index(slot)];
     }
 
-    /// Changes the grid to `width` by `rows`. Items outside the new size are deleted; the
-    /// others keep their row and column. On OutOfMemory the grid stays unchanged.
+    /// Changes the grid to `width` by `rows`, deleting items outside the new size while the others keep their row
+    /// and column. On OutOfMemory the grid stays unchanged.
     /// TODO: release the `data` handle of each deleted item once items carry data.
     pub fn resize(self: *Inventory, allocator: std.mem.Allocator, width: u32, rows: u32) !void {
         if (width == self.width and rows == self.height()) return;
@@ -67,9 +67,8 @@ pub const Inventory = struct {
     };
 };
 
-/// Moves the stack in `source` onto `dest`, which may lie in another inventory. A plain
-/// stack of the same type merges as far as the amount allows; anything else swaps, so
-/// no item is lost.
+/// Moves the stack in `source` onto `dest`, merging plain stacks of the same type and swapping anything else so no
+/// item is lost.
 pub fn moveStack(source: *?Item, dest: *?Item) void {
     if (source == dest) return;
     if (source.*) |*src| if (dest.*) |*dst| if (src.stacksWith(dst.*)) {
@@ -80,6 +79,17 @@ pub fn moveStack(source: *?Item, dest: *?Item) void {
         return;
     };
     std.mem.swap(?Item, source, dest);
+}
+
+/// Takes one item off the stack in `slot`, emptying it at the last. An item with per-instance data leaves whole.
+pub fn takeOne(slot: *?Item) ?Item {
+    const stack = if (slot.*) |*stack| stack else return null;
+    if (stack.amount > 1 and stack.data == null) {
+        stack.amount -= 1;
+        return .{ .item_type = stack.item_type, .amount = 1 };
+    }
+    defer slot.* = null;
+    return stack.*;
 }
 
 /// Debug cone the place-rod item digs and builds with.
@@ -102,16 +112,18 @@ pub const Item = struct {
     pub fn use(self: Item, editor: *World.Editor, ctx: UseContext) !void {
         switch (self.item_type) {
             .PlaceRod => {
-                const rod: Cone(f32) = .init(@floatCast(ctx.player_pos), ctx.looking, rod_length, rod_radius, rod_radius);
-                if (ctx.actions.contains(.use_item_primary)) try editor.placeSamplerShape(.air, rod, World.standard_level);
-                if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, World.standard_level);
+                // Tool sizes count cells of the standard level; only the positions convert from blocks.
+                const level = editor.world.standardLevel();
+                const rod: Cone(f32) = .init(@floatCast(World.cellSpace(level, ctx.eye)), ctx.looking, rod_length, rod_radius, rod_radius);
+                if (ctx.actions.contains(.use_item_primary)) try editor.placeSamplerShape(.air, rod, level);
+                if (ctx.actions.contains(.use_item_secondary)) try editor.placeSamplerShape(.stone, rod, level);
             },
             .PlaceSphere => {
-                // Primary/secondary are the mouse "use" inputs; tertiary keeps the
-                // old F key working through the item instead of a hardcoded sphere.
-                if (ctx.actions.contains(.use_item_primary) or ctx.actions.contains(.use_item_secondary) or ctx.actions.contains(.use_item_tertiary)) {
-                    const sphere: Sphere(f32) = .init(@floatCast(ctx.player_pos), @floatFromInt(ctx.sphere_size));
-                    try editor.placeSamplerShape(ctx.sphere_block, sphere, World.standard_level);
+                // Primary and secondary are the mouse use buttons. Tertiary gives the same use a key.
+                if (ctx.actions.intersectWith(use_actions).count() > 0) {
+                    const level = editor.world.standardLevel();
+                    const sphere: Sphere(f32) = .init(@floatCast(World.cellSpace(level, ctx.player_pos)), @floatFromInt(ctx.sphere_size));
+                    try editor.placeSamplerShape(ctx.sphere_block, sphere, level);
                 }
             },
             else => {},
@@ -119,26 +131,41 @@ pub const Item = struct {
     }
 };
 
+/// The actions `Item.use` reacts to. A frame without any of them has no use to run.
+pub const use_actions: Key.ActionSet = .initMany(&.{ .use_item_primary, .use_item_secondary, .use_item_tertiary });
+
 /// A copy of the inputs and player state for one `Item.use`, taken on the frame
 /// thread so the use can run on another task.
 pub const UseContext = struct {
     actions: Key.ActionSet,
+    /// The center of the player's body.
     player_pos: @Vector(3, f64),
+    /// The avatar's face. Aimed tools start here, even in third person.
+    eye: @Vector(3, f64),
     looking: @Vector(3, f32),
     sphere_size: u32,
     sphere_block: Block,
 };
 
-/// Visible blocks in declaration order; `BlockItemType` holds one variant per
-/// entry, so only placeable blocks become items (air/null/fine_grass are skipped).
-pub const block_types: [Block.visible_count]Block = blk: {
-    var list: [Block.visible_count]Block = undefined;
+/// Whether `block` has an item form: every textured block and fluid source, so full water (`water_16`) and
+/// `water_source` but not the lower water levels, which exist only as the fluid simulation leaves them, nor the
+/// render-only blocks.
+fn isPlaceable(block: Block) bool {
+    return (block.isTextured() and !block.isRenderOnly()) or block.isFluidSource();
+}
+
+/// Placeable blocks in declaration order. `BlockItemType` holds one variant per entry.
+pub const block_types = blk: {
     var count: usize = 0;
-    for (@typeInfo(Block).@"enum".field_names) |name| {
-        const block: Block = @field(Block, name);
-        if (!block.isVisible()) continue;
-        list[count] = block;
-        count += 1;
+    for (std.enums.values(Block)) |block| {
+        if (isPlaceable(block)) count += 1;
+    }
+    var list: [count]Block = undefined;
+    var index: usize = 0;
+    for (std.enums.values(Block)) |block| {
+        if (!isPlaceable(block)) continue;
+        list[index] = block;
+        index += 1;
     }
     break :blk list;
 };
@@ -166,8 +193,8 @@ pub const ExtraItemType = enum(u16) {
 pub const ItemType = utils.joinEnums(u16, &.{ BlockItemType, ExtraItemType });
 
 /// Item form of every extra item, in declaration order.
-pub const extra_item_types: [@typeInfo(ExtraItemType).@"enum".field_names.len]ItemType = blk: {
-    var list: [@typeInfo(ExtraItemType).@"enum".field_names.len]ItemType = undefined;
+pub const extra_item_types: [std.enums.values(ExtraItemType).len]ItemType = blk: {
+    var list: [std.enums.values(ExtraItemType).len]ItemType = undefined;
     for (&list, 0..) |*slot, i| slot.* = @fromBackingInt(@intCast(block_types.len + i));
     break :blk list;
 };
@@ -185,10 +212,9 @@ pub fn toBlock(item_type: ItemType) ?Block {
     return block_types[index];
 }
 
-test "ItemType covers every visible block" {
-    inline for (@typeInfo(Block).@"enum".field_names) |name| {
-        const block: Block = @field(Block, name);
-        if (!block.isVisible()) continue;
+test "ItemType covers every placeable block" {
+    for (std.enums.values(Block)) |block| {
+        if (!isPlaceable(block)) continue;
         const item_type = fromBlock(block) orelse return error.MissingItemType;
         try std.testing.expectEqual(block, toBlock(item_type).?);
     }
@@ -216,6 +242,15 @@ test "moveStack merges plain stacks and swaps the rest" {
 
     moveStack(&a, &a);
     try std.testing.expectEqual(.PlaceSphere, a.?.item_type);
+}
+
+test "takeOne splits plain stacks and empties the slot at the last item" {
+    var slot: ?Item = .{ .item_type = .PlaceRod, .amount = 2 };
+    try std.testing.expectEqual(1, takeOne(&slot).?.amount);
+    try std.testing.expectEqual(1, slot.?.amount);
+    try std.testing.expectEqual(1, takeOne(&slot).?.amount);
+    try std.testing.expectEqual(null, slot);
+    try std.testing.expectEqual(null, takeOne(&slot));
 }
 
 test "Inventory.resize keeps the overlap and deletes the rest" {

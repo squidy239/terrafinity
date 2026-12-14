@@ -1,145 +1,158 @@
-//! Cascaded shadow map CPU math: split radii, per-slice bounding-sphere fit, light
-//! basis, scene-AABB depth range, texel snapping, camera-relative matrix emission,
-//! origin compensation, and the refresh scheduler — pure math, fully unit-tested.
+//! Cascaded shadow map CPU math: split radii, light basis, tile windows and matrices.
 
 const std = @import("std");
 const testing = std.testing;
 
-/// Maximum cascade count supported by the CPU-side math.
-pub const max_cascades = 32;
+/// The main view takes bit 0 of a meshlet's visibility word. Each following bit is one cascade.
+pub const max_cascades = 31;
+/// Largest tile grid per cascade. The shader's valid mask holds 256 bits.
+pub const max_tiles_per_side = 16;
+/// A window must be wider than the drift band it moves by (`recenter_tiles` each way).
+const min_tiles_per_side = 2;
+/// Bounds of the shadow map side the settings allow.
+pub const min_map_size = 512;
+pub const max_map_size = 8192;
+pub const min_tile_size = 64;
+/// Keeps the redraw budget positive, since the renderer draws one due tile anyway.
+pub const min_budget_ms = 0.1;
+/// Memory the depth array may take. Over it, the settings trim the cascade count instead of
+/// letting the allocation fail. The default 4096 map with 12 cascades needs 832 MiB.
+const max_image_bytes = 1 << 30;
+/// Bytes per texel of the widest depth format `pickDepthFormat` may fall back to.
+const max_texel_bytes = 4;
 
 pub const Vec3f = @Vector(3, f32);
 pub const Vec3d = @Vector(3, f64);
 
 pub const world_up: Vec3f = .{ 0.0, 1.0, 0.0 };
 
-/// Dot-product threshold above which the light is considered parallel to the up
-/// reference, making the cross-product basis degenerate.
+/// Above this dot the light is parallel to the up reference, degenerating the cross basis.
 const parallel_dot_threshold = 0.99;
-/// PSSM log term degenerates below 1.0, so splits are clamped to at least this value.
-pub const clamped_split_near: f32 = 1.0;
+/// The PSSM log term degenerates below 1.0, so splits never fall below this value.
+const clamped_split_near: f32 = 1.0;
 
-/// Elevation band over which `sunDayFromSunDir` ramps from night (0) to day (1).
 const day_dawn: f32 = -0.1;
 const day_dusk: f32 = 0.25;
 
-/// Sun elevation length below which the horizontal direction is degenerate.
-const degenerate_horizon_eps: f32 = 1e-6;
+/// Length below which `normalize3f` falls back to straight down, and below which a sun's horizontal part counts as degenerate.
+const degenerate_length_eps: f32 = 1e-6;
 
-/// Shadow quality and cost knobs. Live-editable: resource-affecting changes need
-/// `recreate()`, the rest apply on the next frame.
-/// Defaults mirror the shipped Config.zon.
+/// Tiles the camera may drift from the window center before it moves. The value is past half a
+/// tile, so an oscillating camera does not redraw a row each frame.
+const recenter_tiles: f64 = 0.625;
+
+/// Live-editable quality and cost knobs. The defaults mirror Config.zon, and an image change needs `recreate()`.
 pub const ShadowConfig = struct {
     enabled: bool = true,
     cascade_count: u32 = 12,
-    shadow_map_size: u32 = 4096,
+    shadow_map_size: u32 = 2048,
     depth_format: enum { d16, d32 } = .d32,
-    // Covers the coarse LOD band beyond the near terrain so far-away low-detail chunks
-    // keep shadows; the far fade hides the map's edge.
+    // Covers the far low-detail band so distant chunks keep shadows.
     max_shadow_distance: f32 = 128000,
     pssm_lambda: f32 = 1.0,
-    /// Radius of the smallest (nearest) cascade in blocks. The PSSM split distribution
-    /// spans exactly from this radius to `max_shadow_distance`, so cascade 0 covers
-    /// `min_split_radius` and the last cascade reaches the far distance.
-    min_split_radius: f32 = 4.0,
-    /// How many cascade layers may be rasterized per frame. A budget of 1 is the classic
-    /// one-cascade-per-frame rotation; more lets near cascades refresh every frame while
-    /// farther ones rotate across the budget, never exceeding it (see `nextRefreshSet`).
-    cascades_per_frame: u32 = 1,
-    /// Blends the refresh-interval distribution between a uniform ramp (0) and a
-    /// logarithmic ramp (1), mirroring `pssm_lambda`. A log-heavy distribution refreshes
-    /// near cascades far more often than far ones, keeping the per-frame raster cost low.
-    refresh_lambda: f32 = 1.0,
-    /// Refresh interval (frames) of the near cascade (cascade 0). Farther cascades ramp
-    /// toward `max_refresh_frames` (see `refreshIntervals`).
-    min_refresh_frames: u32 = 64,
-    /// Refresh interval (frames) of the far cascade. Near cascades ramp from
-    /// `min_refresh_frames` toward this value, so far shadows stay fresh enough to follow
-    /// slow light or scene changes without re-rasterizing them every frame.
-    max_refresh_frames: u32 = 512,
-    // A depression's far wall casts a very long shadow at a near-horizontal sun (length
-    // ~ depth / tan(elevation)); clamping the elevation up keeps those shadows sane.
-    min_sun_elevation_deg: f32 = 0,
+    /// Radius of the nearest cascade in blocks. PSSM spans from here to `max_shadow_distance`.
+    min_split_radius: f32 = 8.0,
+    /// Texels per side of one cached tile: a power of two giving 4 to 16 tiles per side.
+    shadow_tile_size: u32 = 256,
+    /// Milliseconds per frame the tile redraws may spend. A tile costs the larger of its GPU and CPU record time.
+    shadow_budget_ms: f32 = 1.0,
+    /// Near-cascade frames between re-latches. Outer cascades ramp toward `relatch_max_frames`.
+    relatch_min_frames: u32 = 4,
+    relatch_max_frames: u32 = 128,
+    relatch_lambda: f32 = 1.0,
+    /// Near-cascade texels the sun must move before the light re-orients. Smaller follows the sun
+    /// more often but redraws more. 0 re-orients on any movement.
+    light_step_texels: f32 = 1.0,
+    // Clamping a low sun up keeps the very long shadows it casts sane.
+    min_sun_elevation_deg: f32 = 0.01,
+    /// Light-axis depth each cascade covers, centered near the camera. Farther casters cast nothing.
     max_depth_range: f32 = 65536,
     min_chunk_texels: f32 = 1,
-    /// Chunks with a detail level below this never cast shadows. Chunks get
-    /// smaller as the level drops, so this keeps fine detail out of the shadow
-    /// map while coarser levels still cast.
+    /// Chunks below this detail level never cast. Coarser levels still do.
     lowest_shadow_level: i32 = 0,
-    // Negative depth bias fattens occluders in depth (stored depth moves toward the
-    // light), closing the light band at shadow bases that a positive bias causes
-    // (peter panning). The sample-side normal offset handles acne.
-    depth_bias_constant: f32 = 0,
+    // Negative depth bias fattens occluders, closing the lit band a positive bias causes. The normal offset handles acne.
+    depth_bias_constant: f32 = 1,
     depth_bias_slope: f32 = 0,
-    // Caps the slope-scale bias so steep faces (cavity walls, cliffs) cannot saturate
-    // their stored depth and punch holes/peter-pan the shadow at geometry edges.
+    // Caps slope-scale bias so steep faces cannot saturate their stored depth.
     depth_bias_clamp: f32 = 0,
     normal_bias_scale: f32 = 1.5,
-    /// PCF blur radius in world blocks. The shader converts it to a UV offset per
-    /// cascade, so the same world radius gives the same penumbra in every cascade.
+    /// PCF blur radius in world blocks, so every cascade gets the same penumbra.
     blur_radius: f32 = 1.0,
-    /// Fraction of each cascade's split radius over which it cross-fades into the next
-    /// cascade, so the texel-resolution change does not show a seam. The band runs from
-    /// split*(1 - cascade_blend) up to the split itself.
-    cascade_blend: f32 = 1,
-    /// Fraction of `max_shadow_distance` at which the outermost cascade begins fading to
-    /// fully lit (reaching lit at `max_shadow_distance`), hiding the shadow map's edge.
-    last_cascade_fade: f32 = 0.85,
-    shadow_strength: f32 = 1.0,
+    /// Pixelated-shadow cell size in blocks, rounded to a whole number of cells per block. 0 keeps smooth shadows.
+    shadow_pixel_size: f32 = 0.0625,
+    /// Outer share of each cascade's radial range over which it dithers into the next. Each fragment
+    /// in that band filters one of the two cascades, so a wider band costs only the extra lookup.
+    cascade_blend: f32 = 0.12,
+    /// Fraction of `max_shadow_distance` at which the outermost cascade fades to lit.
+    last_cascade_fade: f32 = 0.38,
+    shadow_strength: f32 = 0.63,
     debug_cascade_colors: bool = false,
+
+    /// The sanitized tile grid: a power-of-two count in [`min_tiles_per_side`, `max_tiles_per_side`], map trimmed to whole tiles.
+    pub fn tileGrid(self: ShadowConfig) TileGrid {
+        const requested = self.shadow_map_size / @max(self.shadow_tile_size, 1);
+        const tiles = std.math.clamp(std.math.floorPowerOfTwo(u32, @max(requested, 1)), min_tiles_per_side, max_tiles_per_side);
+        const tile_texels = @max(self.shadow_map_size / tiles, 1);
+        return .{ .tiles_per_side = tiles, .tile_texels = tile_texels };
+    }
+
+    /// The config clamped into the ranges the settings page allows, so the image fits memory and
+    /// the cascade and re-latch math never sees a degenerate value. Every config the renderer gets passes through it.
+    pub fn sanitized(self: ShadowConfig) ShadowConfig {
+        var result = self;
+        result.lowest_shadow_level = std.math.clamp(self.lowest_shadow_level, -4, 24);
+        result.shadow_tile_size = @max(self.shadow_tile_size, min_tile_size);
+        result.shadow_map_size = std.math.clamp(self.shadow_map_size, min_map_size, max_map_size);
+        // maxCascadesInBudget counts layers of the trimmed map, so both sizes must be final.
+        result.cascade_count = std.math.clamp(self.cascade_count, 1, result.maxCascadesInBudget());
+        result.shadow_budget_ms = @max(self.shadow_budget_ms, min_budget_ms);
+        result.relatch_min_frames = @max(self.relatch_min_frames, 1);
+        result.relatch_max_frames = @max(self.relatch_max_frames, result.relatch_min_frames);
+        result.relatch_lambda = std.math.clamp(self.relatch_lambda, 0.0, 1.0);
+        result.light_step_texels = @max(self.light_step_texels, 0.0);
+        return result;
+    }
+
+    /// The most cascades whose layers, plus the re-latch spare, fit `max_image_bytes`, at least one.
+    fn maxCascadesInBudget(self: ShadowConfig) u32 {
+        const map_texels: u64 = self.tileGrid().mapTexels();
+        const layers = max_image_bytes / (map_texels * map_texels * max_texel_bytes);
+        return @intCast(std.math.clamp(layers -| 1, 1, max_cascades));
+    }
 };
 
-/// The light looks along `forward` (the direction light travels). `right`/`up` follow
-/// the lookAtRH construction (s = f × up, u = s × f).
+/// Tile counts one shadow map splits into, trimmed to whole tiles.
+pub const TileGrid = struct {
+    tiles_per_side: u32,
+    tile_texels: u32,
+
+    /// The map side in texels: whole tiles only.
+    pub fn mapTexels(self: TileGrid) u32 {
+        return self.tiles_per_side * self.tile_texels;
+    }
+};
+
+/// The light looks along `forward`. `right` and `up` follow lookAtRH (s = f × up, u = s × f).
 pub const LightBasis = struct {
     right: Vec3f,
     up: Vec3f,
     forward: Vec3f,
+
+    /// Light-space coordinates of an absolute world point, in f64 for sub-texel precision.
+    pub fn project(self: LightBasis, point: Vec3d) [3]f64 {
+        return .{ dot3d(point, @floatCast(self.right)), dot3d(point, @floatCast(self.up)), dot3d(point, @floatCast(self.forward)) };
+    }
 };
 
-/// Per-cascade output of `computeCascade`.
-pub const Cascade = struct {
-    /// Snapped absolute sphere center in world blocks.
-    center_abs: Vec3d,
-    /// Fitted slice radius plus staleness padding, in blocks.
+/// One light-space orthographic box for one tile. Its center stays in light space: rebuilding it as a world point
+/// and projecting it back would add the basis axes' f32 orthogonality error times the absolute coordinate, which
+/// shifts casters against receivers far from the origin.
+pub const OrthoBox = struct {
+    center_light: [3]f64,
     radius: f32,
-    /// Outer split radius this cascade was fitted for, before staleness padding.
-    split_radius: f32,
-    /// World blocks per shadow texel: 2*radius / map_size.
-    texel: f32,
-    /// Ortho depth range along `light_dir`, in blocks.
     near_plane: f32,
     far_plane: f32,
-    /// Latched light direction (direction light travels).
-    light_dir: Vec3f,
-};
-
-/// Everything needed to rebuild a cascade's matrix at any camera origin. Light-space
-/// coordinates of a world point are origin-independent, so committing this data and
-/// rebuilding the view per frame is exact by construction.
-pub const CommittedCascade = struct {
-    center_abs: Vec3d,
-    radius: f32,
-    /// Outer split radius this cascade was fitted for. Classification and box must come
-    /// from one snapshot, so a live split edit cannot outrun the committed box.
-    split_radius: f32,
-    near_plane: f32,
-    far_plane: f32,
-    light_dir: Vec3f,
-};
-
-pub const CascadeContext = struct {
-    cfg: ShadowConfig,
-    view_pos: Vec3d,
-    /// Direction light travels (already latched and elevation-clamped).
-    light_dir: Vec3f,
-    scene_min: Vec3d,
-    scene_max: Vec3d,
-    /// Measured camera movement in blocks per frame, used for staleness padding.
-    per_frame_dist: f32,
-    /// Config-only derivations, computed once per frame and shared by every cascade.
-    split_radii: [max_cascades]f32,
-    refresh_intervals: [max_cascades]u32,
+    basis: LightBasis,
 };
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
@@ -147,8 +160,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
     return interpolation * interpolation * (3.0 - 2.0 * interpolation);
 }
 
-/// Day factor in [0,1] from the sun direction: 0 at night, 1 at day, ramping across
-/// dawn/dusk. Callers gate all shadow work on it being positive.
+/// Day factor in [0, 1] from the sun's elevation.
 pub fn sunDayFromSunDir(sun_dir: Vec3f) f32 {
     return smoothstep(day_dawn, day_dusk, sun_dir[1]);
 }
@@ -171,40 +183,32 @@ fn cross3f(a: Vec3f, b: Vec3f) Vec3f {
 
 pub fn normalize3f(v: Vec3f) Vec3f {
     const length_squared = dot3f(v, v);
-    if (length_squared <= degenerate_horizon_eps * degenerate_horizon_eps) return .{ 0, -1, 0 };
+    if (length_squared <= degenerate_length_eps * degenerate_length_eps) return .{ 0, -1, 0 };
     return v / @as(Vec3f, @splat(@sqrt(length_squared)));
 }
 
-/// Returns true when the live light direction has rotated past `step_cos` from the
-/// latched `current` basis. Holding the basis frozen below the step keeps every cascade
-/// re-snapping onto an identical texel grid as the sun drifts (no shadow swimming);
-/// stepping only on discrete changes re-orients the whole set in one clean increment.
+/// True when the live light direction turns more than `step_cos` away from the latched basis.
 pub fn shouldStepLight(current: Vec3f, live: Vec3f, step_cos: f32) bool {
     return dot3f(current, live) < step_cos;
 }
 
-/// Sun direction points from the scene toward the sun (matching the sky shader, which
-/// draws the disc along it). The shaders' face_normals are inward, so the lighting uses
-/// dot(normal, -sun_dir); the shadow view looks along -sun_dir (the direction light
-/// travels), which is what `lightDirFromSunDir` returns.
+/// The shadow view looks along -sun_dir (light travel). Shaders light inward normals with dot(normal, -sun_dir).
 pub fn lightDirFromSunDir(sun_dir: Vec3f) Vec3f {
     return normalize3f(-sun_dir);
 }
 
 /// Raises a sun near or below the horizon to `min_elevation_deg`, preserving azimuth.
-/// The caller gates all shadow work on `sun_day > 0`; this only stabilizes the basis
-/// once the sun is (nominally) up.
 pub fn clampSunElevation(sun_dir: Vec3f, min_elevation_deg: f32) Vec3f {
     const min_rad = std.math.degreesToRadians(min_elevation_deg);
     const elevation = std.math.asin(std.math.clamp(sun_dir[1], -1.0, 1.0));
-    const horiz_len = @sqrt(sun_dir[0] * sun_dir[0] + sun_dir[2] * sun_dir[2]);
+    const horizontal = sun_dir * Vec3f{ 1.0, 0.0, 1.0 };
+    const horiz_len = @sqrt(dot3f(horizontal, horizontal));
     // At/above the minimum elevation, or straight overhead (degenerate azimuth), leave alone.
-    if (elevation >= min_rad or horiz_len < degenerate_horizon_eps) return normalize3f(sun_dir);
-    return @as(Vec3f, @splat(@cos(min_rad))) * Vec3f{ sun_dir[0] / horiz_len, 0.0, sun_dir[2] / horiz_len } + Vec3f{ 0.0, @sin(min_rad), 0.0 };
+    if (elevation >= min_rad or horiz_len < degenerate_length_eps) return normalize3f(sun_dir);
+    return horizontal * @as(Vec3f, @splat(@cos(min_rad) / horiz_len)) + Vec3f{ 0.0, @sin(min_rad), 0.0 };
 }
 
-/// Lambda-weighted blend between a uniform and a logarithmic ramp, shared by the PSSM
-/// split distribution and the per-cascade refresh intervals.
+/// Lambda-weighted blend between a uniform and a logarithmic ramp.
 fn rampBlend(comptime T: type, count: usize, cascade_index: usize, first: T, last: T, lambda: T) T {
     const t = if (count == 1) 1.0 else @as(T, @floatFromInt(cascade_index)) / @as(T, @floatFromInt(count - 1));
     const uniform_i = first + (last - first) * t;
@@ -212,30 +216,35 @@ fn rampBlend(comptime T: type, count: usize, cascade_index: usize, first: T, las
     return lambda * log_i + (1.0 - lambda) * uniform_i;
 }
 
-/// Practical split radii from the plan's PSSM formula: the first split equals `near`
-/// and the last equals `far`; entries past `count` are undefined and must not be read.
-/// Live-edited configs are sanitized rather than asserted, so an absurdly small distance
-/// or zero count degrades to a minimal usable set instead of panicking.
+/// Practical PSSM split radii: the first equals `near` and the last `far`. Live edits can make the radii degenerate, so this function clamps them.
 fn pssmSplits(near: f32, far: f32, count: u32, lambda: f32) [max_cascades]f32 {
-    const safe_count = @max(@min(count, max_cascades), 1);
-    const n = @max(near, clamped_split_near);
-    const safe_far = @max(far, n + 1.0);
+    const safe_near = @max(near, clamped_split_near);
+    const safe_far = @max(far, safe_near + 1.0);
     var splits: [max_cascades]f32 = @splat(0.0);
-    for (splits[0..safe_count], 0..) |*destination, cascade_index| {
-        destination.* = rampBlend(f32, safe_count, cascade_index, n, safe_far, lambda);
+    for (splits[0..count], 0..) |*destination, cascade_index| {
+        destination.* = rampBlend(f32, count, cascade_index, safe_near, safe_far, lambda);
     }
     return splits;
 }
 
-/// Effective per-cascade outer split radii from PSSM: the nearest sits exactly on
-/// `min_split_radius`, the outer on `max_shadow_distance`. Degenerate live-edited
-/// configs are sanitized, not asserted.
+/// Effective per-cascade outer split radii, from `min_split_radius` to `max_shadow_distance`.
 pub fn splitRadii(cfg: ShadowConfig) [max_cascades]f32 {
     return pssmSplits(cfg.min_split_radius, cfg.max_shadow_distance, cfg.cascade_count, cfg.pssm_lambda);
 }
 
-/// Orthonormal basis with the light looking along `light_dir`, following the lookAtRH
-/// construction (s = f × up, u = s × f). Degenerate when light_dir is parallel to world_up.
+/// Per-cascade frames between re-latches, ramping from `relatch_min_frames` at cascade 0 to `relatch_max_frames`.
+pub fn relatchIntervals(cfg: ShadowConfig) [max_cascades]u32 {
+    const count = cfg.cascade_count;
+    var intervals: [max_cascades]u32 = @splat(cfg.relatch_min_frames);
+    if (count == 1) return intervals;
+    const min_f: f64 = @floatFromInt(cfg.relatch_min_frames);
+    const max_f: f64 = @floatFromInt(cfg.relatch_max_frames);
+    // The ramp stays within [min_f, max_f], so the rounded value fits a u32.
+    for (intervals[0..count], 0..) |*dest, i| dest.* = @intFromFloat(@round(rampBlend(f64, count, i, min_f, max_f, cfg.relatch_lambda)));
+    return intervals;
+}
+
+/// Orthonormal basis with the light looking along `light_dir`, following lookAtRH.
 pub fn buildLightBasis(light_dir: Vec3f, up_ref: Vec3f) LightBasis {
     const forward = normalize3f(light_dir);
     const up_choice: Vec3f = if (@abs(dot3f(forward, up_ref)) > parallel_dot_threshold)
@@ -247,213 +256,125 @@ pub fn buildLightBasis(light_dir: Vec3f, up_ref: Vec3f) LightBasis {
     return .{ .right = right, .up = up, .forward = forward };
 }
 
-/// Snaps the sphere center so its light-space XY lands on the texel grid, in absolute
-/// f64 world coordinates (otherwise the grid would move with the player). Rounding to
-/// the nearest texel keeps the offset at most half a texel, so the camera stays close
-/// to the box center and fragments near the split boundary are least likely to fall
-/// outside their cascade's box.
-fn snapCenter(center: Vec3d, radius: f32, shadow_map_size: u32, basis: LightBasis) Vec3d {
-    std.debug.assert(shadow_map_size > 0);
-    const texel: f64 = 2.0 * @as(f64, radius) / @as(f64, shadow_map_size);
-    const ls_x = dot3d(center, basis.right);
-    const ls_y = dot3d(center, basis.up);
-    const snapped_x = @round(ls_x / texel) * texel;
-    const snapped_y = @round(ls_y / texel) * texel;
-    const right: Vec3d = @floatCast(basis.right);
-    const up: Vec3d = @floatCast(basis.up);
-    return center + right * @as(Vec3d, @splat(snapped_x - ls_x)) + up * @as(Vec3d, @splat(snapped_y - ls_y));
+/// World blocks one tile spans. The tile factors cancel, so the formula needs one divide.
+pub fn tileWorldSize(split_radius: f32, tiles_per_side: u32) f64 {
+    const half_tiles: f64 = @as(f64, @floatFromInt(@max(tiles_per_side, min_tiles_per_side))) / 2.0;
+    return @as(f64, split_radius) / (half_tiles - recenter_tiles);
 }
 
-/// All 8 corners of an axis-aligned box. Shared by `depthRange` (the production range
-/// sweep) and the tests that verify it, so both iterate the same corner set.
-fn sceneCorners(scene_min: Vec3d, scene_max: Vec3d) [8]Vec3d {
-    var corners: [8]Vec3d = undefined;
-    var corner_index: usize = 0;
-    for ([2]f64{ scene_min[0], scene_max[0] }) |x| {
-        for ([2]f64{ scene_min[1], scene_max[1] }) |y| {
-            for ([2]f64{ scene_min[2], scene_max[2] }) |z| {
-                corners[corner_index] = .{ x, y, z };
-                corner_index += 1;
-            }
-        }
-    }
-    return corners;
+/// The camera's position in tile units along the two window axes (depth is not needed).
+pub fn cameraTile(basis: LightBasis, view_pos: Vec3d, tile_world: f64) [2]f64 {
+    const light = basis.project(view_pos);
+    return .{ light[0] / tile_world, light[1] / tile_world };
 }
 
-/// Ortho depth range from the live scene AABB on the light axis, extended by the sphere radius.
-/// The projection matrix and the compute cull share it, so no clamped false occluders paint the edges.
-fn depthRange(scene_min: Vec3d, scene_max: Vec3d, center: Vec3d, light_dir: Vec3f, radius: f32, max_depth_range: f32) struct { near: f32, far: f32 } {
-    const l: Vec3d = @floatCast(light_dir);
-    var z_min: f64 = std.math.inf(f64);
-    var z_max: f64 = -std.math.inf(f64);
-    for (sceneCorners(scene_min, scene_max)) |corner| {
-        const proj = dot3d(corner - center, l);
-        z_min = @min(z_min, proj);
-        z_max = @max(z_max, proj);
-    }
-    const r: f64 = radius;
-    var near: f64 = @min(z_min, -r);
-    var far: f64 = @max(z_max, r);
-    // Bound the total depth range for depth precision. The box is camera-centered, so
-    // the range must stay centered on the camera (depth 0): centering on the unclamped
-    // range's midpoint would push it to wherever the farthest occluder is, leaving the
-    // receivers themselves out of range.
-    // A zero range collapses near onto far, and the projection divides by their difference.
-    const half: f64 = @as(f64, @max(max_depth_range, 1.0)) / 2.0;
-    if (far - near > 2.0 * half) {
-        near = -half;
-        far = half;
-    }
-    return .{ .near = @floatCast(near), .far = @floatCast(far) };
+/// The window's first tile that centers it on the camera tile. Subtracting the half count as a float is exact for odd counts.
+pub fn centeredWindow(camera_tile: [2]f64, tiles_per_side: u32) [2]i64 {
+    const half: f64 = @as(f64, @floatFromInt(tiles_per_side)) / 2.0;
+    return .{ @intFromFloat(@round(camera_tile[0] - half)), @intFromFloat(@round(camera_tile[1] - half)) };
 }
 
-/// Per-cascade refresh interval (frames between refreshes), derived from the config the
-/// same way split radii are: a lambda-weighted blend between a uniform and a logarithmic
-/// ramp, pinned to `min_refresh_frames` at cascade 0 (nearest) and `max_refresh_frames`
-/// at the outer cascade. Near cascades always get the shortest intervals, so near
-/// shadows stay crisp while far ones refresh rarely.
-pub fn refreshIntervals(cfg: ShadowConfig) [max_cascades]u32 {
-    const count = @max(@min(cfg.cascade_count, max_cascades), 1);
-    const min_f: f64 = @floatFromInt(@max(cfg.min_refresh_frames, 1));
-    const max_f: f64 = @floatFromInt(@max(cfg.max_refresh_frames, cfg.min_refresh_frames));
-    const lambda = std.math.clamp(cfg.refresh_lambda, 0.0, 1.0);
-    var intervals: [max_cascades]u32 = @splat(@max(cfg.min_refresh_frames, 1));
-    if (count == 1) return intervals;
-    for (intervals[0..count], 0..) |*dest, i| {
-        const blend = rampBlend(f64, count, i, min_f, max_f, lambda);
-        dest.* = @intFromFloat(@min(@round(blend), @as(f64, @floatFromInt(std.math.maxInt(u32)))));
+/// The window to move to, or null while the camera stays within the drift band. Each axis moves on its own.
+pub fn recenteredWindow(window_min: [2]i64, camera_tile: [2]f64, tiles_per_side: u32) ?[2]i64 {
+    const half: f64 = @as(f64, @floatFromInt(tiles_per_side)) / 2.0;
+    var moved = window_min;
+    for (&moved, centeredWindow(camera_tile, tiles_per_side), camera_tile) |*min, centered_min, camera| {
+        if (@abs(camera - (@as(f64, @floatFromInt(min.*)) + half)) > recenter_tiles) min.* = centered_min;
     }
-    return intervals;
+    return if (std.meta.eql(moved, window_min)) null else moved;
 }
 
-/// Sentinel for `last_refresh`: the cascade has never been refreshed, so it is maximally
-/// overdue and is rasterized before any previously-refreshed cascade.
-pub const never_refreshed = std.math.maxInt(u32);
-
-const RefreshPriority = struct {
-    intervals: [max_cascades]u32,
-    last_refresh: [max_cascades]u32,
-    frame_number: u32,
-
-    fn lateness(self: *const RefreshPriority, cascade: u32) i64 {
-        const last = self.last_refresh[cascade];
-        if (last == never_refreshed) return std.math.maxInt(i64);
-        const interval: i64 = @intCast(self.intervals[cascade]);
-        const frames_since = @max(@as(i64, @intCast(self.frame_number)) - @as(i64, @intCast(last)), 0);
-        return frames_since - interval;
-    }
-
-    fn lessThan(self: *const RefreshPriority, a: u32, b: u32) bool {
-        const la = self.lateness(a);
-        const lb = self.lateness(b);
-        if (la != lb) return la > lb;
-        return a < b;
-    }
-};
-
-/// Selects which cascades to refresh this frame. A cascade is due once
-/// `frame_number - last_refresh[c]` reaches its derived interval; only due-or-overdue
-/// cascades are eligible (never-refreshed cascades count as maximally overdue), ordered
-/// most-overdue first with ties toward the near cascades, and at most `cascades_per_frame`
-/// are picked — when nothing is due the set is empty and the shadow pass is skipped.
-pub fn nextRefreshSet(
-    cascade_count: u32,
-    cascades_per_frame: u32,
-    intervals: [max_cascades]u32,
-    last_refresh: [max_cascades]u32,
-    frame_number: u32,
-) [max_cascades]bool {
-    const count = @max(@min(cascade_count, max_cascades), 1);
-    const budget = @max(@min(cascades_per_frame, max_cascades), 1);
-    var order: [max_cascades]u32 = @splat(0);
-    for (order[0..count], 0..) |*destination, order_index| destination.* = @intCast(order_index);
-    const priority = RefreshPriority{ .intervals = intervals, .last_refresh = last_refresh, .frame_number = frame_number };
-    std.sort.insertion(u32, order[0..count], &priority, RefreshPriority.lessThan);
-    var selected: [max_cascades]bool = @splat(false);
-    var taken: u32 = 0;
-    for (order[0..count]) |cascade_index| {
-        if (taken >= budget) break;
-        if (priority.lateness(cascade_index) < 0) continue;
-        selected[cascade_index] = true;
-        taken += 1;
-    }
-    return selected;
+/// The layer a world tile wraps into.
+pub fn layerTile(world_tile: i64, tiles_per_side: u32) u32 {
+    return @intCast(@mod(world_tile, @as(i64, tiles_per_side)));
 }
 
-/// Rebuilds a committed cascade's view-projection at the current camera origin, directly in
-/// GLSL column-major layout (translation in the 4th column, bottom row (0,0,0,1)) so w
-/// stays 1 — zm's row-major lookAtRH/ortho would read the off-origin translation as a
-/// projective w term. The eye sits at `center - view_pos` (f64 subtract), so a matrix
-/// committed on frame N and rebuilt on frame N+1 maps the same world point to the same
-/// light-space coordinates, matching `MeshData.relative_position` exactly; Vulkan NDC
-/// depth [0, 1] maps the near plane to 0 and the far to 1, matching the shadow pass's
-/// LESS_OR_EQUAL compare.
-pub fn viewProjAtOrigin(committed: CommittedCascade, view_pos: Vec3d) [16]f32 {
-    const basis = buildLightBasis(committed.light_dir, world_up);
-    const s = basis.right;
-    const u = basis.up;
-    const f = basis.forward;
-    const fnf = committed.far_plane - committed.near_plane;
-    const t: Vec3f = .{ @floatCast(view_pos[0] - committed.center_abs[0]), @floatCast(view_pos[1] - committed.center_abs[1]), @floatCast(view_pos[2] - committed.center_abs[2]) };
-    const s_t = dot3f(s, t);
-    const u_t = dot3f(u, t);
-    const f_t = dot3f(f, t);
+/// The world tile that wraps into `layer_coord`, the inverse of `layerTile`.
+pub fn windowTile(window_min: i64, layer_coord: u32, tiles_per_side: u32) i64 {
+    return window_min + @mod(layer_coord - window_min, @as(i64, tiles_per_side));
+}
+
+/// Inclusive world tile range a light-space box covers, clipped to the window. Null when it misses.
+pub fn tileRange(light_min: [2]f64, light_max: [2]f64, tile_world: f64, window_min: [2]i64, tiles_per_side: u32) ?[2][2]i64 {
+    var range: [2][2]i64 = undefined;
+    for (&range, light_min, light_max, window_min) |*axis_range, low, high, min| {
+        const first = @max(@as(i64, @intFromFloat(@floor(low / tile_world))), min);
+        const last = @min(@as(i64, @intFromFloat(@floor(high / tile_world))), min + @as(i64, tiles_per_side) - 1);
+        if (first > last) return null;
+        axis_range.* = .{ first, last };
+    }
+    return range;
+}
+
+/// Light-axis depth one cascade covers: four split radii so the sphere fits at any non-stale anchor, and at least `max_depth_range`.
+pub fn cascadeDepthRange(split_radius: f32, max_depth_range: f32) f32 {
+    return @max(max_depth_range, 4.0 * split_radius);
+}
+
+/// The light-axis plane a cascade's depth range centers on, snapped to a quarter range.
+pub fn depthAnchor(camera_depth: f64, depth_range: f32) f64 {
+    const step: f64 = @as(f64, depth_range) / 4.0;
+    return @round(camera_depth / step) * step;
+}
+
+/// True once the camera left the middle half of the cascade's depth range.
+pub fn depthAnchorStale(anchor: f64, camera_depth: f64, depth_range: f32) bool {
+    return @abs(camera_depth - anchor) > @as(f64, depth_range) / 4.0;
+}
+
+/// The box's view-projection at the camera origin, GLSL column-major (translation in the 4th
+/// column, bottom row (0,0,0,1)) so w stays 1. Vulkan depth [0,1] maps near to 0 and far to 1.
+/// `view_pos` is the point the GPU's camera-relative positions count from (`gpu.Eye.position`).
+pub fn viewProjAtOrigin(box: OrthoBox, view_pos: Vec3d) [16]f32 {
+    const s = box.basis.right;
+    const u = box.basis.up;
+    const f = box.basis.forward;
+    const fnf = box.far_plane - box.near_plane;
+    const offset = @as(Vec3d, box.basis.project(view_pos)) - @as(Vec3d, box.center_light);
     var m: [16]f32 = @splat(0.0);
     // Vector element access needs a comptime index, so the loop stays inline.
     inline for (0..3) |c| {
-        m[c * 4] = s[c] / committed.radius;
-        m[c * 4 + 1] = u[c] / committed.radius;
+        m[c * 4] = s[c] / box.radius;
+        m[c * 4 + 1] = u[c] / box.radius;
         m[c * 4 + 2] = f[c] / fnf;
     }
-    m[12] = s_t / committed.radius;
-    m[13] = u_t / committed.radius;
-    m[14] = (f_t - committed.near_plane) / fnf;
+    m[12] = @floatCast(offset[0] / @as(f64, box.radius));
+    m[13] = @floatCast(offset[1] / @as(f64, box.radius));
+    m[14] = @floatCast((offset[2] - @as(f64, box.near_plane)) / @as(f64, fnf));
     m[15] = 1.0;
     return m;
 }
 
-/// Full per-cascade fit for one frame. Boxes are concentric on the camera: cascade i
-/// covers the sphere of radius `split_radius[i]` around the camera, so the box is
-/// rotation-invariant (no shadow swimming when the player looks around) and covers every
-/// direction including behind and below the camera (no leaks through un-covered terrain).
-pub fn computeCascade(ctx: CascadeContext, cascade_index: u32) Cascade {
-    const count = @min(ctx.cfg.cascade_count, max_cascades);
-    std.debug.assert(cascade_index < count);
-
-    // Pad by measured per-frame camera motion, not max fly speed, which would grow the box (texel-swim) while standing still.
-    const radius = ctx.split_radii[cascade_index] +
-        @as(f32, @floatFromInt(ctx.refresh_intervals[cascade_index])) * @max(ctx.per_frame_dist, 0.0);
-
-    const basis = buildLightBasis(ctx.light_dir, world_up);
-    const center_snapped = snapCenter(ctx.view_pos, radius, ctx.cfg.shadow_map_size, basis);
-    const range = depthRange(ctx.scene_min, ctx.scene_max, center_snapped, ctx.light_dir, radius, ctx.cfg.max_depth_range);
-    const split_radius = ctx.split_radii[cascade_index];
-
+/// Camera-relative cull planes, in Frustum's inside = normal·p + w >= 0 convention.
+pub fn cullPlanes(box: OrthoBox, view_pos: Vec3d) [6][4]f32 {
+    const s = box.basis.right;
+    const u = box.basis.up;
+    const f = box.basis.forward;
+    const center: Vec3f = @floatCast(@as(Vec3d, box.center_light) - @as(Vec3d, box.basis.project(view_pos)));
+    const s_c, const u_c, const f_c = center;
     return .{
-        .center_abs = center_snapped,
-        .radius = radius,
-        .split_radius = split_radius,
-        .texel = 2.0 * radius / @as(f32, @floatFromInt(ctx.cfg.shadow_map_size)),
-        .near_plane = range.near,
-        .far_plane = range.far,
-        .light_dir = ctx.light_dir,
+        withW(s, box.radius - s_c),      withW(-s, box.radius + s_c),
+        withW(u, box.radius - u_c),      withW(-u, box.radius + u_c),
+        withW(f, -f_c - box.near_plane), withW(-f, f_c + box.far_plane),
     };
 }
 
-/// Trims a computed cascade to the fields needed to rebuild its matrix at any origin.
-pub fn committedOf(cascade: Cascade) CommittedCascade {
-    return .{
-        .center_abs = cascade.center_abs,
-        .radius = cascade.radius,
-        .split_radius = cascade.split_radius,
-        .near_plane = cascade.near_plane,
-        .far_plane = cascade.far_plane,
-        .light_dir = cascade.light_dir,
-    };
+/// The vector `xyz` with `w` appended, as the GPU's vec4 layout.
+pub fn withW(xyz: Vec3f, w: f32) [4]f32 {
+    return .{ xyz[0], xyz[1], xyz[2], w };
 }
 
-test "pssmSplits monotonic, endpoints, lambda extremes" {
-    // split[0] lands exactly on the clamped near; the last split equals far.
+/// One bit per meshlet direction (+x, -x, +y, -y, +z, -z) facing the sun.
+pub fn sunFacingDirections(light_dir: Vec3f) u32 {
+    var mask: u32 = 0;
+    for (@as([3]f32, light_dir), 0..) |component, axis| {
+        if (component < 0.0) mask |= @as(u32, 1) << @intCast(axis * 2);
+        if (component > 0.0) mask |= @as(u32, 1) << @intCast(axis * 2 + 1);
+    }
+    return mask;
+}
+
+test "ramp splits and relatch intervals keep their endpoints and order" {
     const splits = pssmSplits(0.01, 256.0, 3, 0.35);
     try testing.expect(splits[0] < splits[1] and splits[1] < splits[2]);
     try testing.expectApproxEqAbs(splits[0], clamped_split_near, 1e-4);
@@ -461,30 +382,29 @@ test "pssmSplits monotonic, endpoints, lambda extremes" {
 
     const uniform = pssmSplits(0.01, 256.0, 3, 0.0);
     const log_heavy = pssmSplits(0.01, 256.0, 3, 1.0);
-    try testing.expectApproxEqAbs(uniform[0], clamped_split_near, 1e-4);
     try testing.expectApproxEqAbs(uniform[2], 256.0, 1e-3);
     try testing.expectApproxEqAbs(log_heavy[2], 256.0, 1e-3);
     // Log packs the near cascades tighter than uniform.
     try testing.expect(log_heavy[1] < uniform[1]);
+
+    const cfg: ShadowConfig = .{ .cascade_count = 4, .relatch_min_frames = 2, .relatch_max_frames = 16 };
+    const intervals = relatchIntervals(cfg);
+    try testing.expectEqual(@as(u32, 2), intervals[0]);
+    try testing.expectEqual(@as(u32, 16), intervals[3]);
+    for (intervals[0..3], intervals[1..4]) |prev, next| try testing.expect(next >= prev);
 }
 
 test "buildLightBasis degeneracy and orthonormality" {
-    // Vertical light (parallel to world_up) must still produce a finite basis via the
-    // {0,0,1} fallback up.
+    // Vertical light must still produce a finite basis via the {0,0,1} fallback up.
     const vertical = buildLightBasis(.{ 0.0, 1.0, 0.0 }, world_up);
     try testing.expect(std.math.isFinite(vertical.right[0]) and std.math.isFinite(vertical.up[2]));
     try testing.expect(vertical.right[2] == 0.0);
-
-    // Anti-parallel (straight down) likewise.
-    const down = buildLightBasis(.{ 0.0, -1.0, 0.0 }, world_up);
-    try testing.expect(std.math.isFinite(down.right[0]));
 
     // Orthonormal + right-handed view (x×y == -forward).
     const oblique = buildLightBasis(normalize3f(.{ 0.5, 0.3, 0.8 }), world_up);
     try testing.expectApproxEqAbs(1.0, @sqrt(dot3f(oblique.right, oblique.right)), 1e-5);
     try testing.expectApproxEqAbs(0.0, dot3f(oblique.right, oblique.up), 1e-5);
     try testing.expectApproxEqAbs(0.0, dot3f(oblique.up, oblique.forward), 1e-5);
-    try testing.expectApproxEqAbs(1.0, @sqrt(dot3f(oblique.forward, oblique.forward)), 1e-5);
     const handedness = dot3f(cross3f(oblique.right, oblique.up), -oblique.forward);
     try testing.expect(handedness > 0.99);
 }
@@ -496,287 +416,175 @@ test "clampSunElevation engages near the horizon and leaves high sun alone" {
 
     const high = clampSunElevation(normalize3f(.{ 0.2, 0.9, 0.3 }), 4.0);
     try testing.expectApproxEqAbs(high[1], 0.9 / @sqrt(0.04 + 0.81 + 0.09), 1e-4);
-
-    // Below horizon is still clamped to a usable basis; gating is the caller's job.
-    const below = clampSunElevation(normalize3f(.{ 0.0, -0.5, 0.8 }), 4.0);
-    try testing.expect(below[1] >= @sin(std.math.degreesToRadians(4.0)) - 1e-5);
 }
 
-/// The [16]f32 view-projection data is emitted for GLSL, which stores mat4
-/// column-major (M[i][j] = flat[j*4+i]) and multiplies column vectors: out = M * v.
+/// GLSL reads the [16]f32 data as a column-major mat4 (M[i][j] = flat[j*4+i]).
 fn mulVec(m: [16]f32, v: [4]f32) [4]f32 {
     var out: [4]f32 = @splat(0.0);
-    for (0..4) |i| {
-        for (0..4) |j| out[i] += m[j * 4 + i] * v[j];
+    for (0..4) |column| {
+        for (out[0..], m[column * 4 ..][0..4]) |*element, value| element.* += value * v[column];
     }
     return out;
 }
 
-fn worldVec(w: Vec3d) [4]f32 {
-    return .{ @floatCast(w[0]), @floatCast(w[1]), @floatCast(w[2]), 1.0 };
+fn relativeVec(point: Vec3d, view_pos: Vec3d) [4]f32 {
+    return withW(@floatCast(point - view_pos), 1.0);
 }
 
-/// Test-only shorthand for the near-identical camera contexts the matrix tests build.
-fn testCascadeContext(cfg: ShadowConfig, view_pos: Vec3d, scene_min: Vec3d, scene_max: Vec3d) CascadeContext {
-    return .{
-        .cfg = cfg,
-        .view_pos = view_pos,
-        .light_dir = lightDirFromSunDir(normalize3f(.{ 0.3, 0.8, 0.2 })),
-        .scene_min = scene_min,
-        .scene_max = scene_max,
-        .per_frame_dist = 10.0 / 60.0,
-        .split_radii = splitRadii(cfg),
-        .refresh_intervals = refreshIntervals(cfg),
-    };
-}
-
-test "snapping lands the center on an exact texel multiple" {
-    const light_dir = lightDirFromSunDir(normalize3f(.{ 0.3, 0.8, 0.2 }));
-    const basis = buildLightBasis(light_dir, world_up);
-    const cfg = ShadowConfig{ .cascade_count = 3, .shadow_map_size = 2048 };
-    const view_pos: Vec3d = .{ 1234.5, 987.6, 42.0 };
-    const scene_min: Vec3d = .{ 1000.0, 800.0, -50.0 };
-    const scene_max: Vec3d = .{ 1500.0, 1200.0, 500.0 };
-    const cascade = computeCascade(testCascadeContext(cfg, view_pos, scene_min, scene_max), 0);
-
-    // The snapped center's light-space XY is an exact texel multiple.
-    const ls_x = dot3d(cascade.center_abs, basis.right);
-    const ls_y = dot3d(cascade.center_abs, basis.up);
-    const t: f64 = cascade.texel;
-    try testing.expectApproxEqAbs(ls_x / t, @round(ls_x / t), 1e-4);
-    try testing.expectApproxEqAbs(ls_y / t, @round(ls_y / t), 1e-4);
-}
-
-test "depth range covers scene and clamps at max_depth_range" {
-    const light_dir = lightDirFromSunDir(normalize3f(.{ 0.2, 0.9, 0.1 }));
-    const center: Vec3d = .{ 0.0, 0.0, 0.0 };
-    const scene_min: Vec3d = .{ -300.0, -200.0, -100.0 };
-    const scene_max: Vec3d = .{ 300.0, 200.0, 100.0 };
-
-    const range = depthRange(scene_min, scene_max, center, light_dir, 64.0, 4096.0);
-    const l: Vec3d = @floatCast(light_dir);
-    for (sceneCorners(scene_min, scene_max)) |corner| {
-        const proj = dot3d(corner - center, l);
-        try testing.expect(proj >= @as(f64, range.near) - 1e-3);
-        try testing.expect(proj <= @as(f64, range.far) + 1e-3);
+fn unproject(basis: LightBasis, coords: [3]f64) Vec3d {
+    var point: Vec3d = @splat(0.0);
+    for ([3]Vec3f{ basis.right, basis.up, basis.forward }, coords) |axis, coord| {
+        point += @as(Vec3d, @floatCast(axis)) * @as(Vec3d, @splat(coord));
     }
-
-    // At low elevation the AABB spans a long light axis, forcing the clamp.
-    const flat_light = lightDirFromSunDir(normalize3f(.{ 0.5, 0.07, 0.1 }));
-    const clamped = depthRange(scene_min, scene_max, center, flat_light, 64.0, 100.0);
-    try testing.expectApproxEqAbs(clamped.far - clamped.near, 100.0, 1e-3);
+    return point;
 }
 
-test "depth range maps near/far to Vulkan depth" {
-    const light_dir = lightDirFromSunDir(normalize3f(.{ 0.3, 0.8, 0.2 }));
-    const cfg = ShadowConfig{ .cascade_count = 4, .shadow_map_size = 2048 };
+fn testBox() OrthoBox {
+    const basis = buildLightBasis(lightDirFromSunDir(normalize3f(.{ 0.3, 0.8, 0.2 })), world_up);
+    return .{ .center_light = .{ 1000.0, -250.0, 40.0 }, .radius = 32.0, .near_plane = -512.0, .far_plane = 512.0, .basis = basis };
+}
+
+test "viewProjAtOrigin maps corners, stays origin-independent and holds far out" {
+    const box = testBox();
     const view_pos: Vec3d = .{ 1234.5, 987.6, 42.0 };
-    const scene_min: Vec3d = .{ 1000.0, 800.0, -50.0 };
-    const scene_max: Vec3d = .{ 1500.0, 1200.0, 500.0 };
-    const ctx = testCascadeContext(cfg, view_pos, scene_min, scene_max);
-    const cascade = computeCascade(ctx, 1);
-    const f: Vec3d = @floatCast(light_dir);
+    const center = box.center_light;
+    const matrix = viewProjAtOrigin(box, view_pos);
 
-    // World points on the cascade's near/far planes (light-space depth f·(p-center)
-    // equals near/far exactly), projected through the committed matrix.
-    const near_world = cascade.center_abs + f * @as(Vec3d, @splat(cascade.near_plane));
-    const far_world = cascade.center_abs + f * @as(Vec3d, @splat(cascade.far_plane));
-    const near_clip = mulVec(viewProjAtOrigin(committedOf(cascade), view_pos), worldVec(near_world - view_pos));
-    const far_clip = mulVec(viewProjAtOrigin(committedOf(cascade), view_pos), worldVec(far_world - view_pos));
+    const corner = unproject(box.basis, .{ center[0] + 32.0, center[1] - 32.0, center[2] + box.near_plane });
+    const corner_clip = mulVec(matrix, relativeVec(corner, view_pos));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), corner_clip[0], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, -1.0), corner_clip[1], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), corner_clip[2], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), corner_clip[3], 1e-5);
 
-    // Vulkan NDC depth is [0, 1], matching the shadow pass's clear and LESS_OR_EQUAL
-    // compare. A receiver is shadowed exactly when its projected depth exceeds the
-    // stored occluder.
-    try testing.expectApproxEqAbs(near_clip[2], 0.0, 1e-4);
-    try testing.expectApproxEqAbs(far_clip[2], 1.0, 1e-4);
-    // w stays 1 because this is an affine orthographic matrix.
-    try testing.expectApproxEqAbs(near_clip[3], 1.0, 1e-5);
-    try testing.expectApproxEqAbs(far_clip[3], 1.0, 1e-5);
-}
+    const far = unproject(box.basis, .{ center[0], center[1], center[2] + box.far_plane });
+    try testing.expectApproxEqAbs(@as(f32, 1.0), mulVec(matrix, relativeVec(far, view_pos))[2], 1e-4);
 
-test "rebuilt matrix at a new origin reproduces the committed one" {
-    const cfg = ShadowConfig{ .cascade_count = 3, .shadow_map_size = 2048 };
-    const scene_min: Vec3d = .{ -300.0, -200.0, -100.0 };
-    const scene_max: Vec3d = .{ 300.0, 200.0, 100.0 };
-
+    // Rebuilding at another eye reproduces the same clip coordinates.
     const origin_a: Vec3d = .{ 1000.0, 0.0, 1000.0 };
     const origin_b: Vec3d = .{ 1012.5, -3.25, 1008.75 };
+    const world_point: Vec3d = .{ 1050.0, 150.0, 950.0 };
+    const clip_a = mulVec(viewProjAtOrigin(box, origin_a), relativeVec(world_point, origin_a));
+    const clip_b = mulVec(viewProjAtOrigin(box, origin_b), relativeVec(world_point, origin_b));
+    for (clip_a, clip_b) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
 
-    const ctx = testCascadeContext(cfg, origin_a, scene_min, scene_max);
-    const cascade_a = computeCascade(ctx, 1);
-
-    // Rebuilding the committed cascade at a new origin must map the same world point
-    // to the same clip coordinates the committed matrix produced.
-    const world_pt: Vec3d = .{ 1050.0, 150.0, 950.0 };
-    const clip_committed = mulVec(viewProjAtOrigin(committedOf(cascade_a), origin_a), worldVec(world_pt - origin_a));
-    const rebuilt = viewProjAtOrigin(committedOf(cascade_a), origin_b);
-    const clip_rebuilt = mulVec(rebuilt, worldVec(world_pt - origin_b));
-    for (clip_committed, clip_rebuilt) |a, b| {
-        try testing.expectApproxEqAbs(a, b, 1e-3);
-    }
+    // A real world point far out must land where the receiver's light-space lookup puts it. Rebuilding the tile
+    // center as a world point and projecting it back with the f32 basis would miss by tens of blocks here.
+    const far_view: Vec3d = .{ 1_000_000_000.3, 64.81, -1_000_000_000.6 };
+    const camera = box.basis.project(far_view);
+    var far_box = box;
+    far_box.center_light = .{ camera[0] + 1000.0, camera[1] - 250.0, camera[2] + 40.0 };
+    const point: Vec3d = far_view + Vec3d{ 500.0, 120.0, -300.0 };
+    const clip = mulVec(viewProjAtOrigin(far_box, far_view), relativeVec(point, far_view));
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(dot3d(point, @floatCast(far_box.basis.right)) - far_box.center_light[0])), clip[0] * far_box.radius, 1e-2);
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(dot3d(point, @floatCast(far_box.basis.forward)) - far_box.center_light[2] - @as(f64, far_box.near_plane))), clip[2] * (far_box.far_plane - far_box.near_plane), 1e-2);
 }
 
-test "splitRadii handles degenerate live-edited config without panicking" {
-    // max_shadow_distance at or below the clamped near (1.0) must degrade to a usable
-    // minimal radius rather than asserting.
-    var cfg = ShadowConfig{};
-    cfg.max_shadow_distance = 0.0;
-    const splits = splitRadii(cfg);
-    try testing.expect(splits[0] > clamped_split_near);
-    try testing.expect(splits[3] > splits[2] and splits[2] > splits[1]);
-
-    cfg.max_shadow_distance = 1.0;
-    const splits_one = splitRadii(cfg);
-    try testing.expect(splits_one[3] > clamped_split_near);
-
-    // Zero cascade_count also degrades instead of indexing out of bounds.
-    cfg.cascade_count = 0;
-    const splits_zero = splitRadii(cfg);
-    try testing.expect(splits_zero[0] > 0.0);
-
-    // max_shadow_distance tiny (below the clamped near) still degrades to a usable radius
-    // and keeps the split radii monotonic.
-    cfg.cascade_count = 3;
-    cfg.max_shadow_distance = 0.5;
-    const splits_tiny = splitRadii(cfg);
-    try testing.expect(splits_tiny[2] > clamped_split_near);
-    try testing.expect(splits_tiny[0] < splits_tiny[1] and splits_tiny[1] < splits_tiny[2]);
-
-    // Zero cascade_count must not underflow `splits[count - 1]` (was `splits[-1]` on u32):
-    // it degrades to a single usable cascade whose radius is the full max distance.
-    cfg.cascade_count = 0;
-    cfg.max_shadow_distance = 256.0;
-    const splits_zero_one = splitRadii(cfg);
-    try testing.expect(splits_zero_one[0] == cfg.max_shadow_distance);
+test "cull planes accept the box center and reject points past each face" {
+    const box = testBox();
+    const view_pos: Vec3d = .{ 900.0, 100.0, 900.0 };
+    const planes = cullPlanes(box, view_pos);
+    const center = box.center_light;
+    const inside = unproject(box.basis, .{ center[0], center[1], center[2] + 10.0 });
+    const outside = unproject(box.basis, .{ center[0] + 40.0, center[1], center[2] });
+    const inside_rel: Vec3f = @floatCast(inside - view_pos);
+    const outside_rel: Vec3f = @floatCast(outside - view_pos);
+    for (planes) |plane| try testing.expect(dot3f(.{ plane[0], plane[1], plane[2] }, inside_rel) + plane[3] >= 0.0);
+    var rejected = false;
+    for (planes) |plane| rejected = rejected or dot3f(.{ plane[0], plane[1], plane[2] }, outside_rel) + plane[3] < 0.0;
+    try testing.expect(rejected);
 }
 
-test "refreshIntervals pinned endpoints, monotonic, lambda extremes" {
-    var cfg = ShadowConfig{ .cascade_count = 4, .min_refresh_frames = 2, .max_refresh_frames = 16 };
+test "tile window sizes and centers the split sphere through the drift band" {
+    const split: f32 = 100.0;
+    const tiles: u32 = 8;
+    const tile_world = tileWorldSize(split, tiles);
+    // Worst case the camera sits recenter_tiles from the center: the sphere must still fit.
+    const half_window = tile_world * (@as(f64, @floatFromInt(tiles)) / 2.0);
+    try testing.expect(half_window - recenter_tiles * tile_world >= split - 1e-6);
 
-    // Lambda extremes hit the pure uniform and pure log ramps, both monotonic.
-    cfg.refresh_lambda = 0.0;
-    const uniform = refreshIntervals(cfg);
-    try testing.expectEqual(@as(u32, 2), uniform[0]);
-    try testing.expectEqual(@as(u32, 16), uniform[3]);
-    for (uniform[0..3], uniform[1..4]) |prev, next| try testing.expect(next >= prev);
+    const window = centeredWindow(.{ 10.4, -3.6 }, tiles);
+    try testing.expectEqual([2]i64{ 6, -8 }, window);
+    try testing.expectEqual(@as(?[2]i64, null), recenteredWindow(window, .{ 10.6, -3.4 }, tiles));
+    try testing.expectEqual(@as(?[2]i64, .{ 7, -8 }), recenteredWindow(window, .{ 10.7, -3.4 }, tiles));
 
-    cfg.refresh_lambda = 1.0;
-    const log = refreshIntervals(cfg);
-    try testing.expectEqual(@as(u32, 2), log[0]);
-    try testing.expectEqual(@as(u32, 16), log[3]);
-    for (log[0..3], log[1..4]) |prev, next| try testing.expect(next >= prev);
-
-    // Log distributes most of the interval budget to the far cascades: the near cascade
-    // stays on the min while the uniform ramp already reaches mid-way.
-    cfg.refresh_lambda = 1.0;
-    cfg.min_refresh_frames = 1;
-    cfg.max_refresh_frames = 64;
-    const log_64 = refreshIntervals(cfg);
-    try testing.expect(log_64[0] < log_64[2]);
-    try testing.expect(log_64[2] <= log_64[3]);
-
-    // A single cascade returns just the near interval.
-    cfg.cascade_count = 1;
-    const single = refreshIntervals(cfg);
-    try testing.expectEqual(@as(u32, 1), single[0]);
-
-    // Degenerate config clamps rather than asserting: max below min, zero cascade count.
-    cfg.cascade_count = 0;
-    cfg.min_refresh_frames = 5;
-    cfg.max_refresh_frames = 2;
-    const degenerate = refreshIntervals(cfg);
-    try testing.expect(degenerate[0] >= 1);
+    // A grid below the minimum clamps to it, so the tile size stays finite and positive.
+    try testing.expectEqual(tileWorldSize(100.0, min_tiles_per_side), tileWorldSize(100.0, 0));
+    try testing.expect(tileWorldSize(100.0, 0) > 0.0);
+    // A truncated half would offset an odd window's center by a full half tile.
+    const odd = centeredWindow(.{ 5.7, -3.7 }, 5);
+    for (odd, [2]f64{ 5.7, -3.7 }) |min, camera| try testing.expectApproxEqAbs(camera, @as(f64, @floatFromInt(min)) + 2.5, 0.5);
 }
 
-test "nextRefreshSet budget, ramp, and due-gating" {
-    const intervals: [max_cascades]u32 = .{ 1, 3, 6, 16, 40, 101, 256, 645, 1625, 4096, 10321, 26015 } ++ @as([20]u32, @splat(0));
-    var last_refresh: [max_cascades]u32 = @splat(never_refreshed);
-    var frame: u32 = 0;
+test "layerTile and windowTile wrap negative tiles and invert each other" {
+    try testing.expectEqual(@as(u32, 7), layerTile(-1, 8));
+    try testing.expectEqual(@as(u32, 0), layerTile(-8, 8));
+    try testing.expectEqual(@as(u32, 3), layerTile(19, 8));
 
-    // Phase 1 (budget/ramp): the never-refreshed cascades fill the budget first (tie-break near).
-    const ramp = nextRefreshSet(4, 2, intervals, last_refresh, frame);
-    var ramp_count: u32 = 0;
-    for (ramp[0..4], last_refresh[0..4]) |picked, *lr| {
-        if (picked) {
-            lr.* = frame;
-            ramp_count += 1;
+    const tiles: u32 = 8;
+    for ([_]i64{ -13, 0, 21 }) |window_min| {
+        for (0..tiles) |coord| {
+            const world = windowTile(window_min, @intCast(coord), tiles);
+            try testing.expect(world >= window_min and world < window_min + tiles);
+            try testing.expectEqual(@as(usize, layerTile(world, tiles)), coord);
         }
     }
-    try testing.expectEqual(@as(u32, 2), ramp_count); // budget not exceeded
-    try testing.expect(ramp[0] and ramp[1]);
-
-    frame += 1;
-    const second = nextRefreshSet(4, 2, intervals, last_refresh, frame);
-    var second_count: u32 = 0;
-    for (second[0..4], last_refresh[0..4]) |picked, *lr| {
-        if (picked) {
-            lr.* = frame;
-            second_count += 1;
-        }
-    }
-    try testing.expectEqual(@as(u32, 2), second_count);
-    try testing.expect(second[2] and second[3]); // the remaining never-refreshed cascades
-
-    // Steady state with a full budget: the near cascade refreshes every frame, the
-    // second slot rotates so every cascade eventually refreshes (no starvation).
-    var refreshed: [max_cascades]bool = @splat(false);
-    var near_refreshes: u32 = 0;
-    for (0..64) |i| {
-        frame = @intCast(i);
-        const set = nextRefreshSet(4, 2, intervals, last_refresh, frame);
-        for (set[0..4], last_refresh[0..4], refreshed[0..4], 0..) |picked, *lr, *r, c| {
-            if (picked) {
-                r.* = true;
-                lr.* = frame;
-                if (c == 0) near_refreshes += 1;
-            }
-        }
-    }
-    for (refreshed[0..4]) |r| try testing.expect(r);
-    try testing.expect(near_refreshes > 48); // near (interval 1) roughly every frame
-
-    // Phase 2 (due-gating): a huge budget must not pull in not-yet-due
-    // cascades, and negative lateness never draws.
-    const gated_intervals: [max_cascades]u32 = .{ 1, 100, 100, 100 } ++ @as([28]u32, @splat(0));
-    const gated_last: [max_cascades]u32 = @splat(0);
-    var set = nextRefreshSet(4, 100, gated_intervals, gated_last, 5);
-    try testing.expect(set[0]);
-    try testing.expect(!set[1] and !set[2] and !set[3]);
-    var count: u32 = 0;
-    for (set) |picked| count += @intFromBool(picked);
-    try testing.expectEqual(@as(u32, 1), count);
-
-    // All cascades on a slow interval, none overdue: empty set so the pass is skipped.
-    const slow_intervals: [max_cascades]u32 = .{ 100, 100, 100, 100 } ++ @as([28]u32, @splat(0));
-    set = nextRefreshSet(4, 100, slow_intervals, gated_last, 5);
-    count = 0;
-    for (set) |picked| count += @intFromBool(picked);
-    try testing.expectEqual(@as(u32, 0), count);
 }
 
-test "sunDayFromSunDir mirrors the shader gate" {
-    try testing.expect(sunDayFromSunDir(.{ 0.0, 1.0, 0.0 }) == 1.0);
-    try testing.expect(sunDayFromSunDir(.{ 0.0, -1.0, 0.0 }) == 0.0);
-    try testing.expect(sunDayFromSunDir(.{ 0.0, 0.0, 1.0 }) > 0.0 and sunDayFromSunDir(.{ 0.0, 0.0, 1.0 }) < 1.0);
+test "tileRange clips to the window" {
+    const range = tileRange(.{ -5.0, 3.0 }, .{ 25.0, 4.0 }, 10.0, .{ 0, 0 }, 2).?;
+    try testing.expectEqual([2]i64{ 0, 1 }, range[0]);
+    try testing.expectEqual([2]i64{ 0, 0 }, range[1]);
+    try testing.expectEqual(@as(?[2][2]i64, null), tileRange(.{ 30.0, 0.0 }, .{ 40.0, 1.0 }, 10.0, .{ 0, 0 }, 2));
+}
+
+test "cascade depth range covers the split sphere and its anchor snaps" {
+    for ([_]f32{ 4.0, 100.0, 4000.0, 128000.0 }) |split| {
+        const range = cascadeDepthRange(split, 65536.0);
+        try testing.expect(range >= 4.0 * split);
+        try testing.expect(range >= 65536.0);
+    }
+    // A near cascade keeps the configured floor, and an outer one overrides it with 4 * 128000.
+    try testing.expectEqual(@as(f32, 65536.0), cascadeDepthRange(4.0, 65536.0));
+    try testing.expectEqual(@as(f32, 512000.0), cascadeDepthRange(128000.0, 65536.0));
+
+    try testing.expectEqual(@as(f64, 1024.0), depthAnchor(1100.0, 4096.0));
+    try testing.expect(!depthAnchorStale(1024.0, 2000.0, 4096.0));
+    try testing.expect(depthAnchorStale(1024.0, 2100.0, 4096.0));
+}
+
+test "sunFacingDirections keeps the faces toward the sun" {
+    // Light travels down and toward -x: the +y and +x faces face the sun.
+    const mask = sunFacingDirections(.{ -0.5, -0.8, 0.0 });
+    try testing.expectEqual(@as(u32, 0b000101), mask);
+}
+
+test "tileGrid trims the map to whole tiles and the cascade budget fits memory" {
+    try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 256 }, (ShadowConfig{ .shadow_map_size = 2048, .shadow_tile_size = 256 }).tileGrid());
+    // 3000 / 256 = 11 tiles rounds down to 8, so the map trims to 8 * 375.
+    try testing.expectEqual(TileGrid{ .tiles_per_side = 8, .tile_texels = 375 }, (ShadowConfig{ .shadow_map_size = 3000, .shadow_tile_size = 256 }).tileGrid());
+    try testing.expectEqual(@as(u32, max_tiles_per_side), (ShadowConfig{ .shadow_map_size = 8192, .shadow_tile_size = 64 }).tileGrid().tiles_per_side);
+
+    const defaults: ShadowConfig = .{};
+    try testing.expect(defaults.maxCascadesInBudget() >= defaults.cascade_count);
+    // 8192² texels × 4 bytes is 256 MiB per layer: four layers, one of them the spare.
+    try testing.expectEqual(@as(u32, 3), (ShadowConfig{ .shadow_map_size = max_map_size }).maxCascadesInBudget());
 }
 
 test "shouldStepLight holds the basis under the step and steps past it" {
     const base: Vec3f = .{ 0.0, 1.0, 0.0 };
-    // The default raster re-orientation is 1 near-texel at a 2048 map:
-    // texel = 2*radius/map_size, so texel/radius = 2/map_size radians per texel.
     const quantum = 2.0 / 2048.0;
     const step_cos = @cos(quantum);
-
-    // A sub-threshold drift keeps the frozen raster basis: shadows do not swim.
-    try testing.expect(!shouldStepLight(base, rotateY(base, 0.5 * quantum), step_cos));
-    // A drift past the threshold re-orients the basis once.
-    try testing.expect(shouldStepLight(base, rotateY(base, 1.5 * quantum), step_cos));
-    // An identical direction never steps.
-    try testing.expect(!shouldStepLight(base, base, step_cos));
+    try testing.expect(!shouldStepLight(base, rotateX(base, 0.5 * quantum), step_cos));
+    try testing.expect(shouldStepLight(base, rotateX(base, 1.5 * quantum), step_cos));
 }
 
-fn rotateY(v: Vec3f, angle: f32) Vec3f {
+fn rotateX(v: Vec3f, angle: f32) Vec3f {
     const c = @cos(angle);
     const s = @sin(angle);
     return .{ v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c };
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

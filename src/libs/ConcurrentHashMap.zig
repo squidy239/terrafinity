@@ -17,7 +17,7 @@ pub fn ConcurrentHashMap(comptime K: type, comptime V: type, comptime Context: t
             return self.getBucket(key).get(io, key);
         }
 
-        /// Returns the bucket that holds `key`. The caller locks it for compound operations.
+        /// Returns `key`'s bucket. The caller locks it for compound operations.
         pub fn getBucket(self: *Self, key: K) *Bucket {
             const hash_code = (Context{}).hash(key);
             return &self.buckets[hash_code % bucket_amount];
@@ -33,20 +33,20 @@ pub fn ConcurrentHashMap(comptime K: type, comptime V: type, comptime Context: t
             try self.getBucket(key).put(io, allocator, key, value);
         }
 
-        /// Inserts or replaces the value for `key` and returns the replaced value.
+        /// Inserts or replaces the value for `key` and returns the previous value, or null when the map held none.
         pub fn fetchPut(self: *Self, io: std.Io, allocator: std.mem.Allocator, key: K, value: V) !?V {
             return self.getBucket(key).fetchPut(io, allocator, key, value);
         }
 
-        /// Returns the number of entries in all buckets.
+        /// Counts all entries. Advisory under concurrent mutation.
         pub fn count(self: *Self, io: std.Io) usize {
-            var total_count: usize = 0;
+            var total: usize = 0;
             for (&self.buckets) |*bucket| {
                 bucket.lock.lockSharedUncancelable(io);
                 defer bucket.lock.unlockShared(io);
-                total_count += bucket.hash_map.count();
+                total += bucket.hash_map.count();
             }
-            return total_count;
+            return total;
         }
 
         /// Frees the memory of all buckets.
@@ -54,7 +54,7 @@ pub fn ConcurrentHashMap(comptime K: type, comptime V: type, comptime Context: t
             for (&self.buckets) |*bucket| bucket.deinit(io, allocator);
         }
 
-        /// Visits each entry. It holds the shared lock of the current bucket until `deinit`.
+        /// Visits each entry. It holds at most one bucket's shared lock. `deinit` releases it.
         pub const Iterator = struct {
             map: *Self,
             bucket_index: usize = 0,

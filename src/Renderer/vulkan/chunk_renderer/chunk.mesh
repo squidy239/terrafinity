@@ -1,0 +1,130 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "meshlet.glsl"
+
+// Expands one meshlet: four vertices and two triangles per face, spread across the workgroup.
+
+layout(local_size_x_id = 0) in;
+layout(triangles, max_vertices = 4 * meshlet_max_faces, max_primitives = 2 * meshlet_max_faces) out;
+
+// Shadow passes only need positions.
+layout(constant_id = 1) const bool depth_only = false;
+
+taskPayloadSharedEXT MeshletPayload payload;
+
+// Only gl_Position is per vertex: the fragment stages rebuild the position (viewFragPos), since
+// per-vertex outputs bound how many mesh warps fit on an SM. The uv comes from the view (faceUv).
+layout(location = 2) perprimitiveEXT flat out uint out_face_info[];
+
+// Direction order +x,-x,+y,-y,+z,-z. Swap the in-plane axes on a left-handed basis to keep winding.
+const bool face_swap[6] = bool[](true, false, false, true, true, false);
+
+// The meshlet's faces and palette, staged once per workgroup so each word loads once.
+shared uint s_faces[meshlet_max_faces], s_palette[meshlet_max_faces / 2u];
+// Each face's decoded bounds, shared by its four vertices instead of decoded four times.
+shared vec3 s_face_min[meshlet_max_faces], s_face_size[meshlet_max_faces];
+
+void main() {
+    View view = pc.globals.views[pc.view];
+    Instance instance = pc.globals.instances.items[payload.instance];
+    WordBuffer words = WordBuffer(instanceWordsAddress(instance));
+    uint header_word = instance.data_word + payload.meshlets[gl_WorkGroupID.x] * meshlet_header_words;
+    uint data_word = instance.data_word + words.words[header_word];
+    HeaderInfo header = headerInfo(words.words[header_word + 2u]);
+    uint direction = header.direction;
+    uint face_count = header.face_count;
+    uint palette_words = (header.palette_count + 1u) / 2u;
+
+    SetMeshOutputsEXT(face_count * 4u, face_count * 2u);
+
+    uvec3 face_axes = directionAxes(direction);
+    for (uint i = gl_LocalInvocationIndex; i < face_count; i += gl_WorkGroupSize.x) {
+        // Face bits: u 0..4, v 5..9, layer 10..14, u extent-1 15..19, v extent-1 20..24.
+        uint face = words.words[data_word + palette_words + i];
+        if (!depth_only) s_faces[i] = face;
+        vec3 face_min = vec3(0.0), face_size = vec3(0.0);
+        face_min[face_axes.y] = float(face & 31u);
+        face_min[face_axes.z] = float((face >> 5u) & 31u);
+        face_min[face_axes.x] = float((face >> 10u) & 31u);
+        face_size[face_axes.y] = float(((face >> 15u) & 31u) + 1u);
+        face_size[face_axes.z] = float(((face >> 20u) & 31u) + 1u);
+        // A fluid level sits below its block's top (meshlet.PaletteEntry): a top face moves down whole, and a side
+        // face's top edge comes down to meet it. Every exposed face borders another block, and greedy merging runs a
+        // side face up to its column's top, so its top edge is the surface. A step wall's bottom edge also rises to the lower
+        // level beside it.
+        if (!header.colored && direction != 3u) {
+            uint palette_index = (face >> 25u) & 31u;
+            uint entry = words.words[data_word + palette_index / 2u] >> (16u * (palette_index & 1u));
+            float drop = paletteDrop(entry);
+            float rise = paletteRise(entry);
+            if (paletteCoat(entry)) {
+                // A riser's film is a sheet `coating_thickness` thick against its wall, from the water's surface to the
+                // block's top. Its `drop` bits name the face: 0 the front, which moves from the block's far side to
+                // the sheet's, else 1 plus the wall that a top or end squeezes against.
+                uint kind = (entry >> 6u) & 31u;
+                if (direction != 2u) {
+                    face_min.y += rise;
+                    face_size.y -= rise;
+                }
+                if (kind == 0u) face_min[face_axes.x] += directionPositive(direction) ? coating_thickness - 1.0 : 1.0 - coating_thickness;
+                else {
+                    uint wall = kind - 1u;
+                    uint axis = wall >> 1u;
+                    if (directionPositive(wall)) face_min[axis] += 1.0 - coating_thickness;
+                    face_size[axis] = coating_thickness;
+                }
+            } else if (direction == 2u) face_min.y -= drop;
+            else {
+                face_min.y += rise;
+                face_size.y -= drop + rise;
+            }
+        }
+        s_face_min[i] = face_min;
+        s_face_size[i] = face_size;
+    }
+    if (!depth_only) for (uint i = gl_LocalInvocationIndex; i < palette_words; i += gl_WorkGroupSize.x) s_palette[i] = words.words[data_word + i];
+    barrier();
+
+    uvec2 uv_axes = face_swap[direction] ? face_axes.zy : face_axes.yz;
+    float scale = instance.origin_scale.w;
+    vec3 whole_offset = instanceWholeOffset(instance, view);
+    vec3 eye_fraction = eyeFraction(view);
+
+    for (uint vertex = gl_LocalInvocationIndex; vertex < face_count * 4u; vertex += gl_WorkGroupSize.x) {
+        vec3 face_min = s_face_min[vertex >> 2u];
+        vec3 face_size = s_face_size[vertex >> 2u];
+
+        // Corners 0..3 are the strip order origin, +u, +v, +u+v. The plane sits half a block off the block center.
+        vec3 corner_offset = vec3(-0.5);
+        corner_offset[face_axes.x] = directionPositive(direction) ? 0.5 : -0.5;
+        corner_offset[uv_axes.x] += float(vertex & 1u) * face_size[uv_axes.x];
+        corner_offset[uv_axes.y] += float((vertex >> 1u) & 1u) * face_size[uv_axes.y];
+        corner_offset *= scale;
+
+        // Exact up to the fraction, so instances sharing a corner round it to the same position.
+        precise vec3 position = (face_min * scale + corner_offset + whole_offset) - eye_fraction;
+        gl_MeshVerticesEXT[vertex].gl_Position = view.projview * vec4(position, 1.0);
+    }
+
+    // Fine terrain cells show the block-sized texture; only voxelized objects repeat it per voxel.
+    uint scale_shift = (instance.flags & instance_dynamic) != 0u ? scaleShift(scale) : 0u;
+    uint debug_hash = (pc.globals.debug_flags & debug_meshlet_colors) != 0u ? meshletDebugHash(payload.instance, payload.meshlets[gl_WorkGroupID.x]) : 0u;
+    // Both triangles of a face share its palette lookup.
+    for (uint face_index = gl_LocalInvocationIndex; face_index < face_count; face_index += gl_WorkGroupSize.x) {
+        uint base = face_index * 4u;
+        gl_PrimitiveTriangleIndicesEXT[face_index * 2u] = uvec3(base, base + 1u, base + 2u);
+        gl_PrimitiveTriangleIndicesEXT[face_index * 2u + 1u] = uvec3(base + 2u, base + 1u, base + 3u);
+        if (!depth_only) {
+            uint palette_index = (s_faces[face_index] >> 25u) & 31u;
+            // A colored meshlet's palette index picks a whole word: one RGBA8 color. The color view overrides it, and
+            // its face then names texture 0, since a color's low half is no valid texture index.
+            uint block_material = header.colored ? 0u : (s_palette[palette_index / 2u] >> (16u * (palette_index & 1u))) & palette_texture_mask;
+            uint face_info = header.colored && debug_hash == 0u
+                ? packColoredFaceInfo(s_palette[palette_index], direction, scale_shift)
+                : packFaceInfo(block_material, direction, scale_shift, debug_hash);
+            out_face_info[face_index * 2u] = face_info;
+            out_face_info[face_index * 2u + 1u] = face_info;
+        }
+    }
+}

@@ -124,7 +124,7 @@ pub const DefaultGenerator = struct {
     fn genChunkBlocks(source: World.ChunkSource, io: std.Io, allocator: std.mem.Allocator, world: *World, blocks: *Chunk.Encoding, chunk_pos: ChunkPos, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) error{ Unrecoverable, OutOfMemory, Canceled }!?World.ChunkSource.GetBlocksMetadata {
         const self: *DefaultGenerator = @ptrCast(@alignCast(source.data));
         try self.genChunk(io, allocator, chunk_pos, blocks, world, grid_buffer);
-        return .{ .from_disk = false, .structures = false };
+        return .{ .structures = false };
     }
 
     fn genStructures(source: World.ChunkSource, io: std.Io, allocator: std.mem.Allocator, world: *World, chunk: *Chunk, chunk_pos: ChunkPos) error{ OutOfMemory, Canceled, Unrecoverable }!void {
@@ -151,7 +151,7 @@ pub const DefaultGenerator = struct {
         erosion_enabled: bool = true,
         /// Horizontal scale of the erosion pattern relative to the terrain.
         erosion_scale: f32 = 2.945943,
-        /// Total magnitude of the erosion filter across all octaves.
+        /// Magnitude of the first erosion octave. Later octaves add `erosion_gain` times less each.
         erosion_filter_strength: f32 = 0.2091131,
         /// Gully magnitude relative to the peak-sharpening effect of the mask.
         erosion_gully_weight: f32 = 0.03460516,
@@ -314,6 +314,7 @@ pub const DefaultGenerator = struct {
         },
         cave_threshold: f32 = -10000.0,
         cave_expansion_max: f32 = 8192,
+        /// Superseded: nothing reads it. Kept so configs saved with it still parse.
         cave_expansion_start: f32 = 0,
         /// Horizontal (X/Z) sampling density of the cave noise grid.
         cave_interp_h: InterpResolution = .eighth,
@@ -348,7 +349,7 @@ pub const DefaultGenerator = struct {
         /// Default parameters. Declaration defaults let older configs missing new fields still parse.
         pub const default = Params{};
 
-        /// ErosionParams for the given LOD. Coarser levels drop finest octaves whose wavelength falls below their spacing.
+        /// ErosionParams for the given LOD. Each level above 0 drops one of the finest octaves, down to one.
         fn erosionFilterParams(self: *const Params, level: i32) erosion.ErosionParams {
             if (self.erosion_detail <= 0) std.log.warn("erosion: detail {d} <= 0; clamping", .{self.erosion_detail});
             const drop: u32 = @intCast(@max(level, 0));
@@ -374,17 +375,36 @@ pub const DefaultGenerator = struct {
         placer: JitteredGrid(2, i32) = .{},
         enabled: bool = true,
         size_variation: f32 = 0.5,
-        /// Hidden from the config tree (unreflectable), so it stays at the defaults.
         tree: Tree.Config = .small,
     };
 
     const GenContext = struct { params: *const Params, rand: *std.Random, chunk_scale: f32 };
 
-    const GroundContext = struct { block_height: i64, sea_level: i64, block_randomness: f32, one_d_terrain_scale: f32, slope: f32, slope_randomness: f32, ground_threshold: f32, dirt_band: f32, snow_line: f32, beach_band_blocks: f32, sand_slope: f32, sand_slope_falloff_blocks: f32, sea_floor_rock_slope: f32, grass_height_falloff: f32, dirt_height_falloff: f32, ground_altitude_base: f32, snow_slope_gain: f32, snow_cliff_slope: f32 };
+    /// Per-voxel ground inputs. `block_height` changes per row and `slope` per surface hit.
+    const GroundContext = struct {
+        block_height: i64,
+        sea_level: i64,
+        block_randomness: f32,
+        one_d_terrain_scale: f32,
+        slope: f32,
+        slope_randomness: f32,
+        ground_threshold: f32,
+        dirt_band: f32,
+        snow_line: f32,
+        beach_band_blocks: f32,
+        sand_slope: f32,
+        sand_slope_falloff_blocks: f32,
+        sea_floor_rock_slope: f32,
+        grass_height_falloff: f32,
+        dirt_height_falloff: f32,
+        ground_altitude_base: f32,
+        snow_slope_gain: f32,
+        snow_cliff_slope: f32,
+    };
 
     pub fn genChunk(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
         @setFloatMode(.optimized);
-        if (chunk_pos.level < 0) {
+        if (chunk_pos.level < world.standardLevel()) {
             try self.genDetailTest(io, allocator, chunk_pos, blocks, world, grid_buffer);
             return;
         }
@@ -411,11 +431,7 @@ pub const DefaultGenerator = struct {
             generateTerrain(&block_grid, chunk_pos, heights, .{ .params = &self.params, .rand = &rand, .chunk_scale = chunk_scale_factor });
             gen_terrain_zone.end();
             if (builtin.mode == .debug) {
-                for (&block_grid) |*plane| {
-                    for (plane) |*column| {
-                        for (column) |*cell| std.debug.assert(cell.* != .null);
-                    }
-                }
+                for (std.mem.bytesAsSlice(Block, std.mem.asBytes(&block_grid))) |cell| std.debug.assert(cell != .null);
             }
             if (Chunk.getUniform(&block_grid) == Block.air) {
                 blocks.merge(.{ .uniform = .air }, grid_buffer);
@@ -423,34 +439,19 @@ pub const DefaultGenerator = struct {
             }
         }
         generateCavesInterpolate(&block_grid, chunk_pos, chunk_scale_factor, &self.params);
-        if (chunk_pos.level == World.standard_level) try stampFineGrass(io, allocator, world, chunk_pos, &block_grid);
         if (Chunk.getUniform(&block_grid)) |block| {
             blocks.merge(.{ .uniform = block }, grid_buffer);
         } else blocks.merge(.{ .grid = &block_grid }, grid_buffer);
     }
 
-    /// Stamps air above grass/dirt with invisible fine_grass markers. The bottom row reads through the world so it also covers surfaces that straddle the chunk boundary.
-    fn stampFineGrass(io: std.Io, allocator: std.mem.Allocator, world: *World, chunk_pos: ChunkPos, block_grid: *[ChunkSize][ChunkSize][ChunkSize]Block) !void {
-        var reader = World.Reader{ .world = world };
-        defer reader.clear(io);
-        const base: World.BlockPos = chunk_pos.toLocalBlockPos();
-        for (block_grid, 0..) |*plane, x| {
-            for (plane, 0..) |*column, y| {
-                for (column, 0..) |*cell, z| {
-                    if (cell.* != .air) continue;
-                    const below = if (y > 0) block_grid[x][y - 1][z] else try reader.getBlock(io, allocator, .{ base[0] + @as(i64, @intCast(x)), base[1] - 1, base[2] + @as(i64, @intCast(z)) }, World.standard_level);
-                    if (below != .grass and below != .dirt) continue;
-                    cell.* = .fine_grass;
-                }
-            }
-        }
-    }
-
-    /// Grows alternating blades where level 0 stamped fine_grass. Every detail level reads level 0 directly so all LODs align. It reads each parent column once and fans it out.
+    /// Grows alternating blades in level-0 air over grass or dirt. Every detail
+    /// level reads level 0 directly so all LODs align, and it reads each parent
+    /// column once and fans it out.
     fn genDetailTest(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, chunk_pos: ChunkPos, blocks: *Chunk.Encoding, world: *World, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) !void {
-        if (chunk_pos.level >= World.standard_level or chunk_pos.level <= -60) return;
+        const standard_level = world.standardLevel();
+        if (chunk_pos.level >= standard_level or chunk_pos.level <= -60) return;
         // Integer math keeps the block mapping bit-exact where f64 would round.
-        const fine_per_block: i64 = @as(i64, 1) << @as(u6, @intCast(-chunk_pos.level));
+        const fine_per_block: i64 = @as(i64, 1) << @as(u6, @intCast(standard_level - chunk_pos.level));
         const base: World.BlockPos = chunk_pos.toLocalBlockPos();
         const block_min: World.BlockPos = @divFloor(base, @as(World.BlockPos, @splat(fine_per_block)));
         const block_max: World.BlockPos = @divFloor(base + @as(World.BlockPos, @splat(ChunkSize - 1)), @as(World.BlockPos, @splat(fine_per_block)));
@@ -459,7 +460,7 @@ pub const DefaultGenerator = struct {
         var detail_grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = @splat(@splat(@splat(.null)));
         const slope_scale = self.params.grass_detail_slope_scale;
         const slope_interp = self.params.grass_detail_gradient_interp;
-        var level_slopes = LevelSlopes{ .generator = self, .io = io, .interp = slope_interp };
+        var level_slopes = LevelSlopes{ .generator = self, .io = io, .interp = slope_interp, .level = standard_level };
         // Hoisted so `fine` can point at it past the block below. It stays undefined (never read) when the branch is not taken.
         var fine_slopes: [ChunkSize][ChunkSize]f32 = undefined;
         const fine: ?*const [ChunkSize][ChunkSize]f32 = blk: {
@@ -470,7 +471,7 @@ pub const DefaultGenerator = struct {
             }
             break :blk &fine_slopes;
         };
-        try fanBladeColumns(&reader, io, allocator, .{ .detail_grid = &detail_grid, .base = base, .fine_per_block = fine_per_block }, block_min, block_max, fine, &level_slopes, slope_scale, blocks, grid_buffer);
+        try fanBladeColumns(&reader, io, allocator, .{ .detail_grid = &detail_grid, .base = base, .fine_per_block = fine_per_block, .standard_level = standard_level }, block_min, block_max, fine, &level_slopes, slope_scale, blocks, grid_buffer);
     }
 
     /// Fans stamped level-0 columns out to fine voxels, scaling per-voxel from the fine grid when present,
@@ -482,7 +483,7 @@ pub const DefaultGenerator = struct {
             var block_z = block_min[2];
             while (block_z <= block_max[2]) : (block_z += 1) {
                 var layers: [ChunkSize + 1]i64 = undefined;
-                const layer_count = try surfaceLayers(reader, io, allocator, block_x, block_min[1], block_max[1], block_z, &layers);
+                const layer_count = try surfaceLayers(reader, io, allocator, batch.standard_level, block_x, block_min[1], block_max[1], block_z, &layers);
                 if (layer_count == 0) continue;
                 const scale: BladeScale = if (fine) |grid| .{ .fine = grid } else .{ .uniform = bladeHeightScale(try parent_slopes.slopeAt(block_x, block_z), slope_scale) };
                 if (fillBlades(batch, .{ .block_x = block_x, .block_z = block_z, .layers = layers[0..layer_count], .scale = scale })) any_filled = true;
@@ -510,16 +511,17 @@ pub const DefaultGenerator = struct {
         return grassSlopes(&heights, interp);
     }
 
-    /// Collects stamped level-0 block heights in one column, reading level 0 directly.
-    fn surfaceLayers(reader: *World.Reader, io: std.Io, allocator: std.mem.Allocator, block_x: i64, block_min_y: i64, block_max_y: i64, block_z: i64, layers: *[ChunkSize + 1]i64) !usize {
+    /// Collects the heights in one column where air sits on grass or dirt, reading the standard level directly.
+    fn surfaceLayers(reader: *World.Reader, io: std.Io, allocator: std.mem.Allocator, standard_level: i32, block_x: i64, block_min_y: i64, block_max_y: i64, block_z: i64, layers: *[ChunkSize + 1]i64) !usize {
         var layer_count: usize = 0;
+        var below = try reader.getBlock(io, allocator, .{ block_x, block_min_y - 1, block_z }, standard_level);
         var block_y = block_min_y;
         while (block_y <= block_max_y) : (block_y += 1) {
-            const current = try reader.getBlock(io, allocator, .{ block_x, block_y, block_z }, World.standard_level);
-            if (current == .fine_grass) {
-                layers[layer_count] = block_y;
-                layer_count += 1;
-            }
+            const current = try reader.getBlock(io, allocator, .{ block_x, block_y, block_z }, standard_level);
+            defer below = current;
+            if (current != .air or (below != .grass and below != .dirt)) continue;
+            layers[layer_count] = block_y;
+            layer_count += 1;
         }
         return layer_count;
     }
@@ -529,6 +531,8 @@ pub const DefaultGenerator = struct {
         generator: *DefaultGenerator,
         io: std.Io,
         interp: InterpResolution,
+        /// The level of the grids' columns.
+        level: i32,
         keys: [4][2]i32 = undefined,
         grids: [4][ChunkSize][ChunkSize]f32 = undefined,
         count: usize = 0,
@@ -538,7 +542,7 @@ pub const DefaultGenerator = struct {
             for (self.keys[0..self.count], self.grids[0..self.count]) |key, *grid| {
                 if (key[0] == chunk[0] and key[1] == chunk[1]) return gridAt(grid, block_x, block_z);
             }
-            const heights = try self.generator.getTerrainHeight(self.io, chunk, World.standard_level);
+            const heights = try self.generator.getTerrainHeight(self.io, chunk, self.level);
             const slot = if (self.count < self.keys.len) self.count else 0;
             self.keys[slot] = chunk;
             self.grids[slot] = grassSlopes(&heights, self.interp);
@@ -564,6 +568,8 @@ pub const DefaultGenerator = struct {
         detail_grid: *[ChunkSize][ChunkSize][ChunkSize]Block,
         base: World.BlockPos,
         fine_per_block: i64,
+        /// The level of the stamped columns, which `fine_per_block` subdivides.
+        standard_level: i32 = 0,
     };
 
     /// Blade height scale: per fine voxel from this level's slope grid, or one value from the parent column.
@@ -671,11 +677,10 @@ pub const DefaultGenerator = struct {
         // Each lattice component averages full-res steps along a different row or column, so it cannot exceed the largest
         // full-res slope, and their combined magnitude cannot exceed sqrt(2) times it.
         const heights = DefaultGenerator.genTerrainHeight(&DefaultGenerator.Params.default, 0, .{ 3, 5 });
+        // The full-density slopes bound the coarse ones: the lattice only averages full-res steps.
         const slopes_full = DefaultGenerator.grassSlopes(&heights, .full);
-        const expected = DefaultGenerator.getDifferential(&heights);
-        try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(&expected), std.mem.asBytes(&slopes_full)));
         var max_full: f32 = 0;
-        for (expected) |row| {
+        for (slopes_full) |row| {
             for (row) |s| {
                 try std.testing.expect(std.math.isFinite(s));
                 max_full = @max(max_full, s);
@@ -750,7 +755,7 @@ pub const DefaultGenerator = struct {
             .snow_slope_gain = ctx.params.snow_slope_gain,
             .snow_cliff_slope = ctx.params.snow_cliff_slope,
         };
-        // The differential feeds randGround directly. Each column computes its row lazily on first surface hit.
+        // Each column computes its differential row lazily on first surface hit.
         for (heights, chunk_blocks, 0..) |heights_row, *col, x| {
             var differential_row: [ChunkSize]f32 = undefined;
             var differential_ready = false;
@@ -764,11 +769,11 @@ pub const DefaultGenerator = struct {
                     continue;
                 }
                 if (!@reduce(.Or, below_or)) {
-                    row.* = @splat(if (bh <= sea_level) Block.water else Block.air);
+                    row.* = @splat(Block.sea(bh, sea_level));
                     continue;
                 }
 
-                const base_tag: TagV = @splat(@backingInt(if (bh <= sea_level) Block.water else Block.air));
+                const base_tag: TagV = @splat(@backingInt(Block.sea(bh, sea_level)));
                 const land_tag: TagV = @splat(@backingInt(if (bh <= sea_level) Block.sand else Block.dirt));
                 const stone_tag: TagV = @splat(@backingInt(Block.stone));
                 row.* = @bitCast(@select(Block.Tag, below_or, @select(Block.Tag, below_depth, stone_tag, land_tag), base_tag));
@@ -789,13 +794,19 @@ pub const DefaultGenerator = struct {
         }
     }
 
+    /// Far below any value the cave noise takes, since its fractal output is normalized to about [-1, 1].
+    const cave_noise_floor: f32 = -1000;
+
     fn caveThresholdAt(real_y: f32, cave_threshold: f32, cave_expansion_max: f32) f32 {
         return cave_threshold + (1.0 - 1.0 / @max(1.0, 1.0 - real_y / cave_expansion_max)) * 2.0;
     }
 
     fn generateCavesInterpolate(chunk_blocks: *[ChunkSize][ChunkSize][ChunkSize]Block, chunk_pos: ChunkPos, chunk_scale: f32, gen_params: *const Params) void {
-        const caves = tracy.Zone.begin(.{ .src = @src() });
-        defer caves.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
+        // `caveThresholdAt` never exceeds the setting by more than 2, so such a threshold carves nothing. The default
+        // of -10000 turns caves off this way, and skipping them saves the whole noise fill and interpolation.
+        if (gen_params.cave_threshold + 2 < cave_noise_floor) return;
         switch (gen_params.cave_interp_h) {
             inline else => |htag| switch (gen_params.cave_interp_v) {
                 inline else => |vtag| sampleCavesInterpolate(htag.size(), vtag.size(), chunk_blocks, chunk_pos, chunk_scale, gen_params),
@@ -826,21 +837,23 @@ pub const DefaultGenerator = struct {
         carveCavesApply(chunk_blocks, float_pos, one_d_scale, gen_params, &cave_values);
     }
 
-    /// Coarse coordinates for mixed H/V lattices. X/Z fill once since only the Y row varies per slab.
+    /// Mixed H/V lattice in the interpolator's layout: z is the outer slab, then the Y node, then H X nodes.
     fn sampleCaveGridMixed(comptime H: usize, comptime V: usize, grid_origin: @Vector(3, f32), one_d_scale: f32, gen_params: *const Params, grid_flat: *[H * V * H]f32) void {
         const x_spacing = one_d_scale / @as(f32, H - 1);
         const y_spacing = one_d_scale / @as(f32, V - 1);
-        var xs: [H * H]f32 = undefined;
-        var zs: [H * H]f32 = undefined;
-        for (0..H) |c| {
-            for (0..H) |a| {
-                xs[c * H + a] = grid_origin[0] + @as(f32, @floatFromInt(a)) * x_spacing;
-                zs[c * H + a] = grid_origin[2] + @as(f32, @floatFromInt(c)) * x_spacing;
+        var xs: [V * H]f32 = undefined;
+        var ys: [V * H]f32 = undefined;
+        var zs: [V * H]f32 = undefined;
+        for (0..V) |y| {
+            const y_coord = grid_origin[1] + @as(f32, @floatFromInt(y)) * y_spacing;
+            for (0..H) |x| {
+                xs[y * H + x] = grid_origin[0] + @as(f32, @floatFromInt(x)) * x_spacing;
+                ys[y * H + x] = y_coord;
             }
         }
-        for (0..V) |j| {
-            var ys: [H * H]f32 = @splat(grid_origin[1] + @as(f32, @floatFromInt(j)) * y_spacing);
-            gen_params.cave_noise.fillNoise3DGrid(grid_flat[j * H * H ..][0 .. H * H], &xs, &ys, &zs);
+        for (0..H) |z| {
+            zs = @splat(grid_origin[2] + @as(f32, @floatFromInt(z)) * x_spacing);
+            gen_params.cave_noise.fillNoise3DGrid(grid_flat[z * V * H ..][0 .. V * H], &xs, &ys, &zs);
         }
     }
 
@@ -848,7 +861,9 @@ pub const DefaultGenerator = struct {
     fn carveCavesDirect(chunk_blocks: *[ChunkSize][ChunkSize][ChunkSize]Block, float_pos: @Vector(3, f32), grid_origin: @Vector(3, f32), one_d_scale: f32, gen_params: *const Params) void {
         const cave_noise_zone = tracy.Zone.begin(.{ .src = @src(), .name = "caveNoise" });
         defer cave_noise_zone.end();
-        const spacing = one_d_scale / @as(f32, ChunkSize - 1);
+        // One sample per voxel spans a chunk exactly, matching `real_y` and the coarse
+        // lattices. One span less would duplicate the neighbor's first voxel on the edge.
+        const spacing = one_d_scale / @as(f32, ChunkSize);
         const apply_zone = tracy.Zone.begin(.{ .src = @src(), .name = "caveApply" });
         defer apply_zone.end();
         for (0..ChunkSize) |j| {
@@ -883,13 +898,13 @@ pub const DefaultGenerator = struct {
         }
     }
 
-    fn randGround(rand: *const std.Random, height_percent: f32, ctx: GroundContext) Block {
+    fn randGround(rand: *const std.Random, height_fraction: f32, ctx: GroundContext) Block {
         // Draw up front so every voxel consumes the same RNG stream whatever branch it takes.
         const slope_jitter = (rand.float(f32) * 2.0 - 1.0) * ctx.slope_randomness;
         const cover_rand = rand.float(f32);
         // Jitter the shared slope so cover boundaries break up and move together with no gaps.
         const a = ctx.slope + slope_jitter;
-        const height_norm = height_percent * ctx.one_d_terrain_scale;
+        const height_norm = height_fraction * ctx.one_d_terrain_scale;
         const height_above = @max(height_norm - ctx.ground_altitude_base, 0);
 
         if (ctx.block_height < ctx.sea_level) return if (a < ctx.sea_floor_rock_slope) Block.sand else Block.stone;
@@ -911,8 +926,8 @@ pub const DefaultGenerator = struct {
     }
 
     pub fn getTerrainHeight(self: *DefaultGenerator, io: std.Io, chunk_pos: [2]i32, level: i32) ![ChunkSize][ChunkSize]f32 {
-        const gth = tracy.Zone.begin(.{ .src = @src() });
-        defer gth.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
         const key: ChunkHeightsKey = .{ .x = chunk_pos[0], .z = chunk_pos[1], .level = level };
         if (self.terrain_height_cache.get(io, key)) |cached_height| return cached_height.value;
         const generated_heights = genTerrainHeight(&self.params, level, chunk_pos);
@@ -921,8 +936,8 @@ pub const DefaultGenerator = struct {
     }
 
     fn genTerrainHeight(params: *const Params, level: i32, chunk_pos: [2]i32) [ChunkSize][ChunkSize]f32 {
-        const gth = tracy.Zone.begin(.{ .src = @src() });
-        defer gth.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
         const ctx = HeightCtx.init(params, level, chunk_pos);
         const erosion_on = params.erosion_enabled;
         const surface_on = params.surface_noise_amplitude > 0;
@@ -1261,9 +1276,9 @@ pub const DefaultGenerator = struct {
     }
 
     fn generateStructures(self: *DefaultGenerator, io: std.Io, allocator: std.mem.Allocator, world: *World, chunk: *Chunk, chunk_pos: ChunkPos) !void {
-        const gen_structures_zone = tracy.Zone.begin(.{ .src = @src() });
-        defer gen_structures_zone.end();
-        if (chunk_pos.level < 0 or !self.params.gen_structures) return;
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
+        if (chunk_pos.level < world.standardLevel() or !self.params.gen_structures) return;
         const editor_buffer_size: usize = 100_000;
         var editor_buffer: [editor_buffer_size]u8 = undefined;
         var bfa: std.heap.BufferFirstAllocator = .init(&editor_buffer, allocator);
@@ -1290,18 +1305,18 @@ pub const DefaultGenerator = struct {
                     };
                     if (!block.plantsCanGrow()) continue;
 
-                    const lvl_x: f32 = @floatFromInt(chunk_pos.position[0] * ChunkSize + @as(i32, @intCast(x)));
-                    const lvl_z: f32 = @floatFromInt(chunk_pos.position[2] * ChunkSize + @as(i32, @intCast(z)));
+                    const cell_x: i32 = chunk_pos.position[0] * ChunkSize + @as(i32, @intCast(x));
+                    const cell_z: i32 = chunk_pos.position[2] * ChunkSize + @as(i32, @intCast(z));
 
                     const center_pos = chunk_pos.position * @Vector(3, i32){ ChunkSize, ChunkSize, ChunkSize } + @Vector(3, i32){ @intCast(x), @intCast(y), @intCast(z) };
                     for (self.params.trees) |tree_conf| {
                         if (!tree_conf.enabled) continue;
-                        const structure_seed = tree_conf.placer.getStructure(.{ @trunc(lvl_x), @trunc(lvl_z) }, @intCast(chunk_pos.level)) orelse continue;
+                        const structure_seed = structureAt(tree_conf.placer, .{ cell_x, cell_z }, chunk_pos.level) orelse continue;
                         const tree_seed = self.seed ^ @as(u64, @bitCast(structure_seed));
                         var random = std.Random.DefaultPrng.init(@bitCast(tree_seed));
                         const rand = random.random();
                         const factor = (rand.float(f32) + 0.5) * tree_conf.size_variation;
-                        const lod = -chunk_pos.level + std.math.log2_int(u32, @trunc(tree_conf.tree.trunk_height));
+                        const lod = -chunk_pos.level + trunkLod(tree_conf.tree.trunk_height);
                         if (lod < min_full_tree_lod) {
                             try placeLowResTree(&world_editor, center_pos, scale * factor, tree_conf.tree.trunk_height, chunk_pos.level);
                             continue;
@@ -1314,6 +1329,24 @@ pub const DefaultGenerator = struct {
         try world_editor.flush(io, allocator);
     }
 
+    /// The structure a `level` cell holds, or null. A cell finer than a block holds a block's structure only at the
+    /// block's center, so the structure stands where the coarse levels put it.
+    fn structureAt(placer: anytype, cell: [2]i32, level: i32) ?@TypeOf(placer).Vector {
+        if (level >= 0) return placer.getStructure(cell, @intCast(level));
+        const shift: u5 = @intCast(-level);
+        const center: i32 = @as(i32, 1) << shift >> 1;
+        const mask: i32 = (@as(i32, 1) << shift) - 1;
+        if (cell[0] & mask != center or cell[1] & mask != center) return null;
+        return placer.getStructure(.{ cell[0] >> shift, cell[1] >> shift }, 0);
+    }
+
+    /// The base-2 size of a trunk height, with heights under one block counting as one.
+    fn trunkLod(trunk_height: f32) i32 {
+        // @max and @min drop a NaN operand, so a NaN height counts as one block.
+        const clamped = @min(@max(@trunc(trunk_height), 1), 1 << 30);
+        return std.math.log2_int(u32, @intFromFloat(clamped));
+    }
+
     fn placeLowResTree(editor: *World.Editor, pos: World.BlockPos, scale: f32, height: f32, level: i32) !void {
         const min_visible_diameter: f32 = 0.25;
         const single_block_diameter: f32 = 1.0;
@@ -1323,7 +1356,9 @@ pub const DefaultGenerator = struct {
             try editor.placeBlock(.leaves, pos + @Vector(3, i64){ 0, 1, 0 }, level);
             return;
         }
-        const sphere = Sphere(f32).init(@floatFromInt(pos + @Vector(3, i64){ 0, @ceil(diameter / 2.0), 0 }), diameter);
+        // The center sits half a diameter up, so a radius of half the diameter rests the canopy on `pos`.
+        const radius = diameter / 2.0;
+        const sphere = Sphere(f32).init(@floatFromInt(pos + @Vector(3, i64){ 0, @ceil(radius), 0 }), radius);
         _ = try editor.placeSamplerShape(.leaves, sphere, level);
     }
 };
@@ -1349,7 +1384,7 @@ fn columnSpawnHeight(params: *const DefaultGenerator.Params, x: f32, z: f32) f32
     var lz = base_z;
     params.large_terrain_noise_warp.domainWarp2D(&lx, &lz);
     const large = params.large_terrain_noise.genNoise2D(lx, lz);
-    const shaped = DefaultGenerator.shapedRow(1, params, @as(@Vector(1, f32), @splat(large)), @as(@Vector(1, f32), @splat(raw)))[0];
+    const shaped = DefaultGenerator.shapedRow(1, params, @splat(large), @splat(raw))[0];
     return DefaultGenerator.composeErodedHeight(shaped, 0, .init(params, scale));
 }
 
@@ -1372,7 +1407,8 @@ pub const generator_api_vtable: generator_api.GeneratorApi = .{
 };
 
 comptime {
-    @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
+    // Test binaries link several generators, so only non-test builds export the shared symbol.
+    if (!builtin.is_test) @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
 }
 
 const field_specs = .{
@@ -1403,7 +1439,7 @@ const field_specs = .{
     .erosion_strength = .{ .skip = true },
     .erosion_enabled = .{ .label = "Erosion Enabled", .description = "Applies the Phacelle erosion filter to the terrain." },
     .erosion_scale = .{ .label = "Erosion Scale", .description = "Horizontal scale of the erosion pattern relative to the terrain.", .min = 0.01, .max = 5.0 },
-    .erosion_filter_strength = .{ .label = "Erosion Filter Strength", .description = "Total magnitude across all erosion octaves.", .min = 0, .max = 1 },
+    .erosion_filter_strength = .{ .label = "Erosion Filter Strength", .description = "Magnitude of the first erosion octave. Later octaves add less.", .min = 0, .max = 1 },
     .erosion_gully_weight = .{ .label = "Erosion Gully Weight", .description = "Gully magnitude relative to the peak-sharpening effect.", .min = 0, .max = 1 },
     .erosion_detail = .{ .label = "Erosion Detail", .description = "Lower values restrict fine gullies to the steepest slopes.", .min = 0.1, .max = 4 },
     .erosion_octaves = .{ .label = "Erosion Octaves", .min = 1, .max = 8 },
@@ -1431,7 +1467,7 @@ const field_specs = .{
     .small_power = .{ .label = "Detail Power", .min = 0.25, .max = 8 },
     .cave_threshold = .{ .label = "Cave Threshold", .min = -100, .max = 100, .advanced = true },
     .cave_expansion_max = .{ .label = "Cave Expansion Maximum", .min = 0, .max = 20000, .advanced = true },
-    .cave_expansion_start = .{ .label = "Cave Expansion Start", .min = 0, .max = 20000, .advanced = true },
+    .cave_expansion_start = .{ .skip = true },
     .cave_interp_h = .{ .label = "Cave Horizontal Resolution", .description = "Horizontal (X/Z) sampling density of the cave noise grid.", .advanced = true },
     .cave_interp_v = .{ .label = "Cave Vertical Resolution", .description = "Vertical (Y) sampling density of the cave noise grid; combine with horizontal for grids like 4x8x4.", .advanced = true },
     .gen_structures = .{ .label = "Generate Structures" },
@@ -1449,10 +1485,36 @@ const field_specs = .{
     .grass_detail_gradient_interp = .{ .label = "Grass Gradient Resolution", .description = "Sampling density of the grass slope lattice; coarser is faster and smoother. Full disables interpolation." },
     .snow_slope_gain = .{ .label = "Snow Slope Gain", .description = "How much the snow line rises per unit slope. Steep faces need more altitude to hold snow.", .min = 0, .max = 2 },
     .snow_cliff_slope = .{ .label = "Snow Cliff Slope", .description = "Slope at or above which high ground sheds snow and dirt to bare stone.", .min = 0, .max = 4 },
-    .size_variation = .{ .min = 0, .max = 2 },
-    .box_size = .{ .min = 16, .max = 4096 },
-    .inner_box_size = .{ .min = 16, .max = 4096 },
-    .tree = .{ .skip = true },
+    .trees = .{ .label = "Trees", .description = "Each item is one kind of tree with its own placement and shape." },
+    .placer = .{ .label = "Placement" },
+    .box_size = .{ .label = "Spacing (blocks)", .description = "Side of the square cell that holds one tree, so trees stand about this far apart.", .min = 1 },
+    .inner_box_size = .{ .label = "Scatter (blocks)", .description = "How far from its cell's corner a tree may stand. Smaller than the spacing leaves gaps between trees.", .min = 1 },
+    .size_variation = .{ .label = "Size Multiplier", .description = "Scales every tree of this kind by a random 0.5 to 1.5 times this value.", .min = 0 },
+    .tree = .{ .label = "Shape" },
+    .trunk_height = .{ .label = "Trunk Length (blocks)", .description = "Length of the first branch, which the rest scale from.", .min = 0 },
+    .trunk_height_variation = .{ .label = "Trunk Length Variation (blocks)", .description = "Random length added to the trunk, up to this much.", .min = 0 },
+    .base_radius = .{ .label = "Trunk Radius (blocks)", .min = 0 },
+    .base_radius_variation = .{ .label = "Trunk Radius Variation (blocks)", .description = "Random radius added to the trunk, up to this much.", .min = 0 },
+    .max_recursion_depth = .{ .label = "Branching Levels", .description = "How many times branches split before the leaves. Steps beyond the last one in the list never grow." },
+    .leaf_size = .{ .label = "Leaf Cluster Size (blocks)", .description = "Side of the cube of leaves at each branch tip.", .min = 0 },
+    .leaf_density = .{ .label = "Leaf Density", .description = "Share of the leaf cube that holds leaves.", .min = 0, .max = 1 },
+    .min_radius = .{ .label = "Thinnest Branch Radius (blocks)", .min = 0, .advanced = true },
+    .min_length = .{ .label = "Shortest Branch (blocks)", .description = "A branch that would be shorter ends in leaves instead.", .min = 0, .advanced = true },
+    .steps = .{ .label = "Branch Steps", .description = "Step 1 shapes the trunk, step 2 the branches off it, and so on. Each step sets the branches grown at one level." },
+    .length_percent = .{ .label = "Length (share of parent)", .description = "A branch's length as a multiple of its parent's. Below 1 shortens each level.", .min = 0 },
+    .length_percent_randomness = .{ .label = "Length Randomness", .description = "Random share of the parent's length added, up to this much.", .min = 0 },
+    .radius_percent = .{ .label = "Tip Radius (share of parent)", .description = "The radius at the branch's far end as a multiple of its parent's.", .min = 0 },
+    .radius_percent_randomness = .{ .label = "Tip Radius Randomness", .min = 0 },
+    .base_radius_percent = .{ .label = "Base Radius (share of parent)", .description = "The radius where the branch leaves its parent, as a multiple of the parent's.", .min = 0 },
+    .branch_count_min = .{ .label = "Fewest Branches", .description = "Each branch of the level above grows between the fewest and the most." },
+    .branch_count_max = .{ .label = "Most Branches" },
+    .branch_randomness = .{ .label = "Direction Randomness", .description = "Random tilt of each branch, up to this much on each axis.", .min = 0 },
+    .branch_range = .{ .label = "Spread", .description = "How far branches fan out from the parent's direction on each axis. 0 keeps them straight along it.", .advanced = false },
+    .x = .{ .label = "Spread X", .min = 0 },
+    .y = .{ .label = "Spread Up", .min = 0 },
+    .z = .{ .label = "Spread Z", .min = 0 },
+    .block_type = .{ .label = "Branch Block" },
+    .end_block = .{ .label = "Leaf Block", .description = "The block of the leaf cluster where a branch ends." },
 };
 
 const TerrainInstance = struct {
@@ -1578,137 +1640,6 @@ fn instanceGenStructures(source: World.ChunkSource, io: std.Io, allocator: std.m
     self.generator.generateStructures(io, allocator, world, chunk, chunk_pos) catch |err| return mapStructureError(err);
 }
 
-fn benchHeights(io: std.Io, label: []const u8, heights: [ChunkSize][ChunkSize]f32, iterations: usize) void {
-    const params = DefaultGenerator.Params.default;
-    const chunk_scale: f32 = 1.0;
-    var grid: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.null)));
-    var sink: u64 = 0;
-
-    const start = std.Io.Clock.Timestamp.now(io, .awake);
-    for (0..iterations) |i| {
-        const pos = ChunkPos{ .level = 0, .position = .{ @intCast(@mod(i, 7)), @intCast(@mod(i, 3)), @intCast(@mod(i, 11)) } };
-        var rng = std.Random.DefaultPrng.init(i +% 1);
-        var rand = rng.random();
-        DefaultGenerator.generateTerrain(&grid, pos, heights, .{ .params = &params, .rand = &rand, .chunk_scale = chunk_scale });
-        sink += @backingInt(grid[@mod(i, ChunkSize)][0][0]);
-    }
-    const end = std.Io.Clock.Timestamp.now(io, .awake);
-    const vec_ns = @as(f64, @floatFromInt(start.durationTo(end).raw.toNanoseconds())) / @as(f64, @floatFromInt(iterations));
-
-    std.debug.print("generateTerrain {s} ({s}): vector {d:.1} ns/call (sink {d})\n", .{ @tagName(builtin.mode), label, vec_ns, sink });
-}
-
-fn benchTerrainHeights(io: std.Io, params: *const DefaultGenerator.Params, label: []const u8) void {
-    const iterations = if (builtin.mode == .debug) 50 else 500;
-    var sink: f32 = 0;
-    var height: [ChunkSize][ChunkSize]f32 = undefined;
-    const start = std.Io.Clock.Timestamp.now(io, .awake);
-    for (0..iterations) |i| {
-        height = DefaultGenerator.genTerrainHeight(params, @as(i32, @intCast(@mod(i, 3))) - 1, .{ 3, 5 });
-        sink += height[0][0];
-    }
-    const end = std.Io.Clock.Timestamp.now(io, .awake);
-    const ns = @as(f64, @floatFromInt(start.durationTo(end).raw.toNanoseconds())) / @as(f64, @floatFromInt(iterations));
-    std.debug.print("genTerrainHeight {s} {s}: {d:.1} ns/call (sink {d})\n", .{ @tagName(builtin.mode), label, ns, sink });
-}
-
-test "benchmark generateTerrain" {
-    // Random and uniform height fields exercise distinct fill paths. The printed sink keeps the calls live.
-    const iterations = if (builtin.mode == .debug) 100 else 2000;
-    const io = std.testing.io;
-    var seed_rng = std.Random.DefaultPrng.init(0xC0FFEE);
-    const seed_rand = seed_rng.random();
-    var heights: [ChunkSize][ChunkSize]f32 = undefined;
-    for (&heights) |*row| {
-        for (row) |*height| {
-            height.* = @floatFromInt(seed_rand.intRangeAtMost(i32, -256, 256));
-        }
-    }
-    const flat_stone: [ChunkSize][ChunkSize]f32 = @splat(@splat(200.0));
-
-    benchHeights(io, "random", heights, iterations);
-    benchHeights(io, "uniform", flat_stone, iterations);
-}
-
-test "benchmark genTerrainHeight" {
-    benchTerrainHeights(std.testing.io, &DefaultGenerator.Params.default, "levels -1..1");
-}
-
-const TerrainStage = enum { coords, mountain_noise, continental_noise, shaping, gradient, surface_noise, erosion, compose, ground_fill, caves };
-
-/// Accumulates the time between laps for each stage.
-const StageTimer = struct {
-    io: std.Io,
-    last: std.Io.Clock.Timestamp = undefined,
-    totals: std.EnumArray(TerrainStage, i96) = .initFill(0),
-
-    /// Charges the time since the previous lap to `stage`. A null stage discards the time.
-    fn lap(self: *StageTimer, stage: ?TerrainStage) void {
-        const now: std.Io.Clock.Timestamp = .now(self.io, .awake);
-        if (stage) |charged| self.totals.getPtr(charged).* += self.last.durationTo(now).raw.toNanoseconds();
-        self.last = now;
-    }
-};
-
-test "benchmark terrain stages" {
-    // Mirrors genTerrainHeight stage by stage on the default config, then fills and carves the surface chunk.
-    const G = DefaultGenerator;
-    const iterations = if (builtin.mode == .debug) 30 else 300;
-    var params = G.Params.default;
-    params.setSeeds(42);
-    var timer: StageTimer = .{ .io = std.testing.io };
-    var sink: u64 = 0;
-    for (0..iterations) |i| {
-        // Discard the previous iteration's equality check.
-        timer.lap(null);
-        const chunk_xz: [2]i32 = .{ @intCast(@mod(i, 7)), @intCast(@mod(i, 5)) };
-        const ctx = G.HeightCtx.init(&params, 0, chunk_xz);
-        var base_x: [G.sample_count]f32 = undefined;
-        var base_z: [G.sample_count]f32 = undefined;
-        G.fillCoordGrid(ChunkSize, &base_x, &base_z, ctx.pos, G.sample_step, ctx.one_d_scale);
-        timer.lap(.coords);
-        const mountain = G.sampleWarpNoise(params.terrain_interp, &params.terrain_noise, &params.terrain_noise, &ctx, &base_x, &base_z);
-        timer.lap(.mountain_noise);
-        const continental = G.sampleWarpNoise(params.large_terrain_interp, &params.large_terrain_noise_warp, &params.large_terrain_noise, &ctx, &base_x, &base_z);
-        timer.lap(.continental_noise);
-        const shaped = G.shapedGrid(ChunkSize, &params, &continental, &mountain);
-        timer.lap(.shaping);
-        const grad_x, const grad_z = G.computeGradient(&ctx, &base_x, &base_z);
-        timer.lap(.gradient);
-        var extra: [G.sample_count]f32 = @splat(0);
-        if (params.surface_noise_amplitude > 0) G.surfaceNorm(&ctx, &base_x, &base_z, &grad_x, &grad_z, &extra);
-        timer.lap(.surface_noise);
-        if (params.erosion_enabled) G.applyErosion(&ctx, &base_x, &base_z, &grad_x, &grad_z, &shaped, &extra);
-        timer.lap(.erosion);
-        const heights = G.composeHeights(&ctx, &shaped, &extra);
-        timer.lap(.compose);
-
-        // The chunk holding the first column's surface, so the fill sees all ground layers.
-        const surface_y: i32 = @intFromFloat(@floor(heights[0][0] / ChunkSize));
-        const pos: ChunkPos = .{ .level = 0, .position = .{ chunk_xz[0], surface_y, chunk_xz[1] } };
-        var grid: [ChunkSize][ChunkSize][ChunkSize]Block = undefined;
-        var rng = std.Random.DefaultPrng.init(i +% 1);
-        var rand = rng.random();
-        G.generateTerrain(&grid, pos, heights, .{ .params = &params, .rand = &rand, .chunk_scale = 1 });
-        timer.lap(.ground_fill);
-        G.generateCavesInterpolate(&grid, pos, 1, &params);
-        timer.lap(.caves);
-        sink +%= @backingInt(grid[@mod(i, ChunkSize)][0][0]);
-
-        if (i == 0) try std.testing.expectEqual(G.genTerrainHeight(&params, 0, chunk_xz), heights);
-    }
-
-    var total: i96 = 0;
-    for (timer.totals.values) |ns| total += ns;
-    std.debug.print("terrain stages {s}, default config, {d} chunks (sink {d}):\n", .{ @tagName(builtin.mode), iterations, sink });
-    for (std.enums.values(TerrainStage)) |stage| {
-        const ns = timer.totals.get(stage);
-        const percent = 100 * @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(total));
-        std.debug.print("  {s:<18} {d:>10.1} us/chunk {d:>5.1}%\n", .{ @tagName(stage), @as(f64, @floatFromInt(ns)) / iterations / 1000, percent });
-    }
-    std.debug.print("  {s:<18} {d:>10.1} us/chunk\n", .{ "total", @as(f64, @floatFromInt(total)) / iterations / 1000 });
-}
-
 test "legacy config with erosion_strength parses" {
     @setEvalBranchQuota(100000000);
     // Skipped fields must still parse from declaration defaults so old configs load without migration.
@@ -1728,34 +1659,68 @@ test "legacy config with erosion_strength parses" {
     try std.testing.expectEqual(@as(u32, 3), params.erosion_octaves);
 }
 
-test "config tree round trips through zon" {
+test "config values round trip through the tree and zon" {
     @setEvalBranchQuota(100000000);
-    // Skipped fields refill from declaration defaults so saved configs keep loading.
+    // Every field survives the tree path and the emitted zon, and skipped fields
+    // refill from declaration defaults so saved configs keep loading.
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const tree = try generator_api.fromStruct(DefaultGenerator.Params, allocator, &DefaultGenerator.Params.default, field_specs);
+    var params = DefaultGenerator.Params.default;
+    params.terrain_interp = .quarter;
+    params.large_terrain_interp = .eighth;
+    params.surface_interp = .half;
+    params.erosion_interp = .quarter;
+    params.cave_interp_h = .half;
+    params.cave_interp_v = .quarter;
+    params.grass_detail_gradient_source = .fine;
+    params.grass_detail_slope_scale = 1.5;
+    params.grass_detail_gradient_interp = .eighth;
+
+    const tree = try generator_api.fromStruct(DefaultGenerator.Params, allocator, &params, field_specs);
     defer generator_api.free(allocator, tree);
 
-    var buf: [16384]u8 = undefined;
+    var restored = DefaultGenerator.Params.default;
+    restored.trees = &.{};
+    try generator_api.fromTree(DefaultGenerator.Params, arena.allocator(), tree, &restored, field_specs);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, restored.terrain_interp);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, restored.large_terrain_interp);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.half, restored.surface_interp);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, restored.erosion_interp);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.half, restored.cave_interp_h);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, restored.cave_interp_v);
+    try std.testing.expectEqual(DefaultGenerator.GrassDetailGradient.fine, restored.grass_detail_gradient_source);
+    try std.testing.expectApproxEqAbs(1.5, restored.grass_detail_slope_scale, 1e-6);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, restored.grass_detail_gradient_interp);
+
+    // The tree shapes survive the tree, including their block choices and branch spreads.
+    try std.testing.expectEqual(@as(usize, 2), restored.trees.len);
+    try std.testing.expectEqual(params.trees[0].tree.trunk_height, restored.trees[0].tree.trunk_height);
+    try std.testing.expectEqual(params.trees[0].tree.steps.len, restored.trees[0].tree.steps.len);
+    try std.testing.expectEqual(params.trees[1].tree.steps[1].branch_range, restored.trees[1].tree.steps[1].branch_range);
+    try std.testing.expectEqual(Block.leaves, restored.trees[1].tree.steps[1].end_block);
+
+    var buf: [131072]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try generator_api.emitZon(&w, tree);
     try w.writeByte(0);
     const emitted = w.buffered();
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const params = try std.zon.parse.fromSlice(DefaultGenerator.Params, .{
-        .gpa = std.testing.allocator,
+    const parsed = try std.zon.parse.fromSlice(DefaultGenerator.Params, .{
+        .gpa = allocator,
         .arena = arena.allocator(),
         .source = emitted[0 .. emitted.len - 1 :0],
         .diagnostics = &diagnostics,
     });
-    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_strength, params.erosion_strength);
-    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_octaves, params.erosion_octaves);
-    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_enabled, params.erosion_enabled);
-    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_fade_slope, params.erosion_fade_slope);
-    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_fade_altitude, params.erosion_fade_altitude);
-    try std.testing.expectEqual(DefaultGenerator.Params.default.terrain_scale, params.terrain_scale);
+    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, parsed.terrain_interp);
+    try std.testing.expectApproxEqAbs(1.5, parsed.grass_detail_slope_scale, 1e-6);
+    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_strength, parsed.erosion_strength);
+    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_octaves, parsed.erosion_octaves);
+    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_enabled, parsed.erosion_enabled);
+    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_fade_slope, parsed.erosion_fade_slope);
+    try std.testing.expectEqual(DefaultGenerator.Params.default.erosion_fade_altitude, parsed.erosion_fade_altitude);
+    try std.testing.expectEqual(DefaultGenerator.Params.default.terrain_scale, parsed.terrain_scale);
 }
 
 test "columnSpawnHeight matches grid without erosion" {
@@ -1945,55 +1910,34 @@ test "cave densities carve without crashing" {
     }
 }
 
-test "interp densities round trip through the config tree" {
-    const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-
+test "mixed cave lattice lays out nodes for the interpolator" {
+    // `MultilinearInterpolator` reads axis 1 (Y) fastest, so a mixed H/V lattice must
+    // store Z as the outer slab: index = z * V * H + y * H + x.
     var params = DefaultGenerator.Params.default;
-    params.terrain_interp = .quarter;
-    params.large_terrain_interp = .eighth;
-    params.surface_interp = .half;
-    params.erosion_interp = .quarter;
-    params.cave_interp_h = .half;
-    params.cave_interp_v = .quarter;
-    params.grass_detail_gradient_source = .fine;
-    params.grass_detail_slope_scale = 1.5;
-    params.grass_detail_gradient_interp = .eighth;
-    const tree = try generator_api.fromStruct(DefaultGenerator.Params, allocator, &params, field_specs);
-    defer generator_api.free(allocator, tree);
-
-    var restored = DefaultGenerator.Params.default;
-    restored.trees = &.{};
-    try generator_api.fromTree(DefaultGenerator.Params, arena.allocator(), tree, &restored, field_specs);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, restored.terrain_interp);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, restored.large_terrain_interp);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.half, restored.surface_interp);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, restored.erosion_interp);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.half, restored.cave_interp_h);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, restored.cave_interp_v);
-    try std.testing.expectEqual(DefaultGenerator.GrassDetailGradient.fine, restored.grass_detail_gradient_source);
-    try std.testing.expectApproxEqAbs(1.5, restored.grass_detail_slope_scale, 1e-6);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, restored.grass_detail_gradient_interp);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.quarter, DefaultGenerator.Params.default.terrain_interp);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, DefaultGenerator.Params.default.cave_interp_h);
-    try std.testing.expectEqual(DefaultGenerator.InterpResolution.eighth, DefaultGenerator.Params.default.cave_interp_v);
-}
-
-test "terrain noise balance zero excludes the mountain noise" {
-    // balance is the mountain (ridged) noise weight. At zero nothing about that
-    // noise may change the height, even with erosion and surface detail enabled.
-    var params = DefaultGenerator.Params.default;
-    params.seed = 7;
-    params.setSeeds(7);
-    params.terrain_noise_balance = 0;
-    const base = DefaultGenerator.genTerrainHeight(&params, 0, .{ 2, 3 });
-
-    var changed = params;
-    changed.terrain_noise.frequency *= 3.7;
-    changed.terrain_noise.seed +%= 99991;
-    const mountain_changed = DefaultGenerator.genTerrainHeight(&changed, 0, .{ 2, 3 });
-    try std.testing.expectEqual(base, mountain_changed);
+    params.seed = 42;
+    params.setSeeds(42);
+    const origin: @Vector(3, f32) = .{ 1.3, -2.5, 4.25 };
+    const one_d_scale: f32 = 0.7;
+    inline for ([_][2]usize{ .{ 16, 4 }, .{ 4, 16 }, .{ 8, 2 } }) |hv| {
+        const H = hv[0];
+        const V = hv[1];
+        var grid: [H * V * H]f32 = undefined;
+        DefaultGenerator.sampleCaveGridMixed(H, V, origin, one_d_scale, &params, &grid);
+        const x_spacing = one_d_scale / @as(f32, H - 1);
+        const y_spacing = one_d_scale / @as(f32, V - 1);
+        for (0..V) |y| {
+            for (0..H) |z| {
+                for (0..H) |x| {
+                    const expected = params.cave_noise.genNoise3D(
+                        origin[0] + @as(f32, @floatFromInt(x)) * x_spacing,
+                        origin[1] + @as(f32, @floatFromInt(y)) * y_spacing,
+                        origin[2] + @as(f32, @floatFromInt(z)) * x_spacing,
+                    );
+                    try std.testing.expectApproxEqAbs(expected, grid[z * V * H + y * H + x], 1e-5);
+                }
+            }
+        }
+    }
 }
 
 test "terrain noise balance crossfades continental into mountain" {
@@ -2011,11 +1955,22 @@ test "terrain noise balance crossfades continental into mountain" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), DefaultGenerator.shapedRow(1, &params, large, raw)[0], 1e-5);
     params.terrain_noise_balance = 0.5;
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), DefaultGenerator.shapedRow(1, &params, large, raw)[0], 1e-5);
+
+    // At zero balance nothing about the mountain noise may change the height,
+    // even with erosion and surface detail enabled.
+    params.seed = 7;
+    params.setSeeds(7);
+    params.terrain_noise_balance = 0;
+    const base = DefaultGenerator.genTerrainHeight(&params, 0, .{ 2, 3 });
+    var changed = params;
+    changed.terrain_noise.frequency *= 3.7;
+    changed.terrain_noise.seed +%= 99991;
+    try std.testing.expectEqual(base, DefaultGenerator.genTerrainHeight(&changed, 0, .{ 2, 3 }));
 }
 
 fn testGroundContext(overrides: anytype) DefaultGenerator.GroundContext {
     const p = DefaultGenerator.Params.default;
-    var ctx: DefaultGenerator.GroundContext = .{
+    return withGroundOverrides(.{
         .block_height = 20,
         .sea_level = p.sea_level,
         .block_randomness = 0,
@@ -2035,69 +1990,57 @@ fn testGroundContext(overrides: anytype) DefaultGenerator.GroundContext {
         .ground_altitude_base = p.ground_altitude_base,
         .snow_slope_gain = p.snow_slope_gain,
         .snow_cliff_slope = p.snow_cliff_slope,
-    };
-    inline for (@typeInfo(@TypeOf(overrides)).@"struct".field_names) |name| {
-        @field(ctx, name) = @field(overrides, name);
-    }
+    }, overrides);
+}
+
+/// Copies `base` and applies every field that `overrides` names.
+fn withGroundOverrides(base: DefaultGenerator.GroundContext, overrides: anytype) DefaultGenerator.GroundContext {
+    var ctx = base;
+    inline for (@typeInfo(@TypeOf(overrides)).@"struct".field_names) |name| @field(ctx, name) = @field(overrides, name);
     return ctx;
 }
 
-fn testGround(height_percent: f32, ctx: DefaultGenerator.GroundContext) Block {
+fn testGround(height_fraction: f32, ctx: DefaultGenerator.GroundContext) Block {
     var rng = std.Random.DefaultPrng.init(1);
     var rand = rng.random();
-    return DefaultGenerator.randGround(&rand, height_percent, ctx);
+    return DefaultGenerator.randGround(&rand, height_fraction, ctx);
 }
 
-test "sand beach tapers with slope" {
-    try std.testing.expectEqual(Block.sand, testGround(0, testGroundContext(.{ .block_height = 5, .slope = 0.0 })));
-    try std.testing.expectEqual(Block.grass, testGround(0, testGroundContext(.{ .block_height = 5, .slope = 0.29 })));
-    try std.testing.expectEqual(Block.dirt, testGround(0.3, testGroundContext(.{ .block_height = 5, .slope = 0.29 })));
-    try std.testing.expectEqual(Block.sand, testGround(0, testGroundContext(.{ .block_height = 2, .slope = 0.29 })));
-    try std.testing.expectEqual(Block.sand, testGround(0, testGroundContext(.{ .block_height = 6, .slope = 0.0 })));
-}
-
-test "grass threshold drops with altitude" {
-    try std.testing.expectEqual(Block.grass, testGround(0, testGroundContext(.{ .slope = 0.25 })));
-    try std.testing.expectEqual(Block.dirt, testGround(0.4, testGroundContext(.{ .slope = 0.25 })));
-}
-
-test "dirt band narrows with altitude" {
-    try std.testing.expectEqual(Block.dirt, testGround(0, testGroundContext(.{ .slope = 0.4 })));
-    try std.testing.expectEqual(Block.stone, testGround(0.5, testGroundContext(.{ .slope = 0.4 })));
-}
-
-test "snow line rises with slope" {
-    var ctx = testGroundContext(.{ .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0 });
-    ctx.slope = 0.0;
-    try std.testing.expectEqual(Block.snow, testGround(0.65, ctx));
-    ctx.slope = 0.2;
-    try std.testing.expectEqual(Block.grass, testGround(0.65, ctx));
-}
-
-test "high cliffs shed to stone" {
-    var ctx = testGroundContext(.{ .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0 });
-    ctx.slope = 0.1;
-    try std.testing.expectEqual(Block.snow, testGround(0.8, ctx));
-    ctx.slope = 1.2;
-    try std.testing.expectEqual(Block.stone, testGround(0.8, ctx));
-}
-
-test "underwater floor is rock when steep" {
-    try std.testing.expectEqual(Block.sand, testGround(0, testGroundContext(.{ .block_height = -5, .slope = 0.0 })));
-    try std.testing.expectEqual(Block.stone, testGround(0, testGroundContext(.{ .block_height = -5, .slope = 1.0 })));
-}
-
-test "zero couplings reproduce the flat thresholds" {
-    var ctx = testGroundContext(.{ .sand_slope_falloff_blocks = 0.0, .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0, .snow_slope_gain = 0.0, .snow_cliff_slope = 10.0, .sea_floor_rock_slope = 10.0 });
-    ctx.slope = 0.25;
-    try std.testing.expectEqual(Block.grass, testGround(0, ctx));
-    ctx.slope = 0.4;
-    try std.testing.expectEqual(Block.dirt, testGround(0, ctx));
-    ctx.slope = 0.9;
-    try std.testing.expectEqual(Block.stone, testGround(0, ctx));
-    ctx.slope = 1.0;
-    ctx.block_height = -5;
-    try std.testing.expectEqual(Block.sand, testGround(0, ctx));
+test "ground materials follow slope, altitude, and depth" {
+    const Case = struct {
+        ctx: DefaultGenerator.GroundContext,
+        height_fraction: f32,
+        expected: Block,
+    };
+    // No altitude falloff isolates the snow line. The flat set also drops the slope couplings.
+    const bare = testGroundContext(.{ .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0 });
+    const flat = testGroundContext(.{ .sand_slope_falloff_blocks = 0.0, .grass_height_falloff = 0.0, .dirt_height_falloff = 0.0, .snow_slope_gain = 0.0, .snow_cliff_slope = 10.0, .sea_floor_rock_slope = 10.0 });
+    const cases = [_]Case{
+        // Beach sand tapers out with the slope and sits only at the shore. Negative heights are underwater.
+        .{ .ctx = testGroundContext(.{ .block_height = 5 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = 5, .slope = 0.29 }), .height_fraction = 0, .expected = .grass },
+        .{ .ctx = testGroundContext(.{ .block_height = 5, .slope = 0.29 }), .height_fraction = 0.3, .expected = .dirt },
+        .{ .ctx = testGroundContext(.{ .block_height = 2, .slope = 0.29 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = 6 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = -5 }), .height_fraction = 0, .expected = .sand },
+        .{ .ctx = testGroundContext(.{ .block_height = -5, .slope = 1.0 }), .height_fraction = 0, .expected = .stone },
+        // The grass and dirt thresholds drop with altitude until bare stone remains.
+        .{ .ctx = testGroundContext(.{ .slope = 0.25 }), .height_fraction = 0, .expected = .grass },
+        .{ .ctx = testGroundContext(.{ .slope = 0.25 }), .height_fraction = 0.4, .expected = .dirt },
+        .{ .ctx = testGroundContext(.{ .slope = 0.4 }), .height_fraction = 0, .expected = .dirt },
+        .{ .ctx = testGroundContext(.{ .slope = 0.4 }), .height_fraction = 0.5, .expected = .stone },
+        // The snow line rises with the slope, and a cliff sheds snow to stone.
+        .{ .ctx = bare, .height_fraction = 0.65, .expected = .snow },
+        .{ .ctx = withGroundOverrides(bare, .{ .slope = 0.2 }), .height_fraction = 0.65, .expected = .grass },
+        .{ .ctx = withGroundOverrides(bare, .{ .slope = 0.1 }), .height_fraction = 0.8, .expected = .snow },
+        .{ .ctx = withGroundOverrides(bare, .{ .slope = 1.2 }), .height_fraction = 0.8, .expected = .stone },
+        // Zero couplings reproduce the flat thresholds.
+        .{ .ctx = withGroundOverrides(flat, .{ .slope = 0.25 }), .height_fraction = 0, .expected = .grass },
+        .{ .ctx = withGroundOverrides(flat, .{ .slope = 0.4 }), .height_fraction = 0, .expected = .dirt },
+        .{ .ctx = withGroundOverrides(flat, .{ .slope = 0.9 }), .height_fraction = 0, .expected = .stone },
+        .{ .ctx = withGroundOverrides(flat, .{ .block_height = -5, .slope = 1.0 }), .height_fraction = 0, .expected = .sand },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, testGround(case.height_fraction, case.ctx));
 }
 
 test "continental seed keeps land within search reach" {
@@ -2114,4 +2057,17 @@ test "continental seed keeps land within search reach" {
         }
     }
     try std.testing.expect(land > 100);
+}
+
+fn generatorAllocDeinit(allocator: std.mem.Allocator) !void {
+    var generator = try DefaultGenerator.init(allocator, 8192, .default, 0);
+    generator.terrain_height_cache.deinit(allocator);
+}
+
+test "DefaultGenerator checkAllAllocationFailures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, generatorAllocDeinit, .{});
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

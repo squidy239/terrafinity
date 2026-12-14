@@ -7,83 +7,52 @@ const DeviceProxy = vk.DeviceProxy;
 const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
 const core = @import("../core.zig");
 const gpu = @import("../gpu.zig");
+const Csm = @import("../shadow/Csm.zig");
+pub const MoonTexture = @import("MoonTexture.zig");
 
 const sky_vert_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_vert_spv")));
 const sky_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("sky_frag_spv")));
 
-pub const max_planets: usize = 4;
+const Vec3f = Csm.Vec3f;
 
-const degrees_per_circle: f32 = 360.0;
 const min_day_length_sec: f32 = 0.001;
 
 /// Tunable sky values stored in RenderOptions. Plain arrays (no vectors) so the config can
-/// be serialized to zon and edited through the struct_ui without layout concerns.
+/// be serialized to zon and edited through the struct_ui without layout concerns. Every field has a declaration
+/// default, so configs saved before a field existed still parse.
 pub const SkyConfig = struct {
-    sun_color: [4]f32,
-    sun_glow_color: [4]f32,
-    sun_angular_radius: f32,
-    sun_glow_power: f32,
-    sun_intensity: f32,
-    moon_color: [4]f32,
-    moon_angular_radius: f32,
-    moon_phase: f32,
-    planet_dirs: [max_planets][4]f32,
-    planet_colors: [max_planets][4]f32,
-    planet_radii: [max_planets]f32,
-    planet_count: f32,
-    star_density: f32,
-    star_seed: f32,
-    star_brightness_min: f32,
-    star_brightness_max: f32,
-    zenith_color: [4]f32,
-    horizon_color: [4]f32,
-    ground_color: [4]f32,
-    sun_scatter: [4]f32,
-    transition_power: f32,
-    exposure: f32,
-
-    pub fn default() SkyConfig {
-        return .{
-            .sun_color = .{ 1.0, 0.95, 0.85, 0.0 },
-            .sun_glow_color = .{ 1.0, 0.6, 0.3, 0.0 },
-            .sun_angular_radius = std.math.degreesToRadians(2.0),
-            .sun_glow_power = 400.0,
-            .sun_intensity = 1.2,
-            .moon_color = .{ 0.9, 0.9, 0.95, 0.0 },
-            .moon_angular_radius = std.math.degreesToRadians(1.4),
-            .moon_phase = 1.0,
-            .planet_dirs = .{
-                .{ 0.7, 0.2, 0.4, 0.0 },
-                .{ -0.6, 0.35, -0.2, 0.0 },
-                .{ 0.1, -0.4, 0.8, 0.0 },
-                .{ 0.5, 0.0, -0.7, 0.0 },
-            },
-            .planet_colors = .{
-                .{ 0.8, 0.6, 0.4, 0.0 },
-                .{ 0.5, 0.7, 0.9, 0.0 },
-                .{ 0.9, 0.5, 0.5, 0.0 },
-                .{ 0.6, 0.8, 0.6, 0.0 },
-            },
-            .planet_radii = .{ std.math.degreesToRadians(0.6), std.math.degreesToRadians(0.4), std.math.degreesToRadians(0.5), std.math.degreesToRadians(0.3) },
-            .planet_count = 0,
-            .star_density = 55.0,
-            .star_seed = 1.0,
-            .star_brightness_min = 0.02,
-            .star_brightness_max = 0.9,
-            // Colors are written directly to the UNORM swapchain, so they are display-ready
-            // values (not linear). Kept saturated so the day sky reads clearly blue, never white.
-            .zenith_color = .{ 0.1, 0.32, 0.85, 0.0 },
-            .horizon_color = .{ 0.35, 0.58, 0.9, 0.0 },
-            .ground_color = .{ 0.35, 0.32, 0.3, 0.0 },
-            .sun_scatter = .{ 0.9, 0.5, 0.2, 0.0 },
-            .transition_power = 1.0,
-            .exposure = 1.0,
-        };
-    }
+    sun_color: [4]f32 = .{ 1.0, 0.95, 0.85, 0.0 },
+    sun_glow_color: [4]f32 = .{ 1.0, 0.6, 0.3, 0.0 },
+    sun_angular_radius: f32 = 0.05,
+    sun_glow_power: f32 = 200.0,
+    sun_intensity: f32 = 1.32,
+    /// Pixels across the sun's disc. The disc and its glow are drawn in pixels of this size.
+    sun_pixels: f32 = 4,
+    moon_color: [4]f32 = .{ 0.9, 0.9, 0.95, 0.0 },
+    moon_angular_radius: f32 = 0.14,
+    /// The lit fraction of the moon's disc: 0 is new, 0.5 half, 1 full.
+    moon_phase: f32 = 0.68,
+    /// The light in shadow on terrain and volumes: 0 is pitch black, 1 is the texture at full brightness.
+    ambient: f32 = 0.2,
+    /// Direct sunlight brightness on terrain, before the elevation ramp and facing term.
+    sun_brightness: f32 = 1.25,
+    /// Direct moonlight brightness on terrain, on the same terms as the sun: equal values look like day.
+    moon_brightness: f32 = 0.42,
+    star_density: f32 = 55.0,
+    star_seed: f32 = 1.0,
+    star_brightness_min: f32 = 0.02,
+    star_brightness_max: f32 = 0.9,
+    // The sky writes these colors directly to the UNORM swapchain, so they are
+    // display-ready (not linear). Keep them saturated so the day sky reads blue.
+    zenith_color: [4]f32 = .{ 0.1, 0.32, 0.85, 0.0 },
+    horizon_color: [4]f32 = .{ 0.35, 0.58, 0.9, 0.0 },
+    ground_color: [4]f32 = .{ 0.35, 0.32, 0.3, 0.0 },
+    sun_scatter: [4]f32 = .{ 0.9, 0.5, 0.2, 0.0 },
+    transition_power: f32 = 1.0,
 };
 
-/// std430 storage-block layout mirrored by sky.frag. All vector members are vec4s so Zig
-/// and GLSL agree on 16-byte slots; the shader uses `.xyz`.
+/// std430 storage-block layout mirrored by sky.frag: all vector members are vec4s, so Zig and GLSL agree on
+/// 16-byte slots (the shader uses `.xyz`). `assembleParams` normalizes the derived directions and requires a unit `camera_front`.
 pub const SkyParams = extern struct {
     camera_front: [4]f32 align(16),
     camera_side: [4]f32 align(16),
@@ -96,14 +65,12 @@ pub const SkyParams = extern struct {
     sun_angular_radius: f32,
     sun_glow_power: f32,
     sun_intensity: f32,
+    sun_pixels: f32,
     moon_dir: [4]f32 align(16),
     moon_color: [4]f32 align(16),
     moon_angular_radius: f32,
     moon_phase: f32,
-    planet_dirs: [max_planets][4]f32 align(16),
-    planet_colors: [max_planets][4]f32 align(16),
-    planet_radii: [max_planets]f32,
-    planet_count: f32,
+    ambient: f32,
     star_density: f32,
     star_seed: f32,
     star_brightness_min: f32,
@@ -113,103 +80,74 @@ pub const SkyParams = extern struct {
     ground_color: [4]f32 align(16),
     sun_scatter: [4]f32 align(16),
     transition_power: f32,
-    exposure: f32,
+    /// How much daylight the sun gives, from `Csm.sunDayFromSunDir`.
+    day_factor: f32,
+    /// The direct sun and moon terms on terrain and volumes: each brightness times its own daylight ramp.
+    sun_light: f32,
+    moon_light: f32,
+    moon_texels: u64,
+    moon_size: u32,
 
-    /// GPU-side params from the user config. The camera block, sun, and moon directions are
-    /// per-frame data set by `assembleParams` and start as placeholders here.
-    pub fn fromConfig(cfg: SkyConfig) SkyParams {
-        return .{
-            .camera_front = .{ 0.0, 0.0, 1.0, 0.0 },
-            .camera_side = .{ 1.0, 0.0, 0.0, 0.0 },
-            .camera_up = .{ 0.0, 1.0, 0.0, 0.0 },
-            .tan_factor = 0.0,
-            .tan_half = 0.0,
-            .sun_dir = .{ 0.0, 1.0, 0.0, 0.0 },
-            .sun_color = cfg.sun_color,
-            .sun_glow_color = cfg.sun_glow_color,
-            .sun_angular_radius = cfg.sun_angular_radius,
-            .sun_glow_power = cfg.sun_glow_power,
-            .sun_intensity = cfg.sun_intensity,
-            .moon_dir = .{ 0.0, -1.0, 0.0, 0.0 },
-            .moon_color = cfg.moon_color,
-            .moon_angular_radius = cfg.moon_angular_radius,
-            .moon_phase = cfg.moon_phase,
-            .planet_dirs = cfg.planet_dirs,
-            .planet_colors = cfg.planet_colors,
-            .planet_radii = cfg.planet_radii,
-            .planet_count = cfg.planet_count,
-            .star_density = cfg.star_density,
-            .star_seed = cfg.star_seed,
-            .star_brightness_min = cfg.star_brightness_min,
-            .star_brightness_max = cfg.star_brightness_max,
-            .zenith_color = cfg.zenith_color,
-            .horizon_color = cfg.horizon_color,
-            .ground_color = cfg.ground_color,
-            .sun_scatter = cfg.sun_scatter,
-            .transition_power = cfg.transition_power,
-            .exposure = cfg.exposure,
-        };
+    /// GPU-side params from the user config: every `SkyParams` field that `SkyConfig` also has is copied by name, and
+    /// the per-frame fields stay undefined until `assembleParams` writes them.
+    fn fromConfig(cfg: SkyConfig) SkyParams {
+        var params: SkyParams = undefined;
+        inline for (@typeInfo(SkyParams).@"struct".field_names) |name| {
+            if (@hasField(SkyConfig, name)) @field(params, name) = @field(cfg, name);
+        }
+        return params;
     }
 
-    pub fn default() SkyParams {
-        return fromConfig(.default());
+    /// The direction toward the one light the shadow cascades serve: the brighter of sun and moon, or null while both
+    /// are off. `moonShadows` in sky.glsl makes the same choice for the fragment stages.
+    pub fn shadowLight(self: SkyParams) ?Vec3f {
+        if (@max(self.sun_light, self.moon_light) <= 0) return null;
+        return (if (self.moon_light > self.sun_light) self.moon_dir else self.sun_dir)[0..3].*;
     }
 };
 
-/// Sun direction from the epoch-based day cycle, fixed in world space. The sun orbits in
-/// the YZ plane (elevation follows `day_length_sec`) and never depends on the camera.
-/// The sign matches the original `zm.rotationRH`-derived direction: (0, cos, -sin).
-pub fn computeSunDirection(io: std.Io, day_length_sec: f32) @Vector(3, f32) {
-    const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
-    const now_ns_f = @as(f64, @floatFromInt(now_ns));
-    const angle = @rem(now_ns_f / (@as(f64, @max(min_day_length_sec, day_length_sec)) * std.time.ns_per_s / degrees_per_circle), degrees_per_circle);
-    const radians = std.math.degreesToRadians(@as(f32, @floatCast(angle)));
+/// Sun direction from the epoch-based day cycle, fixed in world space: the sun orbits in the
+/// YZ plane (elevation follows `day_length_sec`) and never depends on the camera.
+pub fn computeSunDirection(io: std.Io, day_length_sec: f32) Vec3f {
+    const now_ns: f64 = @floatFromInt(std.Io.Timestamp.now(io, .real).nanoseconds);
+    const day_seconds: f64 = @as(f64, @max(min_day_length_sec, day_length_sec));
+    const day_turns = @rem(now_ns / (day_seconds * std.time.ns_per_s), 1.0);
+    const radians: f32 = @floatCast(day_turns * std.math.tau);
     return .{ 0.0, @cos(radians), @sin(radians) };
 }
 
-/// Per-frame sky data: the GPU params plus the sun direction shared with chunk lighting.
-pub const FrameSky = struct {
-    params: SkyParams,
-    sun_dir: @Vector(3, f32),
-};
-
-/// Builds the per-frame sky params from the user config: the sun/moon directions and the
-/// camera basis. No matrix inversion — the projection's inverse reduces to two scalars
+/// Builds the per-frame sky params from the user config, the frame's unit sun direction, and
+/// the camera basis. No matrix inversion — the projection's inverse reduces to two scalars
 /// (`tan_factor`, `tan_half`) because the view is a pure rotation about the origin.
 pub fn assembleParams(
-    io: std.Io,
     cfg: SkyConfig,
-    camera_front: @Vector(3, f32),
+    sun_dir: Vec3f,
+    camera_front: Vec3f,
     aspect: f32,
     fov_radians: f32,
-    day_length_sec: f32,
-) FrameSky {
-    const sun_dir = computeSunDirection(io, day_length_sec);
+) SkyParams {
+    // The moon sits opposite the sun. `computeSunDirection` returns a unit direction, which the shader relies on.
     var params = SkyParams.fromConfig(cfg);
-    params.sun_dir = .{ sun_dir[0], sun_dir[1], sun_dir[2], 0.0 };
-    params.moon_dir = .{ -sun_dir[0], -sun_dir[1], -sun_dir[2], 0.0 };
+    params.sun_dir = direction4(sun_dir);
+    params.moon_dir = direction4(-sun_dir);
+    params.day_factor = Csm.sunDayFromSunDir(sun_dir);
+    params.sun_light = cfg.sun_brightness * params.day_factor;
+    params.moon_light = cfg.moon_brightness * Csm.sunDayFromSunDir(-sun_dir);
 
-    const world_up: @Vector(3, f32) = .{ 0.0, 1.0, 0.0 };
-    var side = cross3(camera_front, world_up);
-    const side_len_sq = dot3(side, side);
-    if (side_len_sq == 0.0) {
-        // Front exactly parallel to world up: the scene's lookAtRH is degenerate here too,
-        // so any perpendicular axis is as good as another.
-        side = cross3(camera_front, .{ 0.0, 0.0, 1.0 });
-    }
-    side /= @as(@Vector(3, f32), @splat(@sqrt(dot3(side, side))));
+    // Matches `core.computeViewProjection`, so the sky turns with the scene at any pitch.
+    const side = normalize3(cross3(camera_front, Csm.world_up));
     const up = cross3(side, camera_front);
 
     const tan_half = @tan(fov_radians / 2.0);
-    params.camera_front = .{ camera_front[0], camera_front[1], camera_front[2], 0.0 };
-    params.camera_side = .{ side[0], side[1], side[2], 0.0 };
-    params.camera_up = .{ up[0], up[1], up[2], 0.0 };
+    params.camera_front = direction4(camera_front);
+    params.camera_side = direction4(side);
+    params.camera_up = direction4(up);
     params.tan_factor = aspect * tan_half;
     params.tan_half = tan_half;
-    return .{ .params = params, .sun_dir = sun_dir };
+    return params;
 }
 
-fn cross3(a: @Vector(3, f32), b: @Vector(3, f32)) @Vector(3, f32) {
+fn cross3(a: Vec3f, b: Vec3f) Vec3f {
     return .{
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -217,145 +155,84 @@ fn cross3(a: @Vector(3, f32), b: @Vector(3, f32)) @Vector(3, f32) {
     };
 }
 
-fn dot3(a: @Vector(3, f32), b: @Vector(3, f32)) f32 {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+fn normalize3(v: Vec3f) Vec3f {
+    return v / @as(Vec3f, @splat(@sqrt(Csm.dot3f(v, v))));
+}
+
+/// Pads a direction to the vec4 slot the shader reads.
+fn direction4(v: Vec3f) [4]f32 {
+    return .{ v[0], v[1], v[2], 0.0 };
 }
 
 comptime {
-    // Pin every field offset to the std430 layout baked into sky.frag. Scalar clusters
-    // following vec4s must start exactly where GLSL places them (vec4 = 16-byte slots).
-    if (@offsetOf(SkyParams, "tan_factor") != 48) @compileError("SkyParams.tan_factor offset mismatch (expected 48)");
-    if (@offsetOf(SkyParams, "tan_half") != 52) @compileError("SkyParams.tan_half offset mismatch (expected 52)");
-    if (@offsetOf(SkyParams, "sun_dir") != 64) @compileError("SkyParams.sun_dir offset mismatch (expected 64)");
-    if (@offsetOf(SkyParams, "sun_angular_radius") != 112) @compileError("SkyParams.sun_angular_radius offset mismatch (expected 112)");
-    if (@offsetOf(SkyParams, "sun_glow_power") != 116) @compileError("SkyParams.sun_glow_power offset mismatch (expected 116)");
-    if (@offsetOf(SkyParams, "sun_intensity") != 120) @compileError("SkyParams.sun_intensity offset mismatch (expected 120)");
-    if (@offsetOf(SkyParams, "moon_dir") != 128) @compileError("SkyParams.moon_dir offset mismatch (expected 128)");
-    if (@offsetOf(SkyParams, "moon_angular_radius") != 160) @compileError("SkyParams.moon_angular_radius offset mismatch (expected 160)");
-    if (@offsetOf(SkyParams, "moon_phase") != 164) @compileError("SkyParams.moon_phase offset mismatch (expected 164)");
-    if (@offsetOf(SkyParams, "planet_dirs") != 176) @compileError("SkyParams.planet_dirs offset mismatch (expected 176)");
-    if (@offsetOf(SkyParams, "planet_count") != 320) @compileError("SkyParams.planet_count offset mismatch (expected 320)");
-    if (@offsetOf(SkyParams, "zenith_color") != 352) @compileError("SkyParams.zenith_color offset mismatch (expected 352)");
-    if (@offsetOf(SkyParams, "transition_power") != 416) @compileError("SkyParams.transition_power offset mismatch (expected 416)");
-    if (@offsetOf(SkyParams, "exposure") != 420) @compileError("SkyParams.exposure offset mismatch (expected 420)");
-    if (@sizeOf(SkyParams) != 432) @compileError("SkyParams size mismatch (expected 432)");
+    // Asserts the std430 layout sky.frag reads: a field aligns to its declared alignment, else to the larger of its
+    // natural alignment and size, capped at 16. The size term catches a dropped `align(16)` on a vec4 member before
+    // it shifts every later uniform.
+    const info = @typeInfo(SkyParams).@"struct";
+    var offset: usize = 0;
+    for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
+        const alignment = @min(attr.@"align" orelse @max(@alignOf(F), @sizeOf(F)), 16);
+        offset = std.mem.alignForward(usize, offset, alignment);
+        if (@offsetOf(SkyParams, name) != offset) @compileError(std.fmt.comptimePrint("SkyParams.{s} offset mismatch (expected {d}, got {d})", .{ name, offset, @offsetOf(SkyParams, name) }));
+        offset += @sizeOf(F);
+    }
+    if (@sizeOf(SkyParams) != std.mem.alignForward(usize, offset, 16)) @compileError("SkyParams size mismatch");
 }
 
-/// Everything the sky pass needs to record itself, gathered by the caller (VulkanRenderer).
-pub const RecordContext = struct {
-    cmd_buffer: vk.CommandBuffer,
-    frame_idx: u32,
-    extent: vk.Extent2D,
-    color_image: vk.Image,
-    color_view: vk.ImageView,
-    depth_image: vk.Image,
-    depth_view: vk.ImageView,
-    depth_aspect_mask: vk.ImageAspectFlags,
-    frame_sequence: u64,
-    msaa_color_image: ?vk.Image = null,
-    msaa_color_view: ?vk.ImageView = null,
-    color_resolve_view: ?vk.ImageView = null,
-    msaa_depth_image: ?vk.Image = null,
-    msaa_depth_view: ?vk.ImageView = null,
-    depth_resolve_view: ?vk.ImageView = null,
-    depth_resolve_mode: vk.ResolveModeFlags = .{},
-    msaa_sample_count: u32 = 1,
-};
-
-/// Renders a fully procedural sky (atmosphere gradient, sun, moon, planets, hash-based
-/// stars) as a single fullscreen pass into the scene's color target, clearing depth to far
-/// so opaque geometry draws in front. No geometry, no textures, no per-frame allocations.
+/// Renders the sky (atmosphere gradient, sun, the pack's moon texture, hash-based stars)
+/// as one fullscreen pass into the scene's color target, without a depth attachment or per-frame allocations.
 pub const SkyRenderer = @This();
 
-allocator: std.mem.Allocator,
 vk_ctx: *VulkanContext,
 dev: DeviceProxy,
 memory: *gpu.GpuMemory,
 
 pipeline: vk.Pipeline = .null_handle,
 pipeline_layout: vk.PipelineLayout = .null_handle,
-descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-descriptor_pool: vk.DescriptorPool = .null_handle,
-descriptor_sets_per_frame: []vk.DescriptorSet = &.{},
-/// Per-frame CPU mappings of the `SkyParams` storage buffers.
-param_buffers: [VulkanContext.max_frames_in_flight][]align(16) u8 = @splat(&.{}),
+/// Per-frame `SkyParams`. Every sky pixel reads them, so shaders reach the device copy (`paramsAddress`).
+params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
+/// The moon image, uploaded once at init.
+moon: MoonTexture,
 
-pub fn init(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !SkyRenderer {
+pub fn init(vk_ctx: *VulkanContext, memory: *gpu.GpuMemory, assets: MoonTexture.Assets) !SkyRenderer {
     var self: SkyRenderer = .{
-        .allocator = allocator,
         .vk_ctx = vk_ctx,
         .dev = vk_ctx.dev,
         .memory = memory,
+        .moon = try .init(vk_ctx.dev, memory, assets),
     };
     errdefer self.deinit();
 
-    const binding = vk.DescriptorSetLayoutBinding{
-        .binding = 0,
-        .descriptor_type = .storage_buffer,
-        .descriptor_count = 1,
-        .stage_flags = .{ .fragment = true },
-        .p_immutable_samplers = null,
-    };
-    self.descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &self.vk_ctx.vkalloc, .{}, (&binding)[0..1]);
-
+    // The push constant is the frame's params address (sky.frag `SkyPush`).
+    const pc_range: vk.PushConstantRange = .{ .stage_flags = .{ .fragment = true }, .offset = 0, .size = @sizeOf(u64) };
     self.pipeline_layout = try self.dev.createPipelineLayout(&.{
         .flags = .{},
-        .set_layout_count = 1,
-        .p_set_layouts = (&self.descriptor_set_layout)[0..1],
-        .push_constant_range_count = 0,
-        .p_push_constant_ranges = null,
+        .set_layout_count = 0,
+        .p_set_layouts = null,
+        .push_constant_range_count = 1,
+        .p_push_constant_ranges = (&pc_range)[0..1],
     }, &self.vk_ctx.vkalloc);
 
-    const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = @intCast(VulkanContext.max_frames_in_flight) };
-    try core.createFrameDescriptorPool(
-        self.dev,
-        allocator,
-        &self.vk_ctx.vkalloc,
-        &self.descriptor_pool,
-        self.descriptor_set_layout,
-        &self.descriptor_sets_per_frame,
-        (&pool_size)[0..1],
-    );
-
-    const cpu_to_gpu = memory.cpuToGpu();
-    for (&self.param_buffers) |*buf| {
-        buf.* = try cpu_to_gpu.alignedAlloc(u8, .fromByteUnits(16), @sizeOf(SkyParams));
-    }
-
-    self.updateParamDescriptors();
+    for (&self.params) |*params| params.* = try .init(memory, @sizeOf(SkyParams));
     return self;
 }
 
 pub fn deinit(self: *SkyRenderer) void {
-    for (&self.param_buffers) |*buf| self.freeParamBuffer(buf);
-    self.destroyDescriptorResources();
+    self.moon.deinit(self.memory);
+    for (self.params) |params| params.deinit(self.memory);
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
     core.destroyIfValid(self.dev, &self.pipeline_layout, &self.vk_ctx.vkalloc);
-    core.destroyIfValid(self.dev, &self.descriptor_set_layout, &self.vk_ctx.vkalloc);
 }
 
-fn freeParamBuffer(self: *SkyRenderer, buf: *[]align(16) u8) void {
-    if (buf.len > 0) {
-        self.memory.cpuToGpu().free(buf.*);
-        buf.* = &.{};
-    }
+/// The device address of frame slot `frame_idx`'s params, which `record` uploads before any fragment stage reads
+/// them; reflections read the sky through it (`Globals.sky`).
+pub fn paramsAddress(self: *const SkyRenderer, frame_idx: u32) u64 {
+    return self.params[frame_idx].deviceAddress(self.memory, self.dev);
 }
 
-fn destroyDescriptorResources(self: *SkyRenderer) void {
-    core.destroyFrameDescriptorResources(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.descriptor_pool, &self.descriptor_sets_per_frame);
-}
-
-fn updateParamDescriptors(self: *SkyRenderer) void {
-    for (self.param_buffers, self.descriptor_sets_per_frame) |buf, set| {
-        const info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, buf.ptr);
-        const buffer_info: vk.DescriptorBufferInfo = .{ .buffer = info.buffer, .offset = info.offset, .range = @sizeOf(SkyParams) };
-        const write = core.bufferWriteDescriptorSet(set, 0, .storage_buffer, &buffer_info);
-        self.dev.updateDescriptorSets((&write)[0..1], null);
-    }
-}
-
-/// Recreates the pipeline for the current depth format. Called on init and swapchain recreate.
-pub fn createPipelines(self: *SkyRenderer, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
+/// Recreates the pipeline for the given sample count. The sky pass has no depth attachment:
+/// the opaque pass clears depth itself, so ZCULL starts from a clear in the pass that tests it.
+pub fn createPipelines(self: *SkyRenderer, samples: vk.SampleCountFlags) !void {
     core.destroyIfValid(self.dev, &self.pipeline, &self.vk_ctx.vkalloc);
 
     const vert_module = try core.createShaderModule(self.vk_ctx, sky_vert_spv);
@@ -364,76 +241,67 @@ pub fn createPipelines(self: *SkyRenderer, depth_format: vk.Format, samples: vk.
     defer self.dev.destroyShaderModule(frag_module, &self.vk_ctx.vkalloc);
 
     self.pipeline = try core.buildGraphicsPipeline(self.vk_ctx, .{
-        .vert_module = vert_module,
+        .geometry = .{ .vertex = vert_module },
         .frag_module = frag_module,
         .color_formats = &.{self.vk_ctx.swapchain_format},
         .blend_attachments = &.{core.opaque_blend_attachment},
-        .depth_format = depth_format,
         .layout = self.pipeline_layout,
         .samples = samples,
     });
 }
 
-/// Copies the given params into the current frame's uniform buffer. Call before `record`.
-pub fn uploadParams(self: *SkyRenderer, frame_idx: u32, params: *const SkyParams) void {
-    @memcpy(self.param_buffers[frame_idx][0..@sizeOf(SkyParams)], std.mem.asBytes(params));
-}
-
-pub fn record(self: *SkyRenderer, ctx: *const RecordContext) void {
+/// Uploads `params` to frame slot `frame_idx`, then records the sky into `targets` and leaves the depth
+/// targets in attachment layout for the opaque pass's clear.
+pub fn record(self: *SkyRenderer, cmd_buffer: vk.CommandBuffer, frame_idx: u32, extent: vk.Extent2D, targets: *const core.SceneTargets, frame_params: SkyParams) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordSky" });
     defer zone.end();
-    const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "sky" });
+    const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(cmd_buffer, frame_idx, .{ .src = @src(), .name = "sky" });
     defer gpu_zone.end();
-    const cmd_buffer = ctx.cmd_buffer;
-    const color_aspect: vk.ImageAspectFlags = .{ .color = true };
-    const first_frame = ctx.frame_sequence == 0;
-    const color_old_layout: vk.ImageLayout = if (first_frame) .undefined else .shader_read_only_optimal;
-    const depth_old_layout: vk.ImageLayout = if (first_frame) .undefined else .depth_stencil_read_only_optimal;
-    const src_stage: vk.PipelineStageFlags2 = if (first_frame) .{ .top_of_pipe = true } else .{ .fragment_shader = true, .compute_shader = true };
-    const color_src_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .shader_read = true };
-    const depth_src_access: vk.AccessFlags2 = if (first_frame) .{} else .{ .depth_stencil_attachment_read = true, .shader_read = true };
-
-    const msaa_color_enabled = ctx.msaa_color_image != null;
-    const msaa_depth_enabled = ctx.msaa_depth_image != null;
+    var params = frame_params;
+    params.moon_texels = self.moon.address(self.dev, self.memory);
+    params.moon_size = self.moon.size();
+    @memcpy(self.params[frame_idx].host[0..@sizeOf(SkyParams)], std.mem.asBytes(&params));
+    core.memoryBarrier(cmd_buffer, self.dev, .{ .fragment_shader = true }, .{ .shader_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true });
+    self.params[frame_idx].recordUpload(self.memory, self.dev, cmd_buffer);
+    core.memoryBarrier(cmd_buffer, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true });
+    // Every target is rewritten whole this frame, so each starts from UNDEFINED and needs no
+    // first-frame case. The barriers only order last frame's reads and writes, so one stage and
+    // access pair serves all four.
+    const src_stage: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true, .color_attachment_output = true };
+    const src_access: vk.AccessFlags2 = .{ .shader_read = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true, .color_attachment_write = true };
+    const depth_tests: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true };
     var pre_barriers: [4]vk.ImageMemoryBarrier2 = undefined;
-    var barrier_count: usize = 0;
-    pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.color_image, color_old_layout, .color_attachment_optimal, src_stage, color_src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, color_aspect);
-    barrier_count += 1;
-    if (msaa_color_enabled) {
-        pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.msaa_color_image.?, if (first_frame) .undefined else .color_attachment_optimal, .color_attachment_optimal, if (first_frame) .{ .top_of_pipe = true } else .{ .color_attachment_output = true }, if (first_frame) @as(vk.AccessFlags2, .{}) else .{ .color_attachment_write = true }, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, color_aspect);
-        barrier_count += 1;
-    }
-    pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.depth_image, depth_old_layout, .depth_stencil_attachment_optimal, src_stage, depth_src_access, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
-    barrier_count += 1;
-    if (msaa_depth_enabled) {
-        pre_barriers[barrier_count] = core.makeImageBarrier2(ctx.msaa_depth_image.?, if (first_frame) .undefined else .depth_stencil_attachment_optimal, .depth_stencil_attachment_optimal, if (first_frame) .{ .top_of_pipe = true } else .{ .early_fragment_tests = true, .late_fragment_tests = true }, if (first_frame) @as(vk.AccessFlags2, .{}) else .{ .depth_stencil_attachment_write = true }, .{ .early_fragment_tests = true, .late_fragment_tests = true }, .{ .depth_stencil_attachment_write = true }, ctx.depth_aspect_mask);
-        barrier_count += 1;
+    pre_barriers[0] = core.makeImageBarrier2(targets.color.image, .undefined, .color_attachment_optimal, src_stage, src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
+    pre_barriers[1] = core.makeImageBarrier2(targets.depth.image, .undefined, .depth_stencil_attachment_optimal, src_stage, src_access, depth_tests, .{ .depth_stencil_attachment_write = true }, targets.depthAspectMask());
+    var barrier_count: usize = 2;
+    if (targets.msaa) |msaa| {
+        // The MSAA targets take each single-sampled target's barrier with their own image.
+        pre_barriers[2] = pre_barriers[0];
+        pre_barriers[2].image = msaa.color.image;
+        pre_barriers[3] = pre_barriers[1];
+        pre_barriers[3].image = msaa.depth.image;
+        barrier_count = 4;
     }
     core.pipelineBarrier(cmd_buffer, self.dev, vk.ImageMemoryBarrier2, pre_barriers[0..barrier_count]);
 
-    const use_msaa = ctx.msaa_color_view != null and ctx.color_resolve_view != null and ctx.msaa_sample_count > 1;
-    const use_msaa_depth = ctx.msaa_depth_view != null and ctx.depth_resolve_view != null and ctx.msaa_sample_count > 1;
-    const color_attachment = if (use_msaa) core.renderingAttachmentColorResolve(ctx.msaa_color_view.?, ctx.color_resolve_view.?, .clear, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .clear, .{ 0.0, 0.0, 0.0, 1.0 });
-    const depth_attachment = if (use_msaa_depth) core.renderingAttachmentDepthResolve(ctx.msaa_depth_view.?, ctx.depth_resolve_view.?, .depth_stencil_attachment_optimal, .clear, 0.0, ctx.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .clear, 0.0);
-    self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, &depth_attachment));
+    // A fullscreen triangle with blending disabled writes every pixel, so the color load is
+    // dead. With MSAA the final opaque pass resolves, overwriting any resolve here.
+    const color_view = if (targets.msaa) |msaa| msaa.color.view else targets.color.view;
+    const color_attachment = core.renderingAttachmentColor(color_view, .dont_care, .{ 0.0, 0.0, 0.0, 1.0 });
+    self.dev.cmdBeginRendering(cmd_buffer, &core.renderingInfo(extent, &.{color_attachment}, null));
 
     self.dev.cmdBindPipeline(cmd_buffer, .graphics, self.pipeline);
-    core.setDynamicState(self.dev, cmd_buffer, ctx.extent, .{}, .{ .compare_op = .always, .write = false });
+    core.setDynamicState(self.dev, cmd_buffer, extent, .{}, null);
 
-    const desc_set: vk.DescriptorSet = self.descriptor_sets_per_frame[ctx.frame_idx];
-    self.dev.cmdBindDescriptorSets(cmd_buffer, .graphics, self.pipeline_layout, 0, (&desc_set)[0..1], null);
+    const address = self.paramsAddress(frame_idx);
+    self.dev.cmdPushConstants(cmd_buffer, self.pipeline_layout, .{ .fragment = true }, 0, @sizeOf(u64), &address);
     self.dev.cmdDraw(cmd_buffer, core.fullscreen_triangle_vertices, 1, 0, 0);
 
     self.dev.cmdEndRendering(cmd_buffer);
 }
 
-test "SkyParams.default produces a valid std430-sized struct" {
-    try std.testing.expectEqual(@as(usize, 432), @sizeOf(SkyParams));
-}
-
-fn initTest(allocator: std.mem.Allocator, vk_ctx: *VulkanContext, memory: *gpu.GpuMemory) !void {
-    var sky = try SkyRenderer.init(allocator, vk_ctx, memory);
-    sky.deinit();
+test {
+    std.testing.refAllDecls(@This());
 }
 
 test "assembleParams ray matches the inverse view-projection" {
@@ -443,7 +311,7 @@ test "assembleParams ray matches the inverse view-projection" {
     const aspect: f32 = 1.6;
     const near: f32 = 0.01;
     const inv_tan: f32 = 1.0 / @tan(fov / 2.0);
-    const fronts: [5]@Vector(3, f32) = .{
+    const fronts: [5]Vec3f = .{
         .{ 0.0, 0.0, 1.0 },
         .{ 0.5, 0.3, -0.8 },
         .{ -0.7, 0.6, 0.2 },
@@ -455,9 +323,16 @@ test "assembleParams ray matches the inverse view-projection" {
         .{ 0.5, -0.3 }, .{ -0.7, 0.9 }, .{ 0.9, 0.1 }, .{ -0.4, -0.8 },
     };
 
+    const sun_dir = computeSunDirection(std.testing.io, 300.0);
     for (fronts) |front| {
-        const front_n = front / @as(@Vector(3, f32), @splat(@sqrt(dot3(front, front))));
-        const frame_sky = assembleParams(std.testing.io, SkyConfig.default(), front_n, aspect, fov, 300.0);
+        const front_n = normalize3(front);
+        const params = assembleParams(
+            SkyConfig{},
+            sun_dir,
+            front_n,
+            aspect,
+            fov,
+        );
 
         const proj: zm.Mat4f = .{ .data = .{
             .{ inv_tan / aspect, 0.0, 0.0, 0.0 },
@@ -471,54 +346,25 @@ test "assembleParams ray matches the inverse view-projection" {
             .{ .data = .{ 0.0, 1.0, 0.0 } },
         );
         const inv = try proj.multiply(view).inverse();
-        var inv_cm: [16]f32 = undefined;
-        for (0..4) |row| {
-            for (0..4) |col| {
-                inv_cm[col * 4 + row] = inv.data[row][col];
-            }
-        }
 
         for (ndcs) |ndc| {
-            var world: [4]f32 = @splat(0);
-            for (0..4) |row| {
-                for (0..4) |col| {
-                    const n: f32 = if (col < 2) ndc[col] else 1.0;
-                    world[row] += inv_cm[col * 4 + row] * n;
-                }
-            }
-            const ref: @Vector(3, f32) = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
-            const ref_dir = ref / @as(@Vector(3, f32), @splat(@sqrt(dot3(ref, ref))));
+            const clip: @Vector(4, f32) = .{ ndc[0], ndc[1], 1.0, 1.0 };
+            var world: [4]f32 = undefined;
+            for (inv.data, 0..) |row_values, row| world[row] = @reduce(.Add, @as(@Vector(4, f32), row_values) * clip);
+            const ref: Vec3f = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
+            const ref_dir = normalize3(ref);
 
-            const cf = frame_sky.params.camera_front;
-            const cs = frame_sky.params.camera_side;
-            const cu = frame_sky.params.camera_up;
-            var basis: @Vector(3, f32) = .{ cf[0], cf[1], cf[2] };
-            basis += @as(@Vector(3, f32), .{ cs[0], cs[1], cs[2] }) * @as(@Vector(3, f32), @splat(ndc[0] * frame_sky.params.tan_factor));
-            basis -= @as(@Vector(3, f32), .{ cu[0], cu[1], cu[2] }) * @as(@Vector(3, f32), @splat(ndc[1] * frame_sky.params.tan_half));
-            const basis_dir = basis / @as(@Vector(3, f32), @splat(@sqrt(dot3(basis, basis))));
+            const side: Vec3f = params.camera_side[0..3].*;
+            const up: Vec3f = params.camera_up[0..3].*;
+            var basis: Vec3f = params.camera_front[0..3].*;
+            basis += side * @as(Vec3f, @splat(ndc[0] * params.tan_factor));
+            basis -= up * @as(Vec3f, @splat(ndc[1] * params.tan_half));
+            const basis_dir = normalize3(basis);
 
+            // Vectors are not iterable in a `for` loop, so index the lanes.
             inline for (0..3) |i| {
                 try std.testing.expectApproxEqAbs(ref_dir[i], basis_dir[i], 1e-4);
             }
         }
     }
-}
-
-test "SkyRenderer init/deinit allocation failures" {
-    // Window and context are created once outside the failing-allocator runs; wio's global
-    // state does not survive OOM injection, so only SkyRenderer.init is exercised per-run.
-    const wio_mod = @import("wio");
-    try wio_mod.init(.{ .allocator = std.testing.allocator, .io = std.testing.io, .eventFn = wio_mod.EventQueue.eventFn });
-    defer wio_mod.deinit();
-    var events: wio_mod.EventQueue = .empty;
-    defer events.deinit();
-    var window = try wio_mod.Window.create(.{ .title = "test", .event_fn_data = &events });
-    defer window.destroy();
-    const vk_ctx = try VulkanContext.init(std.testing.allocator, &window);
-    defer vk_ctx.deinit(std.testing.io);
-    var memory: gpu.GpuMemory = undefined;
-    try memory.init(std.testing.io, std.testing.allocator, vk_ctx);
-    defer memory.deinit();
-
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, initTest, .{ vk_ctx, &memory });
 }

@@ -17,7 +17,7 @@ A wrong order or a held lock here deadlocks or races; every rule below cost a re
 
 - Mutexes suspend via the runtime: `lock(io)`, `tryLock()` for non-blocking probes, `unlock(io)`.
 - `ConcurrentHashMap`: `get` releases the shard lock before returning — never read-modify-write through it. Compound sequences use `getBucket(key)` plus explicit `bucket.lock`, one bucket at a time, never nested.
-- Fixed lock orders, never reversed: `retire_mutex` → `retired_meshes_mutex`; `scheduler_mutex` → cache shard lock.
+- Fixed lock orders, never reversed: `retirer_mutex` → `publications_mutex`, `retirer_mutex` → `pending_mutex`, `submit_order_mutex` → `pending_mutex` (a leaf) and `retired_meshes_mutex` → `publications_mutex`; `scheduler_mutex` → cache shard lock.
 
 ## Upload admission (MeshUploader)
 
@@ -26,12 +26,12 @@ A wrong order or a held lock here deadlocks or races; every rule below cost a re
 
 ## Drain-record vs publish-apply split
 
-Before editing `ChunkRenderer.zig`'s retire/publish path, read AGENTS.md `# Concurrency, Vulkan & GPU` → **"Async drain vs. the candidate buffer's GPU-idle window"** and keep this checklist true:
+Before editing `MeshPublisher.zig`'s retire/publish path, read AGENTS.md `# Concurrency, Vulkan & GPU` → **"Async drain vs. the candidate buffer's GPU-idle window"** and keep this checklist true:
 
-- [ ] Background drains only _record_ `Publication` ops under `retire_mutex`; the frame thread applies them in `publishPending`.
-- [ ] `retire_mutex` is never held across the apply — swap the whole list out under the lock, apply lock-free. Stealing a slice is a memory-safety bug (`clearRetainingCapacity` keeps the buffer; the drain task's next appends overwrite it mid-iteration).
+- [ ] Background drains only _record_ `Publication` ops under `publications_mutex`; the frame thread applies them in `publishPending`.
+- [ ] The frame thread takes only `publications_mutex` (one list swap with its private `taken` list), never `retirer_mutex`, which a retire pass holds for milliseconds. Stealing a slice is a memory-safety bug (`clearRetainingCapacity` keeps the buffer; the drain task's next appends overwrite it mid-iteration).
 - [ ] `publishPending` touches `persistent.mapped` only inside the GPU-idle window `beginFrame`'s timeline throttle proves (between `beginFrame` and the first recorded cull). A background task cannot self-gate this.
-- [ ] Lock order `retire_mutex` → `retired_meshes_mutex`, never reversed; `retired_meshes` keeps its own mutex because its appends race the drain sweep.
+- [ ] Lock order `retirer_mutex` → `publications_mutex` and `retired_meshes_mutex` → `publications_mutex`, never reversed; `retired_meshes` keeps its own mutex because its appends race the drain sweep.
 - [ ] Any apply that mutates both `persistent` (map) and a list reserves all capacity first, then mutates infallibly (`ensureUnusedCapacity` → `...AssumeCapacity`), so a mid-op OOM cannot leave half-updated state.
 
 ## Verification

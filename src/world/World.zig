@@ -16,8 +16,8 @@ pub const WorldStorage = @import("WorldStorage.zig");
 
 const World = @This();
 
-pub const standard_level = 0;
 pub const scale_factor = 2;
+/// LOD level where one chunk spans one block.
 pub const chunk_level = -std.math.log(i32, scale_factor, ChunkSize);
 
 pub const BlockPos = @Vector(3, i64);
@@ -35,10 +35,6 @@ pub const ChunkPos = struct {
 
     pub inline fn levelToBlockRatioFloat(level: i32) f32 {
         return @exp2(@as(f32, @floatFromInt(level - chunk_level)));
-    }
-
-    pub inline fn levelToLevelRatio(level1: i32, level2: i32) f64 {
-        return @exp2(@as(f64, @floatFromInt(level1 - level2)));
     }
 
     pub inline fn toScale(level: i32) f32 {
@@ -62,17 +58,6 @@ pub const ChunkPos = struct {
 
     pub fn offset(self: ChunkPos, rotation: Chunk.Encoding.FaceRotation) ChunkPos {
         return self.add(rotation.direction());
-    }
-
-    pub inline fn toLevel(self: ChunkPos, level: i32) ChunkPos {
-        const ratio_vec: @Vector(3, f64) = @splat(levelToLevelRatio(self.level, level));
-        const pos_vec: @Vector(3, f64) = @floatFromInt(self.position);
-        return .{ .position = @trunc(pos_vec * ratio_vec), .level = level };
-    }
-
-    /// Chunk origin in world blocks. Exact only for level >= chunk_level. Finer levels need fromGlobalBlockPos.
-    pub inline fn toGlobalBlockPos(self: ChunkPos) BlockPos {
-        return self.position * @as(@Vector(3, i64), @splat(levelToBlockRatio(self.level)));
     }
 
     pub inline fn toLocalBlockPos(self: ChunkPos) BlockPos {
@@ -103,9 +88,51 @@ pub const ChunkPos = struct {
     }
 };
 
-/// Per-world settings. Spawning stays in EntityRegistry.SpawnConfig: spawning is
-/// entity-domain, so this file must not depend on the entity layer.
-pub const WorldConfig = struct {};
+/// Per-world settings. The spawn lives in `WorldSpawn`, outside `world/`, because it
+/// depends on the entity layer, which this file must not import.
+pub const WorldConfig = struct {
+    /// The detail level of the cells the player edits and walks on, where fluid flows, and the finest regular level
+    /// the streamer loads. At 0 a cell is one block; at -4 it is 1/16 of a block, and the terrain generates 16 times
+    /// larger in cells. Entities and grass keep their sizes in blocks.
+    standard_level: i32 = 0,
+
+    pub const standard_level_range = .{ .min = -8, .max = 0 };
+};
+
+/// The edge of a `level` cell in blocks.
+pub fn cellSize(level: i32) f64 {
+    return std.math.ldexp(@as(f64, 1), level);
+}
+
+/// The `level` cell that holds the block-space `point`. Cell `i` spans `[i * size - 0.5, (i + 1) * size - 0.5)`, so the
+/// cells of every level nest and level 0 cells are centered on whole coordinates.
+pub fn cellAt(level: i32, point: @Vector(3, f64)) BlockPos {
+    const half: @Vector(3, f64) = @splat(0.5);
+    const size: @Vector(3, f64) = @splat(cellSize(level));
+    return @intFromFloat(@floor((point + half) / size));
+}
+
+/// `cellAt` along one axis.
+pub fn cellIndex(level: i32, coordinate: f64) i64 {
+    return @intFromFloat(@floor((coordinate + 0.5) / cellSize(level)));
+}
+
+/// The block-space center of a `level` cell.
+pub fn cellCenter(level: i32, cell: BlockPos) @Vector(3, f64) {
+    const size = cellSize(level);
+    return @as(@Vector(3, f64), @floatFromInt(cell)) * @as(@Vector(3, f64), @splat(size)) + @as(@Vector(3, f64), @splat(0.5 * (size - 1)));
+}
+
+/// The block-space `point` in `level` cell space, where cell `i` is centered on `i`, as `Editor.placeSamplerShape` samples it.
+pub fn cellSpace(level: i32, point: @Vector(3, f64)) @Vector(3, f64) {
+    const half: @Vector(3, f64) = @splat(0.5);
+    return (point + half) / @as(@Vector(3, f64), @splat(cellSize(level))) - half;
+}
+
+/// The level this world's player edits and walks on (`WorldConfig.standard_level`).
+pub fn standardLevel(self: *const World) i32 {
+    return self.config.standard_level;
+}
 
 /// Hard ceiling for LOD propagation. Propagation also stops when a level
 /// does not change its parent, so this only bounds the worst case.
@@ -113,7 +140,6 @@ const max_propagate_level = 24;
 
 pub const ChunkSource = struct {
     pub const GetBlocksMetadata = struct {
-        from_disk: bool,
         structures: bool,
     };
 
@@ -161,11 +187,20 @@ pub const ChunkSource = struct {
     ) void,
 };
 
+/// Who wrote the blocks an edit callback reports, so a system that seeds itself from edits can skip its own writes.
+pub const EditSource = enum {
+    /// Something outside the editor's caller: a player, a generator, or another system.
+    external,
+    /// The editor's own caller, which already knows the blocks it wrote.
+    own,
+};
+
 pub const EditCallback = struct {
     function: *const fn (
         io: std.Io,
         allocator: std.mem.Allocator,
         chunk_pos: ChunkPos,
+        source: EditSource,
         args: *anyopaque,
     ) error{ Canceled, OnEditFailed }!void,
     on_neighbor_face_change: bool,
@@ -201,10 +236,8 @@ const cache_shard_count = if (builtin.is_test) 1 else 256;
 const ChunkMapType = Cache(ChunkPos, ChunkValue, ChunkValue.keyFromValue, chunkPosHash, chunk_cache_layout, cache_shard_count);
 const GridMapType = Cache(ChunkPos, GridValue, GridValue.keyFromValue, chunkPosHash, chunk_cache_layout, cache_shard_count);
 
-/// `skipVictim` re-arms the way it skips, so a fully pinned set never yields a
-/// null victim. Cap the tries per insert so a pathological set fails loudly
-/// instead of spinning. This is a bound, not a guarantee: the selector can
-/// cycle past an evictable way.
+/// Caps the victim-skip tries per insert so a fully pinned set fails loudly instead of spinning. This is a bound,
+/// not a guarantee: the selector can cycle past an evictable way.
 const max_victim_skips = ChunkMapType.Shard.value_count_min *
     (1 << chunk_cache_layout.clock_bits);
 
@@ -240,34 +273,28 @@ pub fn loadChunk(
     chunk_pos: ChunkPos,
     structures: bool,
 ) error{ OutOfMemory, Unrecoverable, Canceled }!*Chunk {
-    const zone = tracy.Zone.begin(.{ .src = @src() });
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "World.loadChunk" });
     defer zone.end();
 
-    if (try self.fetchChunk(io, chunk_pos)) |chunk| {
-        errdefer chunk.release();
-        if (structures) try self.tryGenStructures(io, allocator, chunk, chunk_pos);
-        return chunk;
-    }
-
-    var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
-    const encoding, const metadata = try self.getBlocks(io, allocator, chunk_pos, &grid_buffer);
-
-    const new_chunk: Chunk = .{
-        .encoding = encoding,
-        .structures_generated = .init(metadata.structures),
-        .ref_count = .init(2),
+    const chunk = try self.fetchChunk(io, chunk_pos) orelse blk: {
+        const zone_miss = tracy.Zone.begin(.{ .src = @src(), .name = "loadChunk_miss" });
+        defer zone_miss.end();
+        var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
+        const encoding, const metadata = try self.getBlocks(io, allocator, chunk_pos, &grid_buffer);
+        const new_chunk: Chunk = .{
+            .encoding = encoding,
+            .structures_generated = .init(metadata.structures),
+            .ref_count = .init(2),
+        };
+        break :blk try self.putChunk(io, new_chunk, chunk_pos);
     };
-
-    const chunk = try self.putChunk(io, new_chunk, chunk_pos);
     errdefer chunk.release();
-
     if (structures) try self.tryGenStructures(io, allocator, chunk, chunk_pos);
     return chunk;
 }
 
-/// Saves every modified chunk, waiting on chunk locks, and fails if any chunk
-/// could not be persisted. Destructive callers (e.g. world recreation) must use
-/// this instead of `trySaveAll`, which may skip contending shards.
+/// Saves every modified chunk, waiting on chunk locks, and fails if any chunk could not be persisted. Destructive
+/// callers (e.g. world recreation) must use this instead of `trySaveAll`, which may skip contending shards.
 pub fn saveAll(self: *World, io: std.Io) !void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
@@ -308,18 +335,14 @@ const SaveWindowItem = struct {
     pos: ChunkPos,
 };
 
-fn saveShard(
-    self: *World,
-    shard: *ChunkMapType.Shard,
-    lock: *std.Io.Mutex,
-    io: std.Io,
-    mode: union(enum) { blocking: *std.atomic.Value(bool), best_effort },
-) void {
+const SavePolicy = union(enum) { blocking: *std.atomic.Value(bool), best_effort };
+
+fn saveShard(self: *World, shard: *ChunkMapType.Shard, lock: *std.Io.Mutex, io: std.Io, policy: SavePolicy) void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
     while (true) {
-        if (mode == .blocking) {
+        if (policy == .blocking) {
             lock.lockUncancelable(io);
         } else if (!lock.tryLock()) {
             return;
@@ -334,6 +357,9 @@ fn saveShard(
             c.chunk.addRef();
             window.appendAssumeCapacity(.{ .chunk = &c.chunk, .pos = c.keyFromValue() });
         }
+        // A window that is not full came from a scan of the whole shard, so a rescan would only find chunks
+        // modified since, which the next save picks up.
+        const scanned_all = window.items.len < window.capacity;
         lock.unlock(io);
 
         if (window.items.len == 0) return;
@@ -341,7 +367,7 @@ fn saveShard(
         var save_failed = false;
         var chunk_contended = false;
         for (window.items) |item| {
-            const locked = if (mode == .blocking) blk: {
+            const locked = if (policy == .blocking) blk: {
                 item.chunk.encoding_lock.lockSharedUncancelable(io);
                 break :blk true;
             } else item.chunk.encoding_lock.tryLockShared(io);
@@ -355,13 +381,13 @@ fn saveShard(
 
             self.save(io, item.chunk, item.pos) catch |err| {
                 save_failed = true;
-                if (mode == .blocking) mode.blocking.store(true, .release);
+                if (policy == .blocking) policy.blocking.store(true, .release);
                 std.log.err("error saving chunk: {any}, {any}\n", .{ item.pos, err });
             };
             item.chunk.release();
         }
 
-        if (save_failed or chunk_contended) return;
+        if (save_failed or chunk_contended or scanned_all) return;
     }
 }
 
@@ -373,12 +399,26 @@ pub const Reader = struct {
         const chunk_pos: ChunkPos = .fromLocalBlockPos(block_pos, level);
         const local_pos: @Vector(3, usize) = @intCast(@mod(block_pos, @as(BlockPos, @splat(ChunkSize))));
 
-        if (self.last_chunk_read_cache) |cache| {
-            if (std.meta.eql(cache.chunk_pos, chunk_pos)) return readBlockFromEncoding(cache.chunk.encoding, local_pos);
-        }
+        if (self.last_chunk_read_cache) |cache| if (std.meta.eql(cache.chunk_pos, chunk_pos)) return readBlockFromEncoding(cache.chunk.encoding, local_pos);
 
         self.clear(io);
-        const chunk = try self.world.loadChunk(io, allocator, chunk_pos, false);
+        return self.readThrough(io, try self.world.loadChunk(io, allocator, chunk_pos, false), chunk_pos, local_pos);
+    }
+
+    /// Like `getBlock`, but never loads or generates a chunk: null when the chunk is not cached.
+    pub fn getCachedBlock(self: *Reader, io: std.Io, block_pos: BlockPos, level: i32) !?Block {
+        const chunk_pos: ChunkPos = .fromLocalBlockPos(block_pos, level);
+        const local_pos: @Vector(3, usize) = @intCast(@mod(block_pos, @as(BlockPos, @splat(ChunkSize))));
+
+        if (self.last_chunk_read_cache) |cache| if (std.meta.eql(cache.chunk_pos, chunk_pos)) return readBlockFromEncoding(cache.chunk.encoding, local_pos);
+
+        self.clear(io);
+        const chunk = try self.world.fetchChunk(io, chunk_pos) orelse return null;
+        return try self.readThrough(io, chunk, chunk_pos, local_pos);
+    }
+
+    /// Reads one block from a referenced chunk and keeps it as the cached chunk.
+    fn readThrough(self: *Reader, io: std.Io, chunk: *Chunk, chunk_pos: ChunkPos, local_pos: @Vector(3, usize)) !Block {
         errdefer chunk.release();
         try chunk.lockShared(io);
         self.last_chunk_read_cache = .{ .chunk_pos = chunk_pos, .chunk = chunk };
@@ -399,6 +439,8 @@ pub const Editor = struct {
     world: *World,
     temp_allocator: std.mem.Allocator,
     propagate_changes: bool = true,
+    /// The `EditSource` the flush reports to the edit callback.
+    source: EditSource = .external,
 
     last_chunk_cache: ?struct {
         chunk_pos: ChunkPos,
@@ -407,7 +449,11 @@ pub const Editor = struct {
 
     edit_buffer: std.HashMapUnmanaged(
         ChunkPos,
-        struct { grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) },
+        struct {
+            grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment),
+            /// The chunk's faces the flush changed, which its task writes.
+            sides_changed: std.EnumSet(Chunk.Encoding.FaceRotation) = undefined,
+        },
         HashContext,
         80,
     ) = .empty,
@@ -451,10 +497,7 @@ pub const Editor = struct {
         }
 
         const entry = try self.edit_buffer.getOrPut(self.temp_allocator, chunk_pos);
-        if (!entry.found_existing) {
-            const ptr: *[ChunkSize * ChunkSize][ChunkSize]Block = @ptrCast(entry.value_ptr);
-            for (ptr) |*row| row.* = @splat(.null);
-        }
+        if (!entry.found_existing) entry.value_ptr.grid = @splat(@splat(@splat(.null)));
         self.last_chunk_cache = .{ .chunk_pos = chunk_pos, .grid = &entry.value_ptr.grid };
         entry.value_ptr.grid[local_pos[0]][local_pos[1]][local_pos[2]] = block;
     }
@@ -504,22 +547,20 @@ pub const Editor = struct {
         {
             const edit = tracy.Zone.begin(.{ .src = @src(), .name = "edit" });
             defer edit.end();
-            // Each task writes only its own slot, indexed by edit-buffer iteration order.
-            const sides_changed = try self.temp_allocator.alloc([6]bool, self.edit_buffer.count());
-            defer self.temp_allocator.free(sides_changed);
+            // Each task writes only its own entry's `sides_changed`.
             var it = self.edit_buffer.iterator();
-            for (sides_changed) |*sides| {
-                const diff_chunk = it.next().?;
-                const encoding: Chunk.Encoding = .fromBlocks(&diff_chunk.value_ptr.grid);
-                group.async(io, editChunk, .{ self, io, allocator, diff_chunk.key_ptr.*, encoding, sides, &err_store });
+            while (it.next()) |diff_chunk| {
+                group.async(io, editChunk, .{ self, io, allocator, diff_chunk.key_ptr.*, &diff_chunk.value_ptr.grid, &diff_chunk.value_ptr.sides_changed, &err_store });
             }
             try awaitTasks(&group, io, &err_store);
 
             it = self.edit_buffer.iterator();
-            for (sides_changed) |sides| {
-                const chunk_pos = it.next().?.key_ptr.*;
-                for (sides, std.enums.values(Chunk.Encoding.FaceRotation)) |changed, rotation| {
-                    if (changed) try remesh_neighbors.put(chunk_pos.offset(rotation), {});
+            while (it.next()) |diff_chunk| {
+                var sides = diff_chunk.value_ptr.sides_changed.iterator();
+                while (sides.next()) |rotation| {
+                    const neighbor = diff_chunk.key_ptr.offset(rotation);
+                    // An edited neighbor gets its own remesh callback, so skip the duplicate.
+                    if (!self.edit_buffer.contains(neighbor)) try remesh_neighbors.put(neighbor, {});
                 }
             }
         }
@@ -535,9 +576,9 @@ pub const Editor = struct {
             defer callbacks.end();
             if (self.world.edit_callback) |callback| {
                 var it = self.edit_buffer.keyIterator();
-                while (it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, &err_store });
+                while (it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, self.source, &err_store });
                 var neighbor_it = remesh_neighbors.keyIterator();
-                while (neighbor_it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, &err_store });
+                while (neighbor_it.next()) |pos| group.async(io, runEditCallback, .{ callback, io, allocator, pos.*, self.source, &err_store });
             }
             try awaitTasks(&group, io, &err_store);
         }
@@ -585,41 +626,36 @@ pub const Editor = struct {
         if (is_uniform and parent.encoding == .uniform and parent.encoding.uniform == simplified[0][0][0]) return false;
 
         var changed_parent = false;
-        for (0..simplified_size) |x| {
-            for (0..simplified_size) |y| {
-                for (0..simplified_size) |z| {
-                    const world_pos = block_pos + @as(BlockPos, @intCast(@Vector(3, usize){ x, y, z }));
-                    const current = switch (parent.encoding) {
-                        .grid => parent.encoding.grid[pos_in_parent[0] + x][pos_in_parent[1] + y][pos_in_parent[2] + z],
-                        .uniform => parent.encoding.uniform,
-                    };
-                    const desired = simplified[x][y][z];
-                    if (current == desired) continue;
-                    try self.placeBlock(desired, world_pos, parent_pos.level);
-                    changed_parent = true;
-                }
-            }
-        }
+        for (&simplified, 0..) |*plane, x| for (plane, 0..) |*row, y| for (row, 0..) |*cell, z| {
+            const world_pos = block_pos + @as(BlockPos, @intCast(@Vector(3, usize){ x, y, z }));
+            const current = switch (parent.encoding) {
+                .grid => parent.encoding.grid[pos_in_parent[0] + x][pos_in_parent[1] + y][pos_in_parent[2] + z],
+                .uniform => parent.encoding.uniform,
+            };
+            if (current == cell.*) continue;
+            try self.placeBlock(cell.*, world_pos, parent_pos.level);
+            changed_parent = true;
+        };
         return changed_parent;
     }
 
-    fn mergeChunk(world: *World, io: std.Io, chunk_pos: ChunkPos, chunk: *Chunk, merge: Chunk.Encoding) ![6]bool {
+    /// Returns the chunk's faces that hold a changed cell, if the edit callback tracks them.
+    fn mergeChunk(world: *World, io: std.Io, chunk_pos: ChunkPos, chunk: *Chunk, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block) !std.EnumSet(Chunk.Encoding.FaceRotation) {
         var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
-        var sides_changed: [6]bool = @splat(false);
 
         const zone_lock = tracy.Zone.begin(.{ .src = @src(), .name = "mergeChunk_lock_exclusive" });
         defer zone_lock.end();
-        try chunk.lockExclusive(io);
-        defer chunk.unlockExclusive(io);
+        try chunk.encoding_lock.lock(io);
+        defer chunk.encoding_lock.unlock(io);
 
-        const track_face_changes = if (world.edit_callback) |cb| cb.on_neighbor_face_change else false;
-        const old_sides = if (track_face_changes) chunk.encoding.extractAllFaces() else null;
         const was_grid = chunk.encoding == .grid;
-        // A uniform chunk that merges into a grid borrows `grid_buffer`. Restore
-        // this if no grid slot is free, or the chunk keeps a dead pointer.
+        // A uniform chunk that merges into a grid borrows `grid_buffer`. Restore this if nothing changed or no grid slot is free, or the chunk keeps a dead pointer.
         const old_encoding = chunk.encoding;
 
-        chunk.encoding.merge(merge, &grid_buffer);
+        const changes = chunk.encoding.mergeGridChanges(merge_grid, &grid_buffer) orelse {
+            chunk.encoding = old_encoding;
+            return .empty;
+        };
 
         if (was_grid and chunk.encoding != .grid) world.freeGrid(io, chunk_pos);
         if (!was_grid and chunk.encoding == .grid) {
@@ -636,14 +672,9 @@ pub const Editor = struct {
             };
             fillGrid(chunk, grid_slot.?);
         }
-
-        if (old_sides) |os| {
-            inline for (std.enums.values(Chunk.Encoding.FaceRotation), os) |side, old| {
-                const new = chunk.encoding.extractFace(side);
-                sides_changed[@backingInt(side)] = !std.meta.eql(new, old);
-            }
-        }
-        return sides_changed;
+        chunk.modified.store(true, .seq_cst);
+        const track_face_changes = if (world.edit_callback) |cb| cb.on_neighbor_face_change else false;
+        return if (track_face_changes) changes else .empty;
     }
 
     fn runEditCallback(
@@ -651,9 +682,10 @@ pub const Editor = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         chunk_pos: ChunkPos,
+        source: EditSource,
         err_store: *ErrorStore,
     ) std.Io.Cancelable!void {
-        callback.function(io, allocator, chunk_pos, callback.context) catch |err| return storeTaskError(err_store, err);
+        callback.function(io, allocator, chunk_pos, source, callback.context) catch |err| return storeTaskError(err_store, err);
     }
 
     fn editChunk(
@@ -661,8 +693,8 @@ pub const Editor = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         chunk_pos: ChunkPos,
-        encoding: Chunk.Encoding,
-        sides_changed: *[6]bool,
+        merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block,
+        sides_changed: *std.EnumSet(Chunk.Encoding.FaceRotation),
         err_store: *ErrorStore,
     ) std.Io.Cancelable!void {
         const zone = tracy.Zone.begin(.{ .src = @src() });
@@ -671,7 +703,7 @@ pub const Editor = struct {
         const chunk = self.world.loadChunk(io, allocator, chunk_pos, false) catch |err| return storeTaskError(err_store, err);
         defer chunk.release();
 
-        sides_changed.* = mergeChunk(self.world, io, chunk_pos, chunk, encoding) catch |err| return storeTaskError(err_store, err);
+        sides_changed.* = mergeChunk(self.world, io, chunk_pos, chunk, merge_grid) catch |err| return storeTaskError(err_store, err);
     }
 
     /// Propagates the edited chunks to their parents. Siblings that share one
@@ -696,7 +728,7 @@ pub const Editor = struct {
             try gop.value_ptr.append(self.temp_allocator, entry.key_ptr.*);
         }
 
-        // Distinct parents never touch the same chunk, so they propagate in parallel.
+        // Distinct parents are distinct chunks, and shared ancestors serialize on the encoding lock.
         var group_it = by_parent.iterator();
         while (group_it.next()) |entry| {
             group.async(io, propagateLodGroup, .{ self, io, allocator, entry.value_ptr.items, err_store });
@@ -704,9 +736,8 @@ pub const Editor = struct {
         try awaitTasks(group, io, err_store);
     }
 
-    /// Climbs the LOD chain for one parent group, merging and flushing each
-    /// level once. Stops when a level does not change its parent, or at
-    /// max_propagate_level. It does not write to `siblings`.
+    /// Climbs the LOD chain for one parent group, merging and flushing each level until it stops
+    /// changing its parent or the chain reaches `max_propagate_level`. Reads `siblings` only.
     fn propagateLodGroup(
         self: *const Editor,
         io: std.Io,
@@ -743,7 +774,9 @@ pub const Editor = struct {
     }
 };
 
-fn fetchChunk(self: *World, io: std.Io, chunk_pos: ChunkPos) !?*Chunk {
+/// The cached chunk at `chunk_pos` with a reference added for the caller to release, or null when it is not cached.
+/// Never loads or generates.
+pub fn fetchChunk(self: *World, io: std.Io, chunk_pos: ChunkPos) !?*Chunk {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
@@ -853,8 +886,7 @@ fn claimGrid(self: *World, io: std.Io, chunk_ptr: *Chunk, chunk_pos: ChunkPos, c
         {
             defer victim.chunk.encoding_lock.unlockShared(io);
             std.debug.assert(victim.chunk.encoding == .grid);
-            // A failed save must abort the eviction: falling through would remove
-            // the victim from `chunks` and overwrite its grids slot, losing it.
+            // A failed save must abort the eviction: falling through would remove the victim from `chunks` and overwrite its grids slot, losing it.
             try save(self, io, victim.chunk, victim.pos);
         }
         _ = chunks_shard.remove(victim.pos);
@@ -874,6 +906,8 @@ fn getBlocks(
     chunk_pos: ChunkPos,
     grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block,
 ) error{ Unrecoverable, OutOfMemory, Canceled }!struct { Chunk.Encoding, ChunkSource.GetBlocksMetadata } {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "World.getBlocks" });
+    defer zone.end();
     var encoding: Chunk.Encoding = .{ .uniform = .null };
     for (self.chunk_sources) |source| {
         if (source) |s| if (s.getBlocks) |get_blocks_fn| {
@@ -933,6 +967,23 @@ inline fn readBlockFromEncoding(encoding: Chunk.Encoding, local_pos: @Vector(3, 
     };
 }
 
+test "cells nest across levels and center on whole blocks at level 0" {
+    try std.testing.expectEqual(BlockPos{ 3, -2, 0 }, cellAt(0, .{ 3, -2, 0.4 }));
+    try std.testing.expectEqual(@Vector(3, f64){ 3, -2, 0 }, cellCenter(0, .{ 3, -2, 0 }));
+    var level: i32 = -4;
+    while (level <= 0) : (level += 1) {
+        var index: i64 = -40;
+        while (index < 40) : (index += 1) {
+            const cell: BlockPos = .{ index, 0, -index };
+            try std.testing.expectEqual(cell, cellAt(level, cellCenter(level, cell)));
+            // Every cell sits inside the level-0 cell that holds its center.
+            const block = cellAt(0, cellCenter(level, cell));
+            try std.testing.expectEqual(block, cellAt(0, cellCenter(level, cell) + @as(@Vector(3, f64), @splat(0.49 * cellSize(level)))));
+            try std.testing.expectEqual(block, cellAt(0, cellCenter(level, cell) - @as(@Vector(3, f64), @splat(0.49 * cellSize(level)))));
+        }
+    }
+}
+
 test "ChunkPos" {
     const testing = std.testing;
 
@@ -941,9 +992,6 @@ test "ChunkPos" {
     try testing.expectEqual(32, ChunkPos.levelToBlockRatio(0));
     try testing.expectEqual(64, ChunkPos.levelToBlockRatio(1));
 
-    const pos2 = ChunkPos{ .level = 5, .position = .{ 32, 32, 32 } };
-    try std.testing.expectEqual(BlockPos{ 32768, 32768, 32768 }, pos2.toGlobalBlockPos());
-
     const pos3 = ChunkPos.fromGlobalBlockPos(.{ 32, 64, 32 }, -5);
     try testing.expect(std.meta.eql(pos3, ChunkPos{ .level = -5, .position = .{ 32, 64, 32 } }));
 
@@ -951,10 +999,6 @@ test "ChunkPos" {
     try testing.expect(std.meta.eql(neg6, ChunkPos{ .level = -6, .position = .{ 128, 0, -2 } }));
     const neg8 = ChunkPos.fromGlobalBlockPos(.{ 100, -7, 0 }, -8);
     try testing.expect(std.meta.eql(neg8, ChunkPos{ .level = -8, .position = .{ 800, -56, 0 } }));
-
-    const pos4 = ChunkPos{ .level = 0, .position = .{ 1, 1, 1 } };
-    const pos5 = pos4.toLevel(-5);
-    try testing.expect(std.meta.eql(pos5, ChunkPos{ .level = -5, .position = .{ 32, 32, 32 } }));
 }
 
 pub fn makeTestingWorld(

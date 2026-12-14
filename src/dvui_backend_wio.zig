@@ -8,13 +8,16 @@ const wio = @import("wio");
 
 pub const kind: dvui.enums.Backend = .custom;
 
+/// The touch position that means "this touch is not down".
+const touch_away: dvui.Point = .{ .x = std.math.inf(f32), .y = std.math.inf(f32) };
+
 io: std.Io,
 window: wio.Window,
 size_natural: dvui.Size.Natural,
 size_physical: dvui.Size.Physical,
 arena: std.mem.Allocator = undefined,
 mod: dvui.enums.Mod = .none,
-touch: [10]dvui.Point = @splat(.{ .x = std.math.inf(f32), .y = std.math.inf(f32) }),
+touch: [10]dvui.Point = @splat(touch_away),
 
 renderer: vk_renderer,
 device: vk.DeviceProxy,
@@ -188,61 +191,22 @@ pub fn setCursor(self: *@This(), cursor: dvui.enums.Cursor) void {
 
 pub fn addEvent(self: *@This(), win: *dvui.Window, event: wio.Event) !bool {
     switch (event) {
-        .close => {
-            try win.addEventWindow(.{ .action = .close });
-            return false;
-        },
+        .close => try win.addEventWindow(.{ .action = .close }),
         .modifiers => |modifiers| {
             if (modifiers.shift) self.mod.combine(.lshift);
             if (modifiers.control) self.mod.combine(.lcontrol);
             if (modifiers.alt) self.mod.combine(.lalt);
-            return false;
         },
-        .unfocused => {
-            self.mod = .none;
-            return false;
-        },
-        .size_logical => |size| {
-            self.size_natural = convertSize(dvui.Size.Natural, size);
-            return false;
-        },
-        .size_physical => |size| {
-            self.size_physical = convertSize(dvui.Size.Physical, size);
-            return false;
-        },
+        .unfocused => self.mod = .none,
+        .size_logical => |size| self.size_natural = convertSize(dvui.Size.Natural, size),
+        .size_physical => |size| self.size_physical = convertSize(dvui.Size.Physical, size),
         .char => |char| {
             var utf8: [4]u8 = undefined;
             const len = try std.unicode.utf8Encode(char, &utf8);
-            return try win.addEventText(.{ .text = utf8[0..len] });
+            return win.addEventText(.{ .text = utf8[0..len] });
         },
-        .button_press, .button_release => |button| {
-            const maybe_mouse: ?dvui.enums.Button = switch (button) {
-                .mouse_left => .left,
-                .mouse_right => .right,
-                .mouse_middle => .middle,
-                .mouse_back => .four,
-                .mouse_forward => .five,
-                else => null,
-            };
-            if (maybe_mouse) |mouse| {
-                return try win.addEventMouseButton(mouse, if (event == .button_press) .press else .release);
-            }
-            const mod: dvui.enums.Mod = switch (button) {
-                .left_control, .right_control => .lcontrol,
-                .left_shift, .right_shift => .lshift,
-                .left_alt, .right_alt => .lalt,
-                .left_gui => .lcommand,
-                .right_gui => .rcommand,
-                else => .none,
-            };
-            if (event == .button_press) self.mod.combine(mod) else self.mod.unset(mod);
-            return try win.addEventKey(.{
-                .code = buttonToDvuiKey(button),
-                .action = if (event == .button_press) .down else .up,
-                .mod = self.mod,
-            });
-        },
-        .button_repeat => |button| return try win.addEventKey(.{
+        .button_press, .button_release => |button| return self.addButtonEvent(win, button, event == .button_press),
+        .button_repeat => |button| return win.addEventKey(.{
             .code = buttonToDvuiKey(button),
             .action = .repeat,
             .mod = self.mod,
@@ -251,36 +215,58 @@ pub fn addEvent(self: *@This(), win: *dvui.Window, event: wio.Event) !bool {
             const x: f32 = @floatFromInt(mouse.x);
             const y: f32 = @floatFromInt(mouse.y);
             const scale = self.pixelSize().w / self.windowSize().w;
-            return try win.addEventMouseMotion(.{ .pt = .{ .x = x * scale, .y = y * scale } });
+            return win.addEventMouseMotion(.{ .pt = .{ .x = x * scale, .y = y * scale } });
         },
-        .scroll_vertical, .scroll_horizontal => |ticks| return try win.addEventMouseWheel(-ticks * dvui.scroll_speed, if (event == .scroll_vertical) .vertical else .horizontal, null),
+        .scroll_vertical, .scroll_horizontal => |ticks| return win.addEventMouseWheel(-ticks * dvui.scroll_speed, if (event == .scroll_vertical) .vertical else .horizontal, null),
         .touch => |touch| {
             const button = touchIdToDvuiButton(touch.id) orelse return false;
             const xnorm = @as(f32, @floatFromInt(touch.x)) / self.size_natural.w;
             const ynorm = @as(f32, @floatFromInt(touch.y)) / self.size_natural.h;
             const old = self.touch[touch.id];
             self.touch[touch.id] = .{ .x = xnorm, .y = ynorm };
-            if (std.math.isInf(old.x)) {
-                return try win.addEventPointer(.{ .button = button, .action = .press, .xynorm = self.touch[touch.id] });
-            }
-            return try win.addEventTouchMotion(button, xnorm, ynorm, old.x - xnorm, old.y - ynorm);
+            if (std.math.isInf(old.x)) return win.addEventPointer(.{ .button = button, .action = .press, .xynorm = self.touch[touch.id] });
+            return win.addEventTouchMotion(button, xnorm, ynorm, old.x - xnorm, old.y - ynorm);
         },
         .touch_end => |touch| {
             const button = touchIdToDvuiButton(touch.id) orelse return false;
             const xynorm = self.touch[touch.id];
-            self.touch[touch.id] = .{ .x = std.math.inf(f32), .y = std.math.inf(f32) };
-            return try win.addEventPointer(.{ .button = button, .action = .release, .xynorm = xynorm });
+            self.touch[touch.id] = touch_away;
+            return win.addEventPointer(.{ .button = button, .action = .release, .xynorm = xynorm });
         },
-        else => return false,
+        else => {},
     }
+    return false;
+}
+
+fn addButtonEvent(self: *@This(), win: *dvui.Window, button: wio.Button, press: bool) !bool {
+    const maybe_mouse: ?dvui.enums.Button = switch (button) {
+        .mouse_left => .left,
+        .mouse_right => .right,
+        .mouse_middle => .middle,
+        .mouse_back => .four,
+        .mouse_forward => .five,
+        else => null,
+    };
+    if (maybe_mouse) |mouse| return win.addEventMouseButton(mouse, if (press) .press else .release);
+    const mod: dvui.enums.Mod = switch (button) {
+        .left_control, .right_control => .lcontrol,
+        .left_shift, .right_shift => .lshift,
+        .left_alt, .right_alt => .lalt,
+        .left_gui => .lcommand,
+        .right_gui => .rcommand,
+        else => .none,
+    };
+    if (press) self.mod.combine(mod) else self.mod.unset(mod);
+    return win.addEventKey(.{
+        .code = buttonToDvuiKey(button),
+        .action = if (press) .down else .up,
+        .mod = self.mod,
+    });
 }
 
 pub fn textInputRect(self: *@This(), rect: ?dvui.Rect.Natural) void {
-    if (rect) |r| {
-        self.window.enableTextInput(.{ .cursor = .{ .x = @trunc(r.x), .y = @trunc(r.y) } });
-    } else {
-        self.window.disableTextInput();
-    }
+    const position = rect orelse return self.window.disableTextInput();
+    self.window.enableTextInput(.{ .cursor = .{ .x = @trunc(position.x), .y = @trunc(position.y) } });
 }
 
 pub fn renderPresent(_: *@This()) void {}

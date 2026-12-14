@@ -9,19 +9,21 @@ const wio = @import("wio");
 const Renderer = @import("Renderer.zig");
 const zignal = @import("zignal");
 const core = @import("Renderer/vulkan/core.zig");
+const meshlet = @import("Renderer/meshlet.zig");
 const VulkanRenderer = @import("Renderer/vulkan/VulkanRenderer.zig").VulkanRenderer;
 const GpuProfiler = @import("Renderer/vulkan/tracy_gpu.zig").GpuProfiler;
 const Block = @import("world/Block.zig").Block;
 const Chunk = @import("world/Chunk.zig");
 const World = @import("world/World.zig");
 
+/// Lists the present modes the settings page offers.
 pub const PresentMode = enum {
     vsync,
     mailbox,
     immediate,
 };
 
-/// Lists screenshot resolutions. Native keeps the current swapchain size.
+/// Native keeps the current swapchain size.
 pub const ScreenshotResolution = enum {
     native,
     @"720p",
@@ -41,7 +43,7 @@ pub const ScreenshotResolution = enum {
         };
     }
 
-    pub fn targetExtent(self: @This(), native: vk.Extent2D) vk.Extent2D {
+    fn targetExtent(self: @This(), native: vk.Extent2D) vk.Extent2D {
         return switch (self) {
             .native => native,
             .@"720p" => .{ .width = 1280, .height = 720 },
@@ -60,33 +62,33 @@ pub const max_frames_in_flight: u32 = 2;
 allocator: std.mem.Allocator,
 surface: vk.SurfaceKHR = .null_handle,
 
-instance: vk.InstanceProxy,
+instance: vk.InstanceProxy = undefined,
 
-debug_callback: vk.DebugUtilsMessengerEXT,
+debug_callback: vk.DebugUtilsMessengerEXT = .null_handle,
 
-pdev: vk.PhysicalDevice,
-props: vk.PhysicalDeviceProperties,
-mem_props: vk.PhysicalDeviceMemoryProperties,
-sampler_anisotropy: bool = false,
+pdev: vk.PhysicalDevice = undefined,
+props: vk.PhysicalDeviceProperties = undefined,
+mem_props: vk.PhysicalDeviceMemoryProperties = undefined,
+/// The optional features the device supports and `init` enables.
+features: vk.PhysicalDeviceFeatures = .{},
 pipeline_creation_feedback: bool = false,
-depth_clamp: bool = false,
-depth_bias_clamp: bool = false,
+mesh_workgroup_size: u32 = min_mesh_workgroup_size,
 
-dev: vk.DeviceProxy,
+dev: vk.DeviceProxy = undefined,
 
-graphics_queue: vk.Queue,
-present_queue: vk.Queue,
-queue_family_index: u32,
-present_queue_family_index: u32,
+graphics_queue: vk.Queue = undefined,
+present_queue: vk.Queue = undefined,
+queue_family_index: u32 = undefined,
+present_queue_family_index: u32 = undefined,
 
-command_pool: vk.CommandPool,
+command_pool: vk.CommandPool = undefined,
 upload_command_pool: vk.CommandPool = .null_handle,
 cmd_buffers: [max_frames_in_flight]vk.CommandBuffer = undefined,
 
 image_acquired_semaphores: [max_frames_in_flight]vk.Semaphore = @splat(.null_handle),
 
 swapchain: vk.SwapchainKHR = .null_handle,
-swapchain_format: vk.Format = .b8g8r8a8_srgb,
+swapchain_format: vk.Format = .b8g8r8a8_unorm,
 swapchain_images: []SwapchainImage = &.{},
 swapchain_extent: vk.Extent2D = .{ .width = 800, .height = 600 },
 // The frame loop thread owns these flags, like every other swapchain field.
@@ -95,30 +97,34 @@ suboptimal_recreate_requested: bool = false,
 
 transfer_queue: vk.Queue = undefined,
 transfer_queue_family_index: u32 = undefined,
+// Separate from `command_pool`: opening a game recreates the swapchain, which resets that pool while the UI buffer records.
 ui_command_pool: vk.CommandPool = .null_handle,
 transfer_semaphore: vk.Semaphore = .null_handle,
 transfer_semaphore_value: std.atomic.Value(u64) = .init(0),
 graphics_timeline_semaphore: vk.Semaphore = .null_handle,
 gpu_profiler: GpuProfiler = .{},
-// Cross-thread frame counter: read with .acquire by submitBatch / waitSubmittedFrames and
-// advanced with .release by submitFrameWithExtra; the pair orders the two submit paths.
+// Cross-thread frame counter. Readers load it with .acquire. `submitFrameWithExtra`
+// advances it after a successful submit with .release.
 frame_number: std.atomic.Value(u64) = .init(0),
 queue_mutex: std.Io.Mutex = .init,
-/// Serializes transfer-queue submissions against the face-buffer grow, so a transfer
-/// submit does not queue behind graphics submits, present, or scene growth stalls.
+/// Serializes transfer-queue submissions against the face-buffer grow. On a dedicated transfer
+/// family a submit takes no graphics mutex, so it never queues behind graphics work or present.
 transfer_queue_mutex: std.Io.Mutex = .init,
 
 /// Routes Vulkan host allocations to `allocator`.
 vkalloc: vk.AllocationCallbacks,
 
 screenshot_staging: ?ScreenshotStaging = null,
-/// Set by `requestScreenshot`; the next UI pass records the copy.
+/// Set by `requestScreenshot`. The next UI pass records the copy.
 screenshot_request: ?ScreenshotResolution = null,
-/// Set when a submitted frame copies the swapchain image; `savePendingScreenshot` saves it.
-pending_screenshot: ?PendingScreenshot = null,
+/// The frame thread owns it. `startPendingScreenshotSave` turns a recorded copy into a save, and
+/// `pollScreenshotSave` reaps that.
+screenshot: union(enum) { idle, copying: ScreenshotResolution, saving: std.Io.Future(bool) } = .idle,
+/// Set by the save task as it finishes, so the frame thread reaps it without blocking.
+screenshot_save_done: std.atomic.Value(bool) = .init(false),
 
 /// One swapchain image and the resources indexed by its image index.
-pub const SwapchainImage = struct {
+const SwapchainImage = struct {
     image: vk.Image,
     view: vk.ImageView,
     layout: vk.ImageLayout,
@@ -133,10 +139,8 @@ const ScreenshotStaging = struct {
     size: vk.DeviceSize,
 };
 
-const PendingScreenshot = struct {
-    extent: vk.Extent2D,
-    resolution: ScreenshotResolution,
-};
+/// `writeScreenshot` swizzles BGRA and hands RGBA straight to zignal, so only 8-bit RGBA/BGRA swapchain formats work.
+const screenshot_texel_bytes = 4;
 
 fn getProcAddr(instance: ?vk.Instance, procname: [*:0]const u8) ?*const fn () void {
     return @ptrCast(wio.vkGetInstanceProcAddr(@intFromPtr(instance), procname));
@@ -151,35 +155,37 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
 
     var selected_pdev: ?vk.PhysicalDevice = null;
     var best_score: u32 = 0;
+    // A device below this much free device-local memory cannot hold the renderer's startup buffers. It loses to
+    // any device that has enough, and stays a fallback so a machine whose only GPU is busy still tries.
+    var fallback_pdev: ?vk.PhysicalDevice = null;
+    var fallback_score: u32 = 0;
 
     for (pdevs) |pdev| {
-        var robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT = .{};
+        var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{};
+        var robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT = .{ .p_next = @ptrCast(&mesh_features) };
         var features13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = @ptrCast(&robustness2_features) };
         var features12: vk.PhysicalDeviceVulkan12Features = .{ .p_next = @ptrCast(&features13) };
-        var features11: vk.PhysicalDeviceVulkan11Features = .{ .p_next = @ptrCast(&features12) };
-        var features2: vk.PhysicalDeviceFeatures2 = .{ .features = .{}, .p_next = @ptrCast(&features11) };
+        var features2: vk.PhysicalDeviceFeatures2 = .{ .features = .{}, .p_next = @ptrCast(&features12) };
         self.instance.getPhysicalDeviceFeatures2(pdev, &features2);
 
         const props = self.instance.getPhysicalDeviceProperties(pdev);
         // An instance API of 1.3 does not guarantee every enumerated device exposes device API 1.3.
         if (props.api_version < vk.API_VERSION_1_3.toU32()) continue;
 
-        const anisotropy_supported = features2.features.sampler_anisotropy == .true;
-        const required = features2.features.multi_draw_indirect == .true and
-            features2.features.draw_indirect_first_instance == .true and
-            features2.features.shader_int_64 == .true and features2.features.independent_blend == .true and
-            features11.shader_draw_parameters == .true and
-            features12.draw_indirect_count == .true and features12.descriptor_indexing == .true and
+        const required = features2.features.shader_int_64 == .true and features2.features.independent_blend == .true and
+            features12.descriptor_indexing == .true and
             features12.shader_sampled_image_array_non_uniform_indexing == .true and
             features12.descriptor_binding_sampled_image_update_after_bind == .true and
             features12.runtime_descriptor_array == .true and features12.descriptor_binding_partially_bound == .true and
             features12.buffer_device_address == .true and
             features12.timeline_semaphore == .true and
             features13.synchronization_2 == .true and features13.dynamic_rendering == .true and
+            features13.maintenance_4 == .true and
+            mesh_features.task_shader == .true and mesh_features.mesh_shader == .true and
             robustness2_features.null_descriptor == .true;
         if (!required) continue;
 
-        _ = self.selectQueueFamilies(pdev, allocator) catch |err| switch (err) {
+        const families = self.selectQueueFamilies(pdev, allocator) catch |err| switch (err) {
             error.NoGraphicsQueue, error.NoPresentQueue => continue,
             else => return err,
         };
@@ -197,35 +203,91 @@ fn selectPhysicalDevice(self: *VulkanContext, allocator: std.mem.Allocator) !vk.
         defer allocator.free(present_modes);
         if (surface_formats.len == 0 or present_modes.len == 0) continue;
 
-        var score: u32 = if (props.device_type == .discrete_gpu) 10 else if (props.device_type == .integrated_gpu) 5 else 1;
-        // NVIDIA's Vulkan driver produces false-positive thread sanitizer errors,
-        // making TSAN builds unusable with NVIDIA hardware. Demote to lowest priority
-        // so the integrated GPU (or another vendor's discrete GPU) is preferred instead.
+        var score: u32 = switch (props.device_type) {
+            .discrete_gpu => 10,
+            .integrated_gpu => 5,
+            else => 1,
+        };
+        // NVIDIA's Vulkan driver produces false-positive thread sanitizer errors, so TSAN builds
+        // demote NVIDIA to lowest priority and another GPU wins instead.
         if (options.sanitize_thread) {
             const device_name = std.mem.sliceTo(&props.device_name, 0);
             if (std.mem.find(u8, device_name, "NVIDIA") != null) score = 1;
         }
+        const free_device_local = self.freeDeviceLocalBytes(pdev, ext_props);
+        if (free_device_local < min_device_local_bytes) {
+            std.log.warn("{s}: {d} MiB of device-local memory free, below the {d} MiB the renderer needs", .{
+                std.mem.sliceTo(&props.device_name, 0),
+                free_device_local >> 20,
+                min_device_local_bytes >> 20,
+            });
+            if (score > fallback_score) {
+                fallback_score = score;
+                fallback_pdev = pdev;
+            }
+            continue;
+        }
         if (score > best_score) {
             best_score = score;
             selected_pdev = pdev;
-            self.sampler_anisotropy = anisotropy_supported;
-            self.depth_clamp = features2.features.depth_clamp == .true;
-            self.depth_bias_clamp = features2.features.depth_bias_clamp == .true;
+            self.props = props;
+            self.features = .{
+                .sampler_anisotropy = features2.features.sampler_anisotropy,
+                .depth_clamp = features2.features.depth_clamp,
+                .depth_bias_clamp = features2.features.depth_bias_clamp,
+            };
+            self.mesh_workgroup_size = self.preferredMeshWorkgroupSize(pdev);
+            self.queue_family_index = families.graphics;
+            self.present_queue_family_index = families.present;
+            self.transfer_queue_family_index = families.transfer;
         }
     }
-    return selected_pdev orelse error.NoSuitablePhysicalDevice;
+    return selected_pdev orelse fallback_pdev orelse error.NoSuitablePhysicalDevice;
 }
+
+/// Device-local memory the renderer needs at startup: the 256 MiB face buffer plus the shadow array's 1 GiB cap.
+const min_device_local_bytes: vk.DeviceSize = 256 * 1024 * 1024 + (1 << 30);
+
+/// Bytes the device can still allocate in its device-local heaps. Falls back to their total size when
+/// the driver reports no budget.
+fn freeDeviceLocalBytes(self: *VulkanContext, pdev: vk.PhysicalDevice, ext_props: []const vk.ExtensionProperties) vk.DeviceSize {
+    const has_budget = hasExtension(ext_props, vk.extensions.ext_memory_budget.name);
+    var budget: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = .{ .heap_budget = @splat(0), .heap_usage = @splat(0) };
+    var props: vk.PhysicalDeviceMemoryProperties2 = .{ .memory_properties = undefined, .p_next = if (has_budget) @ptrCast(&budget) else null };
+    self.instance.getPhysicalDeviceMemoryProperties2(pdev, &props);
+    const mem = props.memory_properties;
+    var total: vk.DeviceSize = 0;
+    for (mem.memory_heaps[0..@min(mem.memory_heap_count, mem.memory_heaps.len)], 0..) |heap, i| {
+        if (!heap.flags.device_local) continue;
+        total += if (has_budget) budget.heap_budget[i] else heap.size;
+    }
+    return total;
+}
+
+/// The device's preferred mesh workgroup size, clamped so a meshlet's 64 vertices divide evenly.
+fn preferredMeshWorkgroupSize(self: *VulkanContext, pdev: vk.PhysicalDevice) u32 {
+    var mesh_props: vk.PhysicalDeviceMeshShaderPropertiesEXT = undefined;
+    mesh_props.s_type = .physical_device_mesh_shader_properties_ext;
+    mesh_props.p_next = null;
+    var props: vk.PhysicalDeviceProperties2 = .{ .properties = undefined, .p_next = @ptrCast(&mesh_props) };
+    self.instance.getPhysicalDeviceProperties2(pdev, &props);
+    const preferred = std.math.clamp(mesh_props.max_preferred_mesh_work_group_invocations, min_mesh_workgroup_size, max_mesh_workgroup_size);
+    return @min(std.math.floorPowerOfTwo(u32, preferred), mesh_props.max_mesh_work_group_invocations);
+}
+
+const min_mesh_workgroup_size: u32 = 32;
+// A wider workgroup than one invocation per meshlet vertex only idles.
+const max_mesh_workgroup_size: u32 = meshlet.max_vertices;
 
 const required_device_extensions = [_][*:0]const u8{
     vk.extensions.khr_swapchain.name,
     vk.extensions.ext_robustness_2.name,
     vk.extensions.khr_push_descriptor.name,
+    vk.extensions.ext_mesh_shader.name,
 };
 
 fn hasExtension(ext_props: []const vk.ExtensionProperties, name: [*:0]const u8) bool {
-    for (ext_props) |ext| {
-        if (std.mem.eql(u8, std.mem.sliceTo(&ext.extension_name, 0), std.mem.span(name))) return true;
-    }
+    for (ext_props) |ext| if (std.mem.eql(u8, std.mem.sliceTo(&ext.extension_name, 0), std.mem.span(name))) return true;
     return false;
 }
 
@@ -258,6 +320,7 @@ fn selectQueueFamilies(self: *VulkanContext, pdev: vk.PhysicalDevice, allocator:
     return .{ .graphics = final_graphics, .present = final_present, .transfer = transfer_family orelse final_graphics };
 }
 
+/// Creates the instance, the surface, the device, and the frame resources.
 pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     std.log.info("VulkanContext.init: Starting Vulkan initialization...", .{});
 
@@ -266,27 +329,17 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 
     self.* = .{
         .vkalloc = host_allocation.callbacks(&self.allocator),
-        .debug_callback = .null_handle,
         .allocator = allocator,
-        .instance = undefined,
-        .pdev = undefined,
-        .props = undefined,
-        .mem_props = undefined,
-        .dev = undefined,
-        .graphics_queue = undefined,
-        .present_queue = undefined,
-        .queue_family_index = undefined,
-        .present_queue_family_index = undefined,
-        .command_pool = undefined,
     };
 
     const vkb: vk.BaseWrapper = .load(getProcAddr);
 
+    const app_version = vk.makeApiVersion(0, 1, 0, 0).toU32();
     const app_info: vk.ApplicationInfo = .{
         .p_application_name = "Terrafinity",
-        .application_version = vk.makeApiVersion(0, 1, 0, 0).toU32(),
+        .application_version = app_version,
         .p_engine_name = "No Engine",
-        .engine_version = vk.makeApiVersion(0, 1, 0, 0).toU32(),
+        .engine_version = app_version,
         .api_version = vk.API_VERSION_1_3.toU32(),
     };
 
@@ -339,14 +392,10 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     }
     errdefer if (self.debug_callback != .null_handle) self.instance.destroyDebugUtilsMessengerEXT(self.debug_callback, &self.vkalloc);
 
-    var surface: vk.SurfaceKHR = .null_handle;
-    try window.vkCreateSurface(@intFromPtr(self.instance.handle), &self.vkalloc, @ptrCast(&surface));
-
-    self.surface = surface;
+    try window.vkCreateSurface(@intFromPtr(self.instance.handle), &self.vkalloc, @ptrCast(&self.surface));
     errdefer self.instance.destroySurfaceKHR(self.surface, &self.vkalloc);
 
     self.pdev = try self.selectPhysicalDevice(allocator);
-    self.props = self.instance.getPhysicalDeviceProperties(self.pdev);
     self.mem_props = self.instance.getPhysicalDeviceMemoryProperties(self.pdev);
 
     const ext_props = try self.instance.enumerateDeviceExtensionPropertiesAlloc(self.pdev, null, allocator);
@@ -354,12 +403,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     self.pipeline_creation_feedback = hasExtension(ext_props, vk.extensions.ext_pipeline_creation_feedback.name);
     std.log.info("Physical device supports VK_EXT_pipeline_creation_feedback: {}", .{self.pipeline_creation_feedback});
 
-    const queue_families = try self.selectQueueFamilies(self.pdev, allocator);
-    self.queue_family_index = queue_families.graphics;
-    self.present_queue_family_index = queue_families.present;
-    self.transfer_queue_family_index = queue_families.transfer;
-
-    var device_extension_buf: [5][*:0]const u8 = undefined;
+    var device_extension_buf: [required_device_extensions.len + 2][*:0]const u8 = undefined;
     var device_extensions: std.ArrayList([*:0]const u8) = .initBuffer(&device_extension_buf);
     // selectPhysicalDevice rejects devices missing any of these.
     device_extensions.appendSliceAssumeCapacity(&required_device_extensions);
@@ -374,7 +418,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     const queue_priority: f32 = 1.0;
     var queue_create_infos: [3]vk.DeviceQueueCreateInfo = undefined;
     var queue_count: u32 = 0;
-    const families: [3]u32 = .{ queue_families.graphics, queue_families.present, queue_families.transfer };
+    const families: [3]u32 = .{ self.queue_family_index, self.present_queue_family_index, self.transfer_queue_family_index };
     for (families, 0..) |f, i| {
         if (std.mem.findScalar(u32, families[0..i], f) != null) continue;
         queue_create_infos[queue_count] = .{
@@ -385,16 +429,22 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         queue_count += 1;
     }
 
+    var mesh_features: vk.PhysicalDeviceMeshShaderFeaturesEXT = .{
+        .task_shader = .true,
+        .mesh_shader = .true,
+    };
     var robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT = .{
         .null_descriptor = .true,
+        .p_next = @ptrCast(&mesh_features),
     };
     var features13: vk.PhysicalDeviceVulkan13Features = .{
         .synchronization_2 = .true,
         .dynamic_rendering = .true,
+        // The mesh shader's workgroup size is a specialization constant (LocalSizeId).
+        .maintenance_4 = .true,
         .p_next = @ptrCast(&robustness2_features),
     };
     var features12: vk.PhysicalDeviceVulkan12Features = .{
-        .draw_indirect_count = .true,
         .descriptor_indexing = .true,
         .shader_sampled_image_array_non_uniform_indexing = .true,
         .descriptor_binding_sampled_image_update_after_bind = .true,
@@ -404,21 +454,15 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         .timeline_semaphore = .true,
         .p_next = @ptrCast(&features13),
     };
-    var features11: vk.PhysicalDeviceVulkan11Features = .{
-        .shader_draw_parameters = .true,
-        .p_next = @ptrCast(&features12),
-    };
     var features: vk.PhysicalDeviceFeatures2 = .{
         .features = .{
-            .multi_draw_indirect = .true,
-            .draw_indirect_first_instance = .true,
             .shader_int_64 = .true,
             .independent_blend = .true,
-            .sampler_anisotropy = if (self.sampler_anisotropy) .true else .false,
-            .depth_clamp = if (self.depth_clamp) .true else .false,
-            .depth_bias_clamp = if (self.depth_bias_clamp) .true else .false,
+            .sampler_anisotropy = self.features.sampler_anisotropy,
+            .depth_clamp = self.features.depth_clamp,
+            .depth_bias_clamp = self.features.depth_bias_clamp,
         },
-        .p_next = @ptrCast(&features11),
+        .p_next = @ptrCast(&features12),
     };
 
     const device_info: vk.DeviceCreateInfo = .{
@@ -440,24 +484,23 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     self.dev = .init(dev_handle, dev_wrapper);
     errdefer self.dev.destroyDevice(&self.vkalloc);
 
-    self.graphics_queue = self.dev.getDeviceQueue(queue_families.graphics, 0);
-    self.present_queue = self.dev.getDeviceQueue(queue_families.present, 0);
-    self.transfer_queue = self.dev.getDeviceQueue(queue_families.transfer, 0);
+    self.graphics_queue = self.dev.getDeviceQueue(self.queue_family_index, 0);
+    self.present_queue = self.dev.getDeviceQueue(self.present_queue_family_index, 0);
+    self.transfer_queue = self.dev.getDeviceQueue(self.transfer_queue_family_index, 0);
 
     const pool_info: vk.CommandPoolCreateInfo = .{
         .flags = .{ .reset_command_buffer = true },
-        .queue_family_index = queue_families.graphics,
+        .queue_family_index = self.queue_family_index,
     };
     self.command_pool = try self.dev.createCommandPool(&pool_info, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.command_pool, &self.vkalloc);
 
     // Graphics family on purpose: single-time upload command buffers from this pool are
     // submitted to the graphics queue (see core.SingleTime.endLocked in vulkan/core.zig).
-    const upload_pool_info: vk.CommandPoolCreateInfo = .{
+    self.upload_command_pool = try self.dev.createCommandPool(&.{
         .flags = .{ .reset_command_buffer = true, .transient = true },
-        .queue_family_index = queue_families.graphics,
-    };
-    self.upload_command_pool = try self.dev.createCommandPool(&upload_pool_info, &self.vkalloc);
+        .queue_family_index = self.queue_family_index,
+    }, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.upload_command_pool, &self.vkalloc);
 
     self.gpu_profiler = try GpuProfiler.init(
@@ -472,13 +515,8 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     self.ui_command_pool = try self.dev.createCommandPool(&pool_info, &self.vkalloc);
     errdefer self.dev.destroyCommandPool(self.ui_command_pool, &self.vkalloc);
 
-    var timeline_info: vk.SemaphoreTypeCreateInfo = .{
-        .semaphore_type = .timeline,
-        .initial_value = 0,
-    };
-    const timeline_sem_info: vk.SemaphoreCreateInfo = .{
-        .p_next = &timeline_info,
-    };
+    const timeline_info: vk.SemaphoreTypeCreateInfo = .{ .semaphore_type = .timeline, .initial_value = 0 };
+    const timeline_sem_info: vk.SemaphoreCreateInfo = .{ .p_next = &timeline_info };
     self.transfer_semaphore = try self.dev.createSemaphore(&timeline_sem_info, &self.vkalloc);
     errdefer self.dev.destroySemaphore(self.transfer_semaphore, &self.vkalloc);
 
@@ -490,17 +528,22 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
         semaphore.* = try self.dev.createSemaphore(&.{}, &self.vkalloc);
     }
 
-    const cmd_alloc_info: vk.CommandBufferAllocateInfo = .{
+    try self.dev.allocateCommandBuffers(&.{
         .command_pool = self.command_pool,
         .level = .primary,
         .command_buffer_count = max_frames_in_flight,
-    };
-    try self.dev.allocateCommandBuffers(&cmd_alloc_info, &self.cmd_buffers);
+    }, &self.cmd_buffers);
 
     return self;
 }
 
+/// Releases every device and instance object, then the context itself.
 pub fn deinit(self: *VulkanContext, io: std.Io) void {
+    self.stopScreenshotSave(io);
+    // Lock order is transfer then graphics, like deviceWaitIdleLocked: a transfer submit holds only
+    // the transfer mutex and may be blocked on the graphics mutex, so taking the graphics mutex
+    // first would deadlock deviceWaitIdle against a submit that is not queued yet.
+    self.transfer_queue_mutex.lockUncancelable(io);
     self.queue_mutex.lockUncancelable(io);
 
     self.dev.deviceWaitIdle() catch |err| {
@@ -536,13 +579,12 @@ pub fn deinit(self: *VulkanContext, io: std.Io) void {
     self.allocator.destroy(self.dev.wrapper);
 
     self.queue_mutex.unlock(io);
+    self.transfer_queue_mutex.unlock(io);
     self.allocator.destroy(self);
 }
 
 fn destroyImageAcquiredSemaphores(self: *VulkanContext) void {
-    for (self.image_acquired_semaphores) |semaphore| {
-        if (semaphore != .null_handle) self.dev.destroySemaphore(semaphore, &self.vkalloc);
-    }
+    for (self.image_acquired_semaphores) |semaphore| if (semaphore != .null_handle) self.dev.destroySemaphore(semaphore, &self.vkalloc);
 }
 
 /// Destroys the view and the semaphore of each entry. The caller frees the slice.
@@ -553,9 +595,9 @@ fn destroySwapchainImages(self: *VulkanContext, images: []const SwapchainImage) 
     }
 }
 
-/// Creates the swapchain, or replaces it when a recreation is requested. Without a request,
+/// Creates the swapchain, or replaces it while a recreation request is pending. Without a request,
 /// an existing swapchain stays, so a renderer init reuses the swapchain of the menu.
-pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, gamma_correction: bool, present_mode: PresentMode) !void {
+pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: PresentMode) !void {
     if (self.swapchain_extent.width == 0 or self.swapchain_extent.height == 0) {
         return error.InvalidWindowSize;
     }
@@ -574,15 +616,15 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, gamma_correction:
             .height = std.math.clamp(self.swapchain_extent.height, caps.min_image_extent.height, caps.max_image_extent.height),
         };
 
-    // A 0x0 surface extent means the window is minimized; keep the existing swapchain
-    // instead of treating it as a failed recreate (which would spin the retry loop).
-    // On first creation there is none to keep, so fall through and fail loudly.
+    // A 0x0 surface extent means a minimized window, so keep the existing swapchain instead of
+    // treating it as a failed recreate, which would spin the retry loop. On first creation
+    // there is none to keep, so fall through and fail loudly.
     if (self.swapchain != .null_handle and (actual_extent.width == 0 or actual_extent.height == 0)) {
         std.log.info("Swapchain: surface reports a 0x0 extent (window minimized), keeping existing swapchain", .{});
         return;
     }
 
-    const surface_format = try self.chooseSurfaceFormat(gamma_correction);
+    const surface_format = try self.chooseSurfaceFormat();
     const vk_present_mode = try self.choosePresentMode(present_mode);
 
     const min_for_mode: u32 = switch (vk_present_mode) {
@@ -645,15 +687,12 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, gamma_correction:
     self.swapchain_needs_recreate = false;
 }
 
-/// Returns the first preferred format that the surface supports, else the first surface format.
-fn chooseSurfaceFormat(self: *VulkanContext, gamma_correction: bool) !vk.SurfaceFormatKHR {
+/// Returns the first preferred UNORM format that the surface supports, else the first surface format.
+fn chooseSurfaceFormat(self: *VulkanContext) !vk.SurfaceFormatKHR {
     const surface_formats = try self.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(self.pdev, self.surface, self.allocator);
     defer self.allocator.free(surface_formats);
 
-    const preferred_formats: [2]vk.Format = if (gamma_correction)
-        .{ .b8g8r8a8_srgb, .r8g8b8a8_srgb }
-    else
-        .{ .b8g8r8a8_unorm, .r8g8b8a8_unorm };
+    const preferred_formats: [2]vk.Format = .{ .b8g8r8a8_unorm, .r8g8b8a8_unorm };
     for (preferred_formats) |preferred| {
         for (surface_formats) |surface_format| {
             if (surface_format.format == preferred) return surface_format;
@@ -678,7 +717,6 @@ fn choosePresentMode(self: *VulkanContext, present_mode: PresentMode) !vk.Presen
     return .fifo_khr;
 }
 
-/// Creates a view and a render-complete semaphore for each image of `swapchain`.
 fn createSwapchainImages(self: *VulkanContext, swapchain: vk.SwapchainKHR, format: vk.Format) ![]SwapchainImage {
     const images = try self.dev.getSwapchainImagesAllocKHR(swapchain, self.allocator);
     defer self.allocator.free(images);
@@ -697,6 +735,7 @@ fn createSwapchainImages(self: *VulkanContext, swapchain: vk.SwapchainKHR, forma
     return entries;
 }
 
+/// Records a full-image layout transition with a color-aspect memory barrier.
 pub fn transitionImageLayout(dev: vk.DeviceProxy, cmd: vk.CommandBuffer, image: vk.Image, old_layout: vk.ImageLayout, new_layout: vk.ImageLayout) void {
     const src_stage: vk.PipelineStageFlags2 = switch (old_layout) {
         .undefined => .{ .top_of_pipe = true },
@@ -711,8 +750,8 @@ pub fn transitionImageLayout(dev: vk.DeviceProxy, cmd: vk.CommandBuffer, image: 
     const barrier = vk.ImageMemoryBarrier2{
         .src_stage_mask = src_stage,
         .src_access_mask = src_access,
-        // present_src_khr uses bottom_of_pipe with an empty access mask on purpose: the present
-        // engine's reads are ordered by the render-complete semaphore, not by barrier access.
+        // present_src_khr uses bottom_of_pipe with an empty access mask on purpose: the
+        // render-complete semaphore orders the present engine's reads, not the barrier access.
         .dst_stage_mask = if (new_layout == .color_attachment_optimal) .{ .color_attachment_output = true } else .{ .bottom_of_pipe = true },
         .dst_access_mask = if (new_layout == .color_attachment_optimal) .{ .color_attachment_write = true, .color_attachment_read = true } else .{},
         .old_layout = old_layout,
@@ -769,8 +808,8 @@ pub fn requestSwapchainRecreate(self: *VulkanContext) void {
 
 /// Sets the swapchain extent to the window size and requests a recreation.
 pub fn setExtentFromWindow(self: *VulkanContext, size: wio.Size) void {
-    // xdg-shell reports a 0x0 content size while the window is minimized; keep the last
-    // valid extent so rendering keeps working until the window is shown again.
+    // xdg-shell reports a 0x0 content size when the user minimizes the window. Keep the
+    // last valid extent so rendering keeps working until the window returns.
     if (size.width == 0 or size.height == 0) return;
     self.swapchain_extent = .{ .width = @intCast(size.width), .height = @intCast(size.height) };
     self.requestSwapchainRecreate();
@@ -822,14 +861,15 @@ fn swapchainError(self: *VulkanContext, err: anytype) !noreturn {
     }
 }
 
-/// Requests one recreation on the first suboptimal result; some platforms keep reporting it after a valid recreation.
+/// Requests one recreation on the first suboptimal result. Some platforms keep reporting it after a valid recreation.
 fn noteSuboptimal(self: *VulkanContext, result: vk.Result) void {
     if (result != .suboptimal_khr or self.suboptimal_recreate_requested) return;
     self.suboptimal_recreate_requested = true;
     self.swapchain_needs_recreate = true;
 }
 
-pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext, prepass_cmd_buffer: ?vk.CommandBuffer, ui_cmd_buffer: ?vk.CommandBuffer, include_game: bool) !void {
+/// Submits the frame's command buffers and advances the graphics timeline.
+pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext, prepass_cmd_buffer: ?vk.CommandBuffer, ui_cmd_buffer: ?vk.CommandBuffer, game_cmd_buffer: ?vk.CommandBuffer) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "submitFrame" });
     defer zone.end();
 
@@ -843,18 +883,19 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
     // not claim a value the GPU never signals, or every later wait on it (transfer
     // batches, drains, the beginFrame throttle) would block forever.
     const current_graphics_val = self.frame_number.load(.monotonic) + 1;
-    // On frame 0 prev_graphics_val is 0, equal to the timeline's initial value, so the wait
-    // on it below is immediately satisfied; it only gates on prior frames from then on.
-    const prev_graphics_val = current_graphics_val - 1;
 
-    const wait_semaphore_infos: [3]vk.SemaphoreSubmitInfo = .{
+    // No wait on the previous frame: it runs earlier on this queue, so the frame's barriers order
+    // against it. A timeline wait with a TOP_OF_PIPE stage mask would block nothing anyway.
+    const wait_semaphore_infos: [2]vk.SemaphoreSubmitInfo = .{
         // ALL_COMMANDS_BIT ensures the semaphore dependency covers all pipeline stages
         // the validation layer tracks for the swapchain acquire. COLOR_ATTACHMENT_OUTPUT
         // alone is insufficient because VkPipelineStageFlags2 access scopes only include
         // explicitly specified stages, and the present engine read barriers span multiple stages.
         .{ .semaphore = self.image_acquired_semaphores[ctx.frame_index], .value = 0, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
-        .{ .semaphore = self.transfer_semaphore, .value = current_transfer_val, .stage_mask = .{ .vertex_attribute_input = true }, .device_index = 0 },
-        .{ .semaphore = self.graphics_timeline_semaphore, .value = prev_graphics_val, .stage_mask = .{ .top_of_pipe = true }, .device_index = 0 },
+        // The chunk shaders read uploaded face data in the compute, task, and mesh stages
+        // (the in-frame face-buffer barrier narrows the dependency to those reads), so the
+        // wait must cover every stage: no chunk pipeline has a vertex input stage any more.
+        .{ .semaphore = self.transfer_semaphore, .value = current_transfer_val, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
     };
 
     const signal_semaphore_infos: [2]vk.SemaphoreSubmitInfo = .{
@@ -862,7 +903,7 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
         .{ .semaphore = self.graphics_timeline_semaphore, .value = current_graphics_val, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
     };
 
-    const submitted: [3]?vk.CommandBuffer = .{ if (include_game) ctx.cmd_buffer else null, prepass_cmd_buffer, ui_cmd_buffer };
+    const submitted: [3]?vk.CommandBuffer = .{ game_cmd_buffer, prepass_cmd_buffer, ui_cmd_buffer };
     var cmd_buffer_infos: [submitted.len]vk.CommandBufferSubmitInfo = undefined;
     var cmd_buffer_count: u32 = 0;
     for (submitted) |maybe_cmd_buffer| if (maybe_cmd_buffer) |cmd_buffer| {
@@ -886,6 +927,7 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
     self.frame_number.store(current_graphics_val, .release);
 }
 
+/// Presents the acquired swapchain image and notes a suboptimal result.
 pub fn present(self: *VulkanContext, io: std.Io, ctx: FrameContext) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "present" });
     defer zone.end();
@@ -921,14 +963,16 @@ fn debugCallback(
     const cb_data = p_callback_data orelse return .false;
     const msg = std.mem.span(cb_data.p_message orelse return .false);
 
+    const format = "Id: {d}, {s}";
+    const args = .{ cb_data.message_id_number, msg };
     if (message_severity.error_ext) {
-        vklog.err("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.err(format, args);
     } else if (message_severity.warning_ext) {
-        vklog.warn("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.warn(format, args);
     } else if (message_severity.info_ext) {
-        vklog.info("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.info(format, args);
     } else if (message_severity.verbose_ext) {
-        vklog.debug("Id: {d}, {s}", .{ cb_data.message_id_number, msg });
+        vklog.debug(format, args);
     }
 
     return .false;
@@ -963,56 +1007,129 @@ fn destroyScreenshotStaging(self: *VulkanContext) void {
     self.screenshot_staging = null;
 }
 
-/// Records the requested screenshot copy of `image`, which also moves `image` to present layout.
-/// Returns false and records nothing when no screenshot is requested.
-pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image, extent: vk.Extent2D) !bool {
+/// Records the requested screenshot copy of `image`, a current swapchain image, which also moves `image` to present
+/// layout. Returns false when no request is pending or the previous screenshot still saves.
+pub fn recordRequestedScreenshot(self: *VulkanContext, cmd: vk.CommandBuffer, image: vk.Image) !bool {
+    const extent = self.swapchain_extent;
     const resolution = self.screenshot_request orelse return false;
     self.screenshot_request = null;
-    const buffer = try self.ensureScreenshotStaging(@as(vk.DeviceSize, extent.width) * extent.height * 4);
+    // The running save reads the staging buffer, so a second shot would overwrite it.
+    if (self.screenshot != .idle) {
+        std.log.warn("Screenshot skipped: the previous screenshot is still saving", .{});
+        return false;
+    }
+    switch (self.swapchain_format) {
+        .b8g8r8a8_srgb, .b8g8r8a8_unorm, .r8g8b8a8_srgb, .r8g8b8a8_unorm => {},
+        else => {
+            std.log.err("Screenshot unsupported for swapchain format {s}", .{@tagName(self.swapchain_format)});
+            return error.UnsupportedScreenshotFormat;
+        },
+    }
+    const buffer = try self.ensureScreenshotStaging(@as(vk.DeviceSize, extent.width) * extent.height * screenshot_texel_bytes);
     const to_transfer = core.makeImageBarrier2(image, .color_attachment_optimal, .transfer_src_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .copy = true }, .{ .transfer_read = true }, .{ .color = true });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&to_transfer)[0..1]);
     const region: vk.BufferImageCopy = .{ .buffer_offset = 0, .buffer_row_length = 0, .buffer_image_height = 0, .image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 }, .image_offset = .{ .x = 0, .y = 0, .z = 0 }, .image_extent = .{ .width = extent.width, .height = extent.height, .depth = 1 } };
     self.dev.cmdCopyImageToBuffer(cmd, image, .transfer_src_optimal, buffer, (&region)[0..1]);
     const to_present = core.makeImageBarrier2(image, .transfer_src_optimal, .present_src_khr, .{ .copy = true }, .{ .transfer_read = true }, .{ .bottom_of_pipe = true }, .{}, .{ .color = true });
     core.pipelineBarrier(cmd, self.dev, vk.ImageMemoryBarrier2, (&to_present)[0..1]);
-    self.pending_screenshot = .{ .extent = extent, .resolution = resolution };
+    self.screenshot = .{ .copying = resolution };
     return true;
 }
 
-/// Waits for the submitted copy, then saves the pending screenshot as a PNG.
-/// Returns false when no screenshot is pending. A failed save discards the screenshot.
-pub fn savePendingScreenshot(self: *VulkanContext, io: std.Io, allocator: std.mem.Allocator) !bool {
-    const pending = self.pending_screenshot orelse return false;
-    self.pending_screenshot = null;
-    // A failed wait leaves the staging contents undefined, so the save does not run.
-    try self.waitSubmittedFrames();
+/// Hands the pending screenshot to a background save task, after submission of the copy's frame:
+/// the frame thread never waits for a GPU copy or encode that takes seconds at 8K in Debug.
+pub fn startPendingScreenshotSave(self: *VulkanContext, io: std.Io, allocator: std.mem.Allocator) void {
+    const resolution = switch (self.screenshot) {
+        .copying => |resolution| resolution,
+        else => return,
+    };
+    const native = self.swapchain_extent;
+    const job: ScreenshotJob = .{
+        .vk_ctx = self,
+        .allocator = allocator,
+        .frame_number = self.frame_number.load(.acquire),
+        .pixels = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * screenshot_texel_bytes],
+        .bgra = self.swapchain_format == .b8g8r8a8_srgb or self.swapchain_format == .b8g8r8a8_unorm,
+        .native = native,
+        .target = resolution.targetExtent(native),
+    };
+    self.screenshot_save_done.store(false, .monotonic);
+    self.screenshot = .{ .saving = io.concurrent(saveScreenshot, .{ io, job }) catch io.async(saveScreenshot, .{ io, job }) };
+}
 
-    const native = pending.extent;
-    const target = pending.resolution.targetExtent(native);
+/// Reaps a finished save task without blocking. Returns true once per successfully written screenshot.
+pub fn pollScreenshotSave(self: *VulkanContext, io: std.Io) bool {
+    if (!self.screenshot_save_done.load(.acquire)) return false;
+    if (self.screenshot != .saving) return false;
+    defer self.screenshot = .idle;
+    return self.screenshot.saving.await(io);
+}
+
+/// Cancels and awaits a running save task, which reads the staging buffer.
+fn stopScreenshotSave(self: *VulkanContext, io: std.Io) void {
+    if (self.screenshot != .saving) return;
+    defer self.screenshot = .idle;
+    _ = self.screenshot.saving.cancel(io);
+}
+
+/// What the save task needs, copied on the frame thread. `pixels` points into the staging
+/// buffer, which no copy overwrites while the task runs.
+const ScreenshotJob = struct {
+    vk_ctx: *VulkanContext,
+    allocator: std.mem.Allocator,
+    frame_number: u64,
+    pixels: []u8,
+    bgra: bool,
+    native: vk.Extent2D,
+    target: vk.Extent2D,
+};
+
+/// Waits for the copy's frame, then writes the PNG. Logs failures and returns true when the save writes the file.
+fn saveScreenshot(io: std.Io, job: ScreenshotJob) bool {
+    defer job.vk_ctx.screenshot_save_done.store(true, .release);
+    writeScreenshot(io, job) catch |err| {
+        std.log.err("Failed to save screenshot: {any}", .{err});
+        return false;
+    };
+    return true;
+}
+
+fn writeScreenshot(io: std.Io, job: ScreenshotJob) !void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "saveScreenshot" });
+    defer zone.end();
+    const start: std.Io.Timestamp = .now(io, .awake);
+    // A failed wait leaves the staging contents undefined, so the save does not run.
+    try job.vk_ctx.waitFrame(job.frame_number);
+    const copied: std.Io.Timestamp = .now(io, .awake);
     try std.Io.Dir.cwd().createDirPath(io, "screenshots");
     // In-place BGRA->RGBA swizzle for the BGRA swapchain formats only: the r8g8b8a8
     // fallback already stores the bytes in the order zignal writes out.
-    const src_bytes = self.screenshot_staging.?.mapped[0 .. @as(usize, native.width) * native.height * 4];
-    if (self.swapchain_format == .b8g8r8a8_srgb or self.swapchain_format == .b8g8r8a8_unorm) {
-        for (std.mem.bytesAsSlice([4]u8, src_bytes)) |*pixel| std.mem.swap(u8, &pixel[0], &pixel[2]);
-    }
+    if (job.bgra) for (std.mem.bytesAsSlice([4]u8, job.pixels)) |*pixel| std.mem.swap(u8, &pixel[0], &pixel[2]);
+    const swizzled: std.Io.Timestamp = .now(io, .awake);
     const Image = zignal.Image(zignal.Rgba(u8));
-    const src_img: Image = .initFromBytes(native.height, native.width, src_bytes);
+    const src_img: Image = .initFromBytes(job.native.height, job.native.width, job.pixels);
 
     var path_buf: [256]u8 = undefined;
     const ts = std.Io.Timestamp.now(io, .real).toSeconds();
-    const path = try std.mem.print(&path_buf, "screenshots/screenshot_{d}_{d}x{d}.png", .{ ts, target.width, target.height });
-    if (std.meta.eql(target, native)) {
-        try src_img.save(io, allocator, path);
+    const path = try std.mem.print(&path_buf, "screenshots/screenshot_{d}_{d}x{d}.png", .{ ts, job.target.width, job.target.height });
+    var resized = swizzled;
+    if (std.meta.eql(job.target, job.native)) {
+        try src_img.save(io, job.allocator, path);
     } else {
-        const dst_bytes = try allocator.alloc(u8, @as(usize, target.width) * target.height * 4);
-        defer allocator.free(dst_bytes);
-        const dst_img: Image = .initFromBytes(target.height, target.width, dst_bytes);
-        src_img.resize(io, allocator, dst_img, .bilinear);
-        try dst_img.save(io, allocator, path);
+        const dst_bytes = try job.allocator.alloc(u8, @as(usize, job.target.width) * job.target.height * screenshot_texel_bytes);
+        defer job.allocator.free(dst_bytes);
+        const dst_img: Image = .initFromBytes(job.target.height, job.target.width, dst_bytes);
+        src_img.resize(io, job.allocator, dst_img, .bilinear);
+        resized = .now(io, .awake);
+        try dst_img.save(io, job.allocator, path);
     }
-    std.log.info("Screenshot saved: {s}", .{path});
-    return true;
+    std.log.info("Screenshot saved: {s} (copy wait {d} ms, swizzle {d} ms, resize {d} ms, encode {d} ms)", .{
+        path,
+        start.durationTo(copied).toMilliseconds(),
+        copied.durationTo(swizzled).toMilliseconds(),
+        swizzled.durationTo(resized).toMilliseconds(),
+        resized.untilNow(io, .awake).toMilliseconds(),
+    });
 }
 
 /// Vulkan host allocation callbacks backed by a Zig allocator. A header before each block records its layout.
@@ -1091,7 +1208,7 @@ test "VulkanRenderer mesh upload" {
     defer ctx.deinit(std.testing.io);
 
     ctx.swapchain_extent = .{ .width = 640, .height = 480 };
-    try ctx.createSwapchainLocked(std.testing.io, false, .mailbox);
+    try ctx.createSwapchainLocked(std.testing.io, .mailbox);
 
     var render_opts: Renderer.RenderOptions = .{};
     var render_opts_lock: std.Io.RwLock = .init;

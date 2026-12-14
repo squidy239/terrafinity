@@ -1,0 +1,75 @@
+#version 460 core
+
+#include "meshlet.glsl"
+
+// Writes this frame's wind lean into every cell of the grass wind grid, so a grass.mesh blade reads its lean with one
+// bilinear lookup instead of evaluating the noise.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Each octave of the wind noise is twice as fine and this much as strong as the last.
+const float wind_octave_gain = 0.5;
+// Moves each octave's lattice off the last one's, since gradient noise is zero at every lattice point and stacked
+// octaves would otherwise all vanish at the coarse lattice, a regular pattern.
+const vec2 wind_octave_shift = vec2(17.13, 31.71);
+// Unit directions the direction and gust fields scroll along, the golden angle (2.4 radians) apart.
+const vec2 wind_turn_travel = vec2(1.0, 0.0), wind_gust_travel = vec2(-0.7374, 0.6755);
+// Gradient noise stays roughly within +-0.7, so this scale spreads the gusts over the full [0, 1].
+const float wind_gust_spread = 0.7;
+// One full turn in radians.
+const float full_turn = 6.2831853;
+
+// A unit gradient at a lattice point.
+vec2 latticeGradient(ivec2 cell, uint seed) {
+    float angle = hashUnit(hashWord(cellKey(cell) ^ seed)) * full_turn;
+    return vec2(cos(angle), sin(angle));
+}
+
+// 2D gradient noise, roughly within +-0.7, smooth in value and slope (quintic fade), so it shows no lattice.
+float gradientNoise(vec2 p, uint seed) {
+    vec2 floor_p = floor(p);
+    ivec2 cell = ivec2(floor_p);
+    vec2 f = p - floor_p;
+    vec2 fade = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float c00 = dot(latticeGradient(cell, seed), f);
+    float c10 = dot(latticeGradient(cell + ivec2(1, 0), seed), f - vec2(1.0, 0.0));
+    float c01 = dot(latticeGradient(cell + ivec2(0, 1), seed), f - vec2(0.0, 1.0));
+    float c11 = dot(latticeGradient(cell + ivec2(1, 1), seed), f - vec2(1.0));
+    return mix(mix(c00, c10, fade.x), mix(c01, c11, fade.x), fade.y);
+}
+
+// `GrassParams.octaves` octaves of gradient noise over the ground, normalized to one octave's range.
+float windNoise(vec2 p, uint seed) {
+    uint octaves = pc.globals.grass.octaves;
+    float sum = 0.0, amplitude = 1.0, total = 0.0;
+    for (uint octave = 0u; octave < octaves; octave++) {
+        sum += amplitude * gradientNoise(p + float(octave) * wind_octave_shift, seed + octave);
+        total += amplitude;
+        amplitude *= wind_octave_gain;
+        p *= 2.0;
+    }
+    return sum / total;
+}
+
+// How far, in blocks along world x and z, the wind leans the top of a blade standing at world `position`. The
+// direction and gust fields scroll across the ground with time along different directions, so they never line up.
+vec2 windLean(vec2 position) {
+    GrassParams grass = pc.globals.grass;
+    float time = pc.globals.water.time;
+    vec2 turn_p = position * grass.turn_frequency + wind_turn_travel * (time * grass.turn_speed);
+    vec2 gust_p = position * grass.gust_frequency + wind_gust_travel * (time * grass.gust_speed);
+    float angle = windNoise(turn_p, 0u) * full_turn;
+    float gust = clamp(0.5 + wind_gust_spread * windNoise(gust_p, 0x68E31DA4u), 0.0, 1.0);
+    float lean = grass.sway * mix(1.0, gust, grass.gust_strength);
+    return vec2(cos(angle), sin(angle)) * lean;
+}
+
+void main() {
+    uint size = pc.globals.grass.wind_size;
+    uvec2 index = gl_GlobalInvocationID.xy;
+    if (index.x >= size || index.y >= size) return;
+    ivec2 world_cell = grassWindOrigin() + ivec2(index);
+    vec2 position = vec2(world_cell) / float(1u << pc.globals.grass.wind_shift);
+    GrassWindBuffer wind = GrassWindBuffer(pc.globals.grass.wind);
+    wind.cells[index.y * size + index.x] = packHalf2x16(windLean(position));
+}

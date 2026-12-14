@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 
 /// SIMD N-linear interpolator over a coarse control grid.
 /// Axis 0 lies along the SIMD lanes, so each lerp along axes 1 to N-1 computes `sample_counts[0]` samples in one vector operation.
@@ -36,7 +35,7 @@ pub fn MultilinearInterpolator(
 
         points: Points,
 
-        /// A caller with a flat array of control points passes `@bitCast(flat)`.
+        /// A caller with a flat array of control points passes `std.mem.bytesAsValue(Points, std.mem.asBytes(&flat)).*`.
         pub fn init(points: Points) Self {
             return .{ .points = points };
         }
@@ -96,7 +95,6 @@ pub fn MultilinearInterpolator(
             }
         }
 
-        /// Interpolates a regular sample grid. Sample i of an axis sits at t = i / count, so t = 1 is the first sample of the next chunk.
         pub fn sampleGrid(self: *const Self) Samples {
             var result: Samples = undefined;
             // `Samples` has the same layout as a flat array of lanes, so `reduceAxis` writes the lanes in place.
@@ -147,36 +145,19 @@ fn randomPoints(comptime Interpolator: type) Interpolator.Points {
 /// Walks `samples` from `axis` inward and compares each sample with `reference.sample(t)`.
 fn expectSamples(reference: anytype, samples: anytype, t: anytype, comptime axis: usize) !void {
     const Float = @TypeOf(t[0]);
-    if (@typeInfo(@TypeOf(samples)) == .vector) {
-        const row: [@typeInfo(@TypeOf(samples)).vector.len]Float = samples;
-        for (row, 0..) |actual, x| {
-            t[0] = @as(Float, @floatFromInt(x)) / row.len;
-            try std.testing.expectApproxEqAbs(reference.sample(t.*), actual, 1e-5);
-        }
-        return;
+    switch (@typeInfo(@TypeOf(samples))) {
+        .vector => |vector| {
+            const row: [vector.len]Float = samples;
+            for (row, 0..) |actual, x| {
+                t[0] = @as(Float, @floatFromInt(x)) / row.len;
+                try std.testing.expectApproxEqAbs(reference.sample(t.*), actual, 1e-5);
+            }
+        },
+        else => for (samples, 0..) |inner, i| {
+            t[axis] = @as(Float, @floatFromInt(i)) / samples.len;
+            try expectSamples(reference, inner, t, axis + 1);
+        },
     }
-    for (samples, 0..) |inner, i| {
-        t[axis] = @as(Float, @floatFromInt(i)) / samples.len;
-        try expectSamples(reference, inner, t, axis + 1);
-    }
-}
-
-const benchmark_passes = if (builtin.mode == .debug) 100 else 2000;
-
-/// Prints the time that `sampleGrid` takes per sample and per pass for one f32 grid shape.
-fn benchmarkSampleGrid(comptime N: usize, comptime dims: [N]usize, comptime sample_counts: [N]usize, io: std.Io) void {
-    const Interpolator = MultilinearInterpolator(f32, N, dims, sample_counts);
-    const interpolator: Interpolator = .init(randomPoints(Interpolator));
-
-    const start: std.Io.Timestamp = .now(io, .awake);
-    for (0..benchmark_passes) |_| std.mem.doNotOptimizeAway(interpolator.sampleGrid());
-    const elapsed = start.untilNow(io, .awake);
-
-    const pass_ns = @as(f64, @floatFromInt(elapsed.nanoseconds)) / benchmark_passes;
-    const samples_per_pass: f64 = comptime product(&sample_counts);
-    std.debug.print("{any} -> {any}: {d:.3} ns/sample, {d:.3} us/pass\n", .{
-        dims, sample_counts, pass_ns / samples_per_pass, pass_ns / std.time.ns_per_us,
-    });
 }
 
 test {
@@ -229,18 +210,4 @@ test "sampleGrid reproduces linear fields" {
     const interpolator: Interpolator = .init(points);
     var t: [3]f32 = undefined;
     try expectSamples(linear_field{}, interpolator.sampleGrid(), &t, 1);
-}
-
-test "benchmark sampleGrid" {
-    // Keep each sample count at 32^3 or less. A larger grid makes `sampleGrid`
-    // return a `Samples` value of several MiB, which overflows the Debug test stack.
-    // Each shape is `.{ dims, sample_counts }`.
-    inline for (.{
-        .{ .{ 4, 4 }, .{ 32, 32 } },
-        .{ .{ 8, 8 }, .{ 128, 128 } },
-        .{ .{ 4, 4, 4 }, .{ 32, 32, 32 } },
-        .{ .{ 32, 32, 32 }, .{ 32, 32, 32 } },
-        .{ .{ 8, 16, 8 }, .{ 32, 32, 32 } },
-        .{ .{ 4, 4, 4, 4 }, .{ 8, 8, 8, 8 } },
-    }) |shape| benchmarkSampleGrid(shape[0].len, shape[0], shape[1], std.testing.io);
 }

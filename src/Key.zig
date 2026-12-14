@@ -22,10 +22,8 @@ pub const Binding = struct {
         return .{ binding.primary, binding.alternate };
     }
 
-    fn isAnyIn(binding: Binding, set: ButtonSet) bool {
-        for (binding.buttons()) |maybe_button| {
-            if (maybe_button) |button| if (set.contains(button)) return true;
-        }
+    fn hasButtonIn(binding: Binding, set: ButtonSet) bool {
+        for (binding.buttons()) |maybe_button| if (maybe_button) |button| if (set.contains(button)) return true;
         return false;
     }
 };
@@ -43,7 +41,10 @@ pub const Keymap = struct {
     use_item_primary: Binding = .{ .primary = .mouse_left },
     use_item_secondary: Binding = .{ .primary = .mouse_right },
     use_item_tertiary: Binding = .{ .primary = .f },
+    /// Drops one of the held items.
+    drop_item: Binding = .{ .primary = .q },
     spawn_explosive: Binding = .{ .primary = .t },
+    spawn_voxel_test: Binding = .{ .primary = .u },
     hotbar_slot_1: Binding = .{ .primary = .@"1" },
     hotbar_slot_2: Binding = .{ .primary = .@"2" },
     hotbar_slot_3: Binding = .{ .primary = .@"3" },
@@ -63,6 +64,9 @@ pub const Keymap = struct {
     fullscreen: Binding = .{ .primary = .f11 },
     screenshot: Binding = .{ .primary = .f2 },
     debug_menu: Binding = .{ .primary = .f3 },
+    toggle_meshlet_colors: Binding = .{ .primary = .f9 },
+    /// Held while scrolling, the scroll changes the fly speed instead of the third-person zoom.
+    change_speed: Binding = .{ .primary = .left_alt },
 
     /// Reads the keymap at `path`, writing the defaults there first when the file does not exist yet.
     /// A file that fails to parse is an error, so a typo is never overwritten.
@@ -76,8 +80,10 @@ pub const Keymap = struct {
             else => return err,
         };
         defer file.close(io);
-        // A keymap holds no pointers, so parsing allocates nothing that outlives the call.
-        return utils.loadZon(Keymap, io, file, gpa, gpa);
+        // A keymap holds no pointers, so its value outlives the parse arena.
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        return utils.loadZon(Keymap, io, file, gpa, &arena);
     }
 
     /// Writes the keymap to `path`.
@@ -85,14 +91,12 @@ pub const Keymap = struct {
         try utils.saveZon(io, std.Io.Dir.cwd(), path, keymap.*);
     }
 
-    /// Returns the binding of `action`.
     pub fn get(keymap: Keymap, action: Action) Binding {
         return switch (action) {
             inline else => |tag| @field(keymap, @tagName(tag)),
         };
     }
 
-    /// Returns a pointer to the binding of `action`, so the settings editor can change it.
     pub fn binding(keymap: *Keymap, action: Action) *Binding {
         return switch (action) {
             inline else => |tag| &@field(keymap, @tagName(tag)),
@@ -106,15 +110,15 @@ pub const Action = std.meta.FieldEnum(Keymap);
 pub const ActionSet = std.enums.EnumSet(Action);
 pub const ButtonSet = std.enums.EnumSet(wio.Button);
 
-/// One of the two slots of an action, as the settings editor addresses it.
 pub const Slot = struct { action: Action, which: Binding.Which };
 
 /// Actions that fire once per press instead of while held.
 const single_press: ActionSet = .initMany(&.{
-    .escape_menu,   .fullscreen,    .spawn_explosive, .screenshot,     .debug_menu,
-    .hotbar_left,   .hotbar_right,  .hotbar_up,       .hotbar_down,    .hotbar_slot_1,
-    .hotbar_slot_2, .hotbar_slot_3, .hotbar_slot_4,   .hotbar_slot_5,  .hotbar_slot_6,
-    .hotbar_slot_7, .hotbar_slot_8, .hotbar_slot_9,   .hotbar_slot_10, .inventory,
+    .escape_menu,   .fullscreen,            .spawn_explosive, .spawn_voxel_test, .screenshot,
+    .debug_menu,    .hotbar_left,           .hotbar_right,    .hotbar_up,        .hotbar_down,
+    .hotbar_slot_1, .hotbar_slot_2,         .hotbar_slot_3,   .hotbar_slot_4,    .hotbar_slot_5,
+    .hotbar_slot_6, .hotbar_slot_7,         .hotbar_slot_8,   .hotbar_slot_9,    .hotbar_slot_10,
+    .inventory,     .toggle_meshlet_colors, .drop_item,
 });
 
 /// The number of `hotbar_slot_*` actions.
@@ -151,6 +155,11 @@ pub const Buttons = struct {
         self.held = .empty;
     }
 
+    /// Whether the player holds a button of `action` now, for input that arrives between frames, such as scrolling.
+    pub fn holds(self: *const Buttons, keymap: *const Keymap, action: Action) bool {
+        return keymap.get(action).hasButtonIn(self.held);
+    }
+
     /// Returns this frame's actions and clears the press set for the next frame.
     /// While `text_focused`, typing triggers no bindings and only Escape still reaches the menu.
     pub fn takeActions(self: *Buttons, keymap: *const Keymap, text_focused: bool) ActionSet {
@@ -162,7 +171,7 @@ pub const Buttons = struct {
         const down = self.held.unionWith(self.pressed);
         for (std.enums.values(Action)) |action| {
             const active = if (single_press.contains(action)) self.pressed else down;
-            if (keymap.get(action).isAnyIn(active)) actions.insert(action);
+            if (keymap.get(action).hasButtonIn(active)) actions.insert(action);
         }
         return actions;
     }

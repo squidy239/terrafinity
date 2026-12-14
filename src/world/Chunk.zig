@@ -40,27 +40,35 @@ pub const Encoding = union(enum(u1)) {
     }
 
     pub fn mergeGrid(blocks: *Encoding, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block, grid_buffer: *align(GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) void {
-        toGrid(blocks, grid_buffer);
-        const volume = ChunkSize * ChunkSize * ChunkSize;
-        selectBlocks(Block.Tag, volume, @ptrCast(blocks.grid), @ptrCast(merge_grid));
-        if (getUniform(blocks.grid)) |block| blocks.* = .{ .uniform = block };
+        _ = mergeGridChanges(blocks, merge_grid, grid_buffer);
     }
 
-    // Workaround for https://codeberg.org/ziglang/zig/issues/35254
-    fn selectBlocks(comptime T: type, comptime len: usize, flat_array: *[len]T, flat_merge_array: *const [len]T) void {
-        const null_tag = comptime @backingInt(Block.null);
-        var i: usize = 0;
-        if (comptime std.simd.suggestVectorLength(T)) |vlen| {
-            const VT = @Vector(vlen, T);
-            while (i + vlen <= len) : (i += vlen) {
-                const a: VT = flat_array[i..][0..vlen].*;
-                const b: VT = flat_merge_array[i..][0..vlen].*;
-                flat_array[i..][0..vlen].* = @select(T, b == @as(VT, @splat(null_tag)), a, b);
+    /// Merges like `mergeGrid` and returns the faces holding a changed cell, or null if no cell changed.
+    pub fn mergeGridChanges(blocks: *Encoding, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block, grid_buffer: *align(GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) ?std.EnumSet(FaceRotation) {
+        toGrid(blocks, grid_buffer);
+        const changes = selectBlocks(@ptrCast(blocks.grid), @ptrCast(merge_grid));
+        if (getUniform(blocks.grid)) |block| blocks.* = .{ .uniform = block };
+        return changes;
+    }
+
+    // Selects one row at a time: one @select over the whole grid hangs LLVM (https://codeberg.org/ziglang/zig/issues/35254).
+    fn selectBlocks(grid: *[ChunkSize][ChunkSize][ChunkSize]Block.Tag, merge_grid: *const [ChunkSize][ChunkSize][ChunkSize]Block.Tag) ?std.EnumSet(FaceRotation) {
+        const Row = @Vector(ChunkSize, Block.Tag);
+        const null_row: Row = @splat(@backingInt(Block.null));
+        var faces: std.EnumSet(FaceRotation) = .empty;
+        var any_changed = false;
+        for (grid, merge_grid, 0..) |*plane, *merge_plane, x| {
+            for (plane, merge_plane, 0..) |*row, merge_row, y| {
+                const old: Row = row.*;
+                const new: Row = merge_row;
+                row.* = @select(Block.Tag, new == null_row, old, new);
+                const changed = (new != null_row) & (new != old);
+                if (!@reduce(.Or, changed)) continue;
+                any_changed = true;
+                faces.setUnion(.init(.{ .xminus = x == 0, .xplus = x == ChunkSize - 1, .yminus = y == 0, .yplus = y == ChunkSize - 1, .zminus = changed[0], .zplus = changed[ChunkSize - 1] }));
             }
         }
-        for (flat_merge_array[i..], flat_array[i..]) |src, *dest| {
-            if (src != null_tag) dest.* = src;
-        }
+        return if (any_changed) faces else null;
     }
 
     pub fn toGrid(blocks: *Encoding, grid_buffer: *align(GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) void {
@@ -125,18 +133,27 @@ pub const Encoding = union(enum(u1)) {
         }
     }
 
-    pub fn extractAllFaces(self: Encoding) [6]Face {
-        var result: [6]Face = undefined;
-        inline for (std.enums.values(FaceRotation)) |side| {
-            result[@backingInt(side)] = self.extractFace(side);
-        }
-        return result;
-    }
-
     pub const Face = union(enum) {
         grid: [ChunkSize][ChunkSize]Block align(GridAlignment),
         uniform: Block,
     };
+
+    /// Whether any cell holds a fluid.
+    pub fn containsFluid(self: Encoding) bool {
+        return switch (self) {
+            .uniform => |block| block.isFluid(),
+            .grid => |grid| anyFluid(std.mem.bytesAsSlice([ChunkSize]Block, std.mem.asBytes(grid))),
+        };
+    }
+
+    /// Whether any block of `rows` is a fluid, testing a whole row at once.
+    pub fn anyFluid(rows: []const [ChunkSize]Block) bool {
+        const Row = @Vector(ChunkSize, Block.Tag);
+        const fluid: Row = @splat(@backingInt(Block.water_16));
+        return for (rows) |row| {
+            if (@reduce(.Or, Block.baseVector(ChunkSize, @bitCast(row)) == fluid)) break true;
+        } else false;
+    }
 
     fn getFaceUniform(self: *align(GridAlignment) const [ChunkSize][ChunkSize]Block) ?Block {
         const flat_blocks: *const [ChunkSize * ChunkSize]Block.Tag = @ptrCast(self);
@@ -168,8 +185,8 @@ pub const Encoding = union(enum(u1)) {
 
     const TransparencyCache = [ChunkSize][ChunkSize]?TransparencyRow;
 
-    /// Transparency of one grid row. The cache classifies each row at most once per
-    /// simplifyBlocks call: neighbor rows repeat across cells, so a recompute cost ~5-20x.
+    /// Transparency of one grid row. The cache classifies each row once per `simplifyBlocks`
+    /// call. Each cell reads five rows, so a recompute would classify them about five times.
     fn rowTransparent(grid: *const [ChunkSize][ChunkSize][ChunkSize]Block.Tag, x: usize, y: usize, cache: *TransparencyCache) TransparencyRow {
         if (cache[x][y]) |row| return row;
         const row = Block.isTransparentVector(ChunkSize, grid[x][y]);
@@ -239,7 +256,7 @@ pub const Encoding = union(enum(u1)) {
                 const y = ny * scale_factor;
 
                 var rows: [area_factor]@Vector(ChunkSize, Block.Tag) = undefined;
-                var rows_all_eql: bool = true;
+                var rows_all_eql = true;
                 inline for (0..scale_factor) |dx| {
                     inline for (0..scale_factor) |dy| {
                         const idx = dx * scale_factor + dy;
@@ -261,9 +278,27 @@ pub const Encoding = union(enum(u1)) {
                 }
 
                 simplified_grid[nx][ny] = @bitCast(findBestBlock(ChunkSize, rows, exposures));
+                for (&simplified_grid[nx][ny], 0..) |*cell, nz| {
+                    if (cell.isFluid()) cell.* = simplifiedFluid(grid, .{ x, y, nz * scale_factor });
+                }
             }
         }
         return simplified_grid;
+    }
+
+    /// The fluid a coarse cell holds for the fluid volume of its `scale_factor`-cubed children from `low`: their average
+    /// level, so a coarse surface sits at the fine one's average height.
+    fn simplifiedFluid(grid: *const [ChunkSize][ChunkSize][ChunkSize]Block, low: [3]usize) Block {
+        var sum: u32 = 0;
+        var fluid: Block = .water_16;
+        for (0..scale_factor) |dx| for (0..scale_factor) |dy| for (0..scale_factor) |dz| {
+            const child = grid[low[0] + dx][low[1] + dy][low[2] + dz];
+            const level = child.fluidLevel() orelse continue;
+            fluid = child;
+            sum += level;
+        };
+        const children = scale_factor * scale_factor * scale_factor;
+        return Block.fluidAt(fluid, @intCast(@max(1, (sum + children / 2) / children)));
     }
 };
 
@@ -294,15 +329,6 @@ pub fn addRef(self: *@This()) void {
 
 pub fn release(self: *@This()) void {
     _ = self.ref_count.fetchSub(1, .seq_cst);
-}
-
-pub fn lockExclusive(self: *@This(), io: std.Io) !void {
-    try self.encoding_lock.lock(io);
-}
-
-pub fn unlockExclusive(self: *@This(), io: std.Io) void {
-    self.modified.store(true, .seq_cst);
-    self.encoding_lock.unlock(io);
 }
 
 pub fn lockShared(self: *@This(), io: std.Io) !void {
@@ -341,6 +367,30 @@ test "getUniform" {
     var diff_interior: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.stone)));
     diff_interior[ChunkSize / 2][ChunkSize / 2][ChunkSize / 2] = .air;
     try testing.expectEqual(@as(?Block, null), getUniform(&diff_interior));
+}
+
+test "simplifyBlocks keeps fluid volume" {
+    var grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Encoding.GridAlignment) = @splat(@splat(@splat(.air)));
+    // The lower half of one coarse cell holds full water; a second cell is full water throughout.
+    for (0..2) |x| for (0..2) |z| {
+        grid[x][0][z] = .water_16;
+    };
+    for (4..6) |x| for (0..2) |y| for (0..2) |z| {
+        grid[x][y][z] = .water_16;
+    };
+    const simplified = Encoding.simplifyBlocks(&grid);
+    try std.testing.expectEqual(Block.water_8, simplified[0][0][0]);
+    try std.testing.expectEqual(Block.water_16, simplified[2][0][0]);
+}
+
+test "mergeGridChanges reports only the faces of changed cells" {
+    var grid_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Encoding.GridAlignment) = undefined;
+    var blocks: Encoding = .{ .uniform = .stone };
+    var edit: [ChunkSize][ChunkSize][ChunkSize]Block = @splat(@splat(@splat(.null)));
+    edit[0][5][ChunkSize - 1] = .stone;
+    try std.testing.expectEqual(null, blocks.mergeGridChanges(&edit, &grid_buffer));
+    edit[0][5][ChunkSize - 1] = .air;
+    try std.testing.expectEqual(std.EnumSet(Encoding.FaceRotation).init(.{ .xminus = true, .zplus = true }), blocks.mergeGridChanges(&edit, &grid_buffer).?);
 }
 
 test {

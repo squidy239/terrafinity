@@ -7,7 +7,7 @@ const World = @import("../World.zig");
 
 /// Shared host-generator interface. Both sides share one compiler, so layouts match across the boundary.
 /// Version is semver: minor grows for compatible additions, major for breaking changes.
-pub const ApiVersion: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
+pub const ApiVersion: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
 
 /// Whether a plugin built against `plugin_version` can run on this host.
 /// Major must always match. While major is 0, minor and patch must also
@@ -224,12 +224,13 @@ pub const GeneratorApi = extern struct {
 pub const api_export_name = "generator_api";
 
 /// Config tree helpers shared by host and generators.
-/// Every string belongs to the creating allocator, so `free` walks the whole tree.
+/// Keys, values, and choice entries belong to the creating allocator, so `free` walks them.
 pub fn free(allocator: std.mem.Allocator, tree: *ConfigTree) void {
     freeGroup(allocator, tree);
     allocator.destroy(tree);
 }
 
+/// Deep copy of `tree` that the caller frees with `free`.
 pub fn clone(allocator: std.mem.Allocator, tree: *const ConfigTree) error{OutOfMemory}!*ConfigTree {
     const new = try allocator.create(ConfigTree);
     errdefer allocator.destroy(new);
@@ -271,7 +272,7 @@ fn valueEql(a: *const Value, b: *const Value) bool {
         .group => |*ga| return eql(ga, &b.group),
         .array => |*aa| return paramEql(aa.element, b.array.element) and paramsEql(aa.items, b.array.items),
         .string => |sa| return std.mem.eql(u8, sa, b.string),
-        // Scal-ars only: `std.meta.eql` compares slices by pointer.
+        // Scalars only: `std.meta.eql` compares slices by pointer.
         else => return std.meta.eql(a.*, b.*),
     }
 }
@@ -285,6 +286,7 @@ pub fn arrayAdd(allocator: std.mem.Allocator, array: *Array) error{OutOfMemory}!
     array.items[old_len] = item;
 }
 
+/// Removes and frees the item at `index`. A failed allocation leaves the array unchanged.
 pub fn arrayRemove(allocator: std.mem.Allocator, array: *Array, index: usize) void {
     std.debug.assert(index < array.items.len);
     // Copy into a fresh shrink so a failed alloc leaves the array whole.
@@ -402,6 +404,7 @@ fn paramsFromStruct(comptime T: type, allocator: std.mem.Allocator, value: *cons
     inline for (info.field_names, info.field_types) |name, F| {
         const maybe_param = try paramFromTypeValue(F, allocator, name, @field(value, name), fieldSpec(field_specs, name), field_specs);
         if (maybe_param) |param| {
+            // A failed append leaves `param` out of the list, so free it here.
             list.append(allocator, param) catch |err| {
                 freeParam(allocator, &param);
                 return err;
@@ -413,29 +416,30 @@ fn paramsFromStruct(comptime T: type, allocator: std.mem.Allocator, value: *cons
 
 fn paramFromTypeValue(comptime T: type, allocator: std.mem.Allocator, comptime name: []const u8, field_value: anytype, comptime spec: Spec, comptime field_specs: anytype) error{OutOfMemory}!?Param {
     if (spec.skip) return null;
-    const n = try allocator.dupe(u8, name);
-    errdefer allocator.free(n);
-    var spec_copy = try dupeSpec(allocator, &spec);
-    errdefer allocator.free(spec_copy.entries);
-    if (spec_copy.entries.len == 0 and @typeInfo(T) == .@"enum") {
-        spec_copy.entries = try dupeEnumEntries(T, allocator);
-    }
-    const v = (try valueFromField(T, allocator, field_value, field_specs)) orelse {
-        allocator.free(n);
-        allocator.free(spec_copy.entries);
-        return null;
-    };
-    return .{ .name = n, .spec = spec_copy, .value = v };
+    const value = (try valueFromField(T, allocator, field_value, field_specs)) orelse return null;
+    // A partial param lets `freeParam` free the value when a later allocation fails.
+    var param: Param = .{ .name = "", .spec = .{}, .value = value };
+    errdefer freeParam(allocator, &param);
+    param.name = try allocator.dupe(u8, name);
+    param.spec = try dupeSpec(allocator, &spec);
+    if (param.spec.entries.len == 0 and @typeInfo(T) == .@"enum") param.spec.entries = try dupeEntries(allocator, @typeInfo(T).@"enum".field_names[0..]);
+    return param;
 }
 
-fn dupeEnumEntries(comptime T: type, allocator: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
-    const field_names = @typeInfo(T).@"enum".field_names;
-    const names: [field_names.len][]const u8 = blk: {
-        var arr: [field_names.len][]const u8 = undefined;
-        for (&arr, field_names) |*dst, name| dst.* = name;
-        break :blk arr;
-    };
-    return dupeEntries(allocator, &names);
+/// The position of `value` among `T`'s fields, which is what a `.choice` holds. It differs from the tag for an enum
+/// whose tags are not 0, 1, 2, ... (such as `Block`).
+fn enumIndex(comptime T: type, value: T) usize {
+    inline for (@typeInfo(T).@"enum".field_names, 0..) |name, index| {
+        if (value == @field(T, name)) return index;
+    }
+    unreachable;
+}
+
+fn enumAt(comptime T: type, index: usize) T {
+    inline for (@typeInfo(T).@"enum".field_names, 0..) |name, i| {
+        if (i == index) return @field(T, name);
+    }
+    unreachable;
 }
 
 fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: anytype, comptime field_specs: anytype) error{OutOfMemory}!?Value {
@@ -448,8 +452,9 @@ fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: a
             return if (info.bits <= 32) .{ .u32 = @intCast(value) } else .{ .u64 = @intCast(value) };
         },
         .bool => return .{ .bool = value },
-        .@"enum" => return .{ .choice = @backingInt(value) },
+        .@"enum" => return .{ .choice = enumIndex(T, value) },
         .optional => |info| {
+            // Optional integers encode null as 0, the value that also marks an unset seed.
             if (@typeInfo(info.child) != .int) return null;
             return .{ .u64 = if (value) |v| @intCast(v) else 0 };
         },
@@ -461,12 +466,15 @@ fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: a
         .pointer => |info| {
             if (info.size != .slice or @typeInfo(info.child) != .@"struct") return null;
             const Child = info.child;
-            const items = @as([]const Child, if (@typeInfo(T) == .array) &value else value);
+            const items: []const Child = value;
             const element = try allocator.create(Param);
             errdefer allocator.destroy(element);
-            var zero: Child = .{};
-            const sample = if (items.len > 0) &items[0] else &zero;
-            element.* = (try paramFromTypeValue(Child, allocator, "item", sample, .{}, field_specs)) orelse return null;
+            // A new item starts as a copy of the last one.
+            const sample: *const Child = if (items.len > 0) &items[items.len - 1] else &.{};
+            element.* = (try paramFromTypeValue(Child, allocator, "item", sample, .{}, field_specs)) orelse {
+                allocator.destroy(element);
+                return null;
+            };
             errdefer freeParam(allocator, element);
             const new_items = try allocator.alloc(Param, items.len);
             var count: usize = 0;
@@ -475,7 +483,13 @@ fn valueFromField(comptime T: type, allocator: std.mem.Allocator, field_value: a
                 allocator.free(new_items);
             }
             for (items, new_items) |*item, *dst| {
-                dst.* = (try paramFromTypeValue(Child, allocator, "item", item, .{}, field_specs)) orelse return null;
+                dst.* = (try paramFromTypeValue(Child, allocator, "item", item, .{}, field_specs)) orelse {
+                    for (new_items[0..count]) |*p| freeParam(allocator, p);
+                    allocator.free(new_items);
+                    freeParam(allocator, element);
+                    allocator.destroy(element);
+                    return null;
+                };
                 count += 1;
             }
             return .{ .array = .{ .element = element, .items = new_items } };
@@ -506,7 +520,7 @@ fn applyField(comptime T: type, allocator: std.mem.Allocator, field_ptr: *T, par
         },
         .@"enum" => {
             if (param.value != .choice or param.value.choice >= @typeInfo(T).@"enum".field_names.len) return;
-            field_ptr.* = @fromBackingInt(@intCast(param.value.choice));
+            field_ptr.* = enumAt(T, param.value.choice);
         },
         .optional => |info| {
             if (param.value != .u64 or @typeInfo(info.child) != .int) return;
@@ -522,11 +536,9 @@ fn applyField(comptime T: type, allocator: std.mem.Allocator, field_ptr: *T, par
             const items = param.value.array.items;
             const new_items = try allocator.alloc(Child, items.len);
             errdefer allocator.free(new_items);
-            for (new_items) |*item| item.* = .{};
             for (items, new_items) |*item, *dst| {
-                if (item.value == .group) {
-                    try applyField(Child, allocator, dst, item, .{}, field_specs);
-                }
+                dst.* = .{};
+                if (item.value == .group) try applyField(Child, allocator, dst, item, .{}, field_specs);
             }
             field_ptr.* = new_items;
         },
@@ -622,12 +634,12 @@ fn cloneArray(allocator: std.mem.Allocator, src: *const Array) error{OutOfMemory
     return .{ .element = element, .items = items };
 }
 
-/// Shared boilerplate behind the per-generator C wrappers. Addresses still point at static tables.
 pub fn presetConfig(comptime Params: type, comptime field_specs: anytype, comptime presets: anytype, allocator: *const std.mem.Allocator, index: usize) ?*ConfigTree {
     if (index >= presets.len) return null;
     return fromStruct(Params, allocator.*, &presets[index], field_specs) catch null;
 }
 
+/// The bytes must hold a zero directly after the last one.
 pub fn configFromZon(comptime Params: type, comptime field_specs: anytype, allocator: *const std.mem.Allocator, bytes: [*]const u8, bytes_len: usize) ?*ConfigTree {
     @setEvalBranchQuota(100000000);
     // The parsed params may hold comptime-backed defaults (e.g. tree presets),
@@ -682,7 +694,7 @@ pub fn instanceGenBlocks(comptime Instance: type) BlocksFn {
             if (comptime info.param_types.len > 5) {
                 if (comptime fallible) try self.generator.genChunk(io, alloc, pos, blocks, world, grid) else self.generator.genChunk(io, alloc, pos, blocks, world, grid);
             } else if (comptime fallible) try self.generator.genChunk(io, blocks, pos, grid) else self.generator.genChunk(io, blocks, pos, grid);
-            return .{ .from_disk = false, .structures = false };
+            return .{ .structures = false };
         }
     }.f;
 }
@@ -732,6 +744,12 @@ test {
     std.testing.refAllDecls(@This());
 }
 
+/// Config tree of the test defaults. Its array param is `params[6]`.
+fn emptyTestTree(allocator: std.mem.Allocator) !*ConfigTree {
+    const config: TestConfig = .{};
+    return fromStruct(TestConfig, allocator, &config, test_specs);
+}
+
 test "fromStruct fromTree round trip" {
     const allocator = std.testing.allocator;
     var config: TestConfig = .{ .items = &.{
@@ -746,7 +764,7 @@ test "fromStruct fromTree round trip" {
     defer if (back.items.len > 0) allocator.free(back.items);
     try fromTree(TestConfig, allocator, tree, &back, test_specs);
 
-    try std.testing.expectEqual(true, back.enabled);
+    try std.testing.expect(back.enabled);
     try std.testing.expectEqual(@as(f32, 0.5), back.scale);
     try std.testing.expectEqual(@as(u32, 3), back.count);
     try std.testing.expectEqual(@as(?u64, null), back.seed);
@@ -754,7 +772,7 @@ test "fromStruct fromTree round trip" {
     try std.testing.expectEqual(@as(f32, 0.1), back.inner.freq);
     try std.testing.expectEqual(@as(u32, 4), back.inner.octaves);
     try std.testing.expectEqual(@as(usize, 2), back.items.len);
-    try std.testing.expectEqual(false, back.items[0].enabled);
+    try std.testing.expect(!back.items[0].enabled);
     try std.testing.expectEqual(@as(f32, 3.25), back.items[0].value);
     try std.testing.expectEqual(@as(f32, 0.125), back.items[1].value);
 }
@@ -762,7 +780,16 @@ test "fromStruct fromTree round trip" {
 test "fromStruct allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn testFn(allocator: std.mem.Allocator) !void {
-            var config: TestConfig = .{ .items = &.{} };
+            const tree = try emptyTestTree(allocator);
+            free(allocator, tree);
+        }
+    }.testFn, .{});
+}
+
+test "fromStruct allocation failure with array items" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn testFn(allocator: std.mem.Allocator) !void {
+            const config: TestConfig = .{ .items = &.{ .{}, .{ .enabled = false } } };
             const tree = try fromStruct(TestConfig, allocator, &config, test_specs);
             free(allocator, tree);
         }
@@ -771,9 +798,7 @@ test "fromStruct allocation failure" {
 
 test "clone and array add remove" {
     const allocator = std.testing.allocator;
-    var config: TestConfig = .{ .items = &.{} };
-
-    const tree = try fromStruct(TestConfig, allocator, &config, test_specs);
+    const tree = try emptyTestTree(allocator);
     defer free(allocator, tree);
 
     const copy = try clone(allocator, tree);
@@ -791,8 +816,7 @@ test "clone and array add remove" {
 test "arrayAdd allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn testFn(allocator: std.mem.Allocator) !void {
-            var config: TestConfig = .{ .items = &.{} };
-            const tree = try fromStruct(TestConfig, allocator, &config, test_specs);
+            const tree = try emptyTestTree(allocator);
             defer free(allocator, tree);
             const array = &tree.params[6].value.array;
             try arrayAdd(allocator, array);
@@ -803,8 +827,7 @@ test "arrayAdd allocation failure" {
 
 test "arrayRemove keeps both items owned when its allocation fails" {
     const allocator = std.testing.allocator;
-    var config: TestConfig = .{ .items = &.{} };
-    const tree = try fromStruct(TestConfig, allocator, &config, test_specs);
+    const tree = try emptyTestTree(allocator);
     defer free(allocator, tree);
     const array = &tree.params[6].value.array;
     try arrayAdd(allocator, array);
@@ -820,9 +843,10 @@ test "arrayRemove keeps both items owned when its allocation fails" {
 
 test "apiCompatible enforces semver" {
     try std.testing.expect(apiCompatible(ApiVersion));
-    try std.testing.expect(!apiCompatible(.{ .major = 1, .minor = 0, .patch = 0 }));
-    try std.testing.expect(!apiCompatible(.{ .major = 0, .minor = 1, .patch = 0 }));
-    try std.testing.expect(!apiCompatible(.{ .major = 0, .minor = 0, .patch = 1 }));
+    const v = ApiVersion;
+    try std.testing.expect(!apiCompatible(.{ .major = v.major + 1, .minor = v.minor, .patch = v.patch }));
+    try std.testing.expect(!apiCompatible(.{ .major = v.major, .minor = v.minor + 1, .patch = v.patch }));
+    try std.testing.expect(!apiCompatible(.{ .major = v.major, .minor = v.minor, .patch = v.patch + 1 }));
 }
 
 test "spawnSample is deterministic and ring 0 stays in radius" {

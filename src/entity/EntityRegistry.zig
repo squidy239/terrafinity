@@ -4,20 +4,10 @@ const builtin = @import("builtin");
 const Cache = @import("../libs/Cache.zig").Cache;
 const tracy = @import("tracy");
 
+const Appearances = @import("Appearances.zig");
 pub const Entity = @import("Entity.zig");
-/// Entity identity. See `Entity.Handle`.
 const Handle = Entity.Handle;
-const EntityTypes = @import("EntityTypes.zig");
 const World = @import("../world/World.zig");
-
-/// User settings for where entities appear.
-pub const SpawnConfig = struct {
-    center: @Vector(3, f64) = .{ 0, 0, 0 },
-    range: u32 = 0,
-    mode: EntityTypes.Player.GameMode = .Spectator,
-    pos: @Vector(3, f64) = .{ 0, 0, 0 },
-    found: bool = false,
-};
 
 inline fn uuidHash(uuid: Handle) u64 {
     return std.hash.Wyhash.hash(0, std.mem.asBytes(&uuid));
@@ -38,12 +28,12 @@ const max_victim_skips = EntityMapType.Shard.value_count_min;
 const tick_ns: u64 = std.time.ns_per_ms;
 const wheel_buckets: u32 = 1024;
 const horizon_ns: u64 = wheel_buckets * tick_ns;
-const drain_batch: u32 = 64;
+const drain_batch_max: u32 = 64;
 const drain_splices_max: u32 = 64;
 /// Revisit delay for deleted-but-referenced entities.
 const retry_ns: u64 = 5 * std.time.ns_per_ms;
 const none: u32 = std.math.maxInt(u32);
-/// The list a slot is linked into. A free slot sits on the free list through `next`.
+/// The list that holds a slot. A free slot sits on the free list through `next`.
 const Link = union(enum) { free, parked, overflow, wheel: u10 };
 
 /// A drain's hold on a detached slot.
@@ -82,7 +72,7 @@ const Due = struct {
 const SettleAction = union(enum) {
     free,
     park,
-    link: u64,
+    arm: u64,
 };
 
 pub const DeleteResult = enum { marked, missing };
@@ -103,6 +93,8 @@ overflow_head: u32 = none,
 /// Lower bound on the earliest overflow deadline. The cascade waits until it reaches the horizon.
 overflow_next_ns: u64 = std.math.maxInt(u64),
 drain_seq: u64 = 0,
+/// What each visible entity looks like. Its lock is a leaf, so any registry lock may be held around it.
+appearances: Appearances = .{},
 
 pub fn init(allocator: std.mem.Allocator, value_count_max: u64) !@This() {
     return .{ .map = try .init(allocator, value_count_max) };
@@ -111,7 +103,7 @@ pub fn init(allocator: std.mem.Allocator, value_count_max: u64) !@This() {
 /// Monotonic scheduler clock, clamped at zero.
 pub fn nowNs(io: std.Io) u64 {
     const raw = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    return @intCast(@max(raw, @as(@TypeOf(raw), 0)));
+    return @intCast(@max(raw, 0));
 }
 
 pub fn count(self: *const @This()) u64 {
@@ -165,7 +157,7 @@ pub fn spawn(
         // the claim's uuid check.
         const node = &self.timers.items[victim.timer_slot];
         if (node.link != .free and node.uuid == victim.uuid) self.freeSlotLocked(victim.timer_slot);
-        unloadEntity(io, allocator, world, victim);
+        self.unloadEntity(io, allocator, world, victim);
     }
     return result.entity;
 }
@@ -206,10 +198,11 @@ fn insert(self: *@This(), io: std.Io, entity: Entity) !InsertResult {
 }
 
 /// Unload must not reenter this registry: the eviction path holds the scheduler mutex.
-fn unloadEntity(io: std.Io, allocator: std.mem.Allocator, world: *World, entity: Entity) void {
+fn unloadEntity(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *World, entity: Entity) void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
+    self.appearances.remove(io, entity.uuid);
     entity.vtable.unload(entity.ptr, io, world, entity.uuid, allocator);
 }
 
@@ -251,14 +244,8 @@ pub fn markDeleted(self: *@This(), io: std.Io, uuid: Handle) DeleteResult {
     return .marked;
 }
 
-/// Arms or re-arms an entity's timer from now. Zero means the next drain.
-/// Returns false when the uuid is not resident.
-pub fn schedule(self: *@This(), io: std.Io, uuid: Handle, delay_ms: u64) bool {
-    return self.rescheduleAt(io, uuid, nowNs(io), delay_ms);
-}
-
-/// rescheduleAt from a caller-supplied base: an update passes the drain
-/// watermark so its delay excludes the drain's own runtime.
+/// Arms or re-arms an entity's timer `delay_ms` after `base_ns`, where zero means the next drain. An update passes the
+/// drain watermark so its delay excludes the drain's own runtime. Returns false when the uuid is not resident.
 pub fn rescheduleAt(self: *@This(), io: std.Io, uuid: Handle, base_ns: u64, delay_ms: u64) bool {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
@@ -326,7 +313,7 @@ pub fn drain(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *W
 
     for (0..drain_splices_max) |splices| {
         try io.checkCancel();
-        var batch: [drain_batch]Due = undefined;
+        var batch: [drain_batch_max]Due = undefined;
         const batch_len = try self.spliceDue(ctx, &batch, splices == 0);
         if (batch_len == 0) break;
 
@@ -334,15 +321,17 @@ pub fn drain(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *W
             self.runDue(ctx, due.slot, due.uuid) catch |err| {
                 // The pass ends here. Re-arm the remainder so that no claim stays in flight.
                 // A detached timer was due, so the watermark keeps it due for the next pass.
-                for (batch[i + 1 .. batch_len]) |rest| self.settleClaim(ctx, rest.slot, rest.uuid, .{ .link = ctx.watermark });
+                for (batch[i + 1 .. batch_len]) |rest| self.settleClaim(ctx, rest.slot, rest.uuid, .{ .arm = ctx.watermark });
                 return err;
             };
         }
+        // A short batch means the detach scanned the whole wheel, and re-armed timers carry this pass's sequence.
+        if (batch_len < batch.len) break;
     }
 }
 
 /// Cascades overflow into the wheel, then detaches due timers older than this drain.
-fn spliceDue(self: *@This(), ctx: DrainCtx, batch: *[drain_batch]Due, cascade: bool) !usize {
+fn spliceDue(self: *@This(), ctx: DrainCtx, batch: *[drain_batch_max]Due, cascade: bool) !usize {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
@@ -378,7 +367,7 @@ fn cascadeOverflowLocked(self: *@This(), watermark: u64) void {
 }
 
 /// Detaches due timers older than this drain's generation into the batch.
-fn detachDueLocked(self: *@This(), watermark: u64, seq: u64, batch: *[drain_batch]Due) usize {
+fn detachDueLocked(self: *@This(), watermark: u64, seq: u64, batch: *[drain_batch_max]Due) usize {
     const detach = tracy.Zone.begin(.{ .src = @src(), .name = "detach" });
     defer detach.end();
 
@@ -417,9 +406,8 @@ fn runDue(self: *@This(), ctx: DrainCtx, slot: u32, uuid: Handle) Entity.UpdateE
     return self.runUpdate(ctx, entity, slot, uuid);
 }
 
-/// Reaps a deleted entity once only the cache holds it, else re-arms a retry.
-/// Checking the refcount and removing share one shard lock, so a concurrent
-/// getAndAddRef lands either before (a ref appears) or after (a miss).
+/// Reaps a deleted entity once only the cache holds it, else re-arms a retry. Checking the refcount and removing
+/// share one shard lock, so a concurrent `getAndAddRef` lands either before (a ref appears) or after (a miss).
 fn reapDeleted(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: Handle) void {
     const shard, const lock = self.map.getShardAndLock(uuid);
     lock.lockUncancelable(ctx.io);
@@ -431,11 +419,11 @@ fn reapDeleted(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: 
 
     if (removed) |value| {
         self.settleClaim(ctx, slot, uuid, .free);
-        unloadEntity(ctx.io, ctx.allocator, ctx.world, value);
+        self.unloadEntity(ctx.io, ctx.allocator, ctx.world, value);
         return;
     }
     entity.release();
-    self.settleClaim(ctx, slot, uuid, .{ .link = ctx.watermark +| retry_ns });
+    self.settleClaim(ctx, slot, uuid, .{ .arm = ctx.watermark +| retry_ns });
 }
 
 fn runUpdate(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: Handle) Entity.UpdateError!void {
@@ -447,8 +435,7 @@ fn runUpdate(self: *@This(), ctx: DrainCtx, entity: *Entity, slot: u32, uuid: Ha
     try self.updateNow(ctx.io, ctx.allocator, ctx.world, entity, ctx.watermark);
 }
 
-/// Ends one detached claim. A mid-flight wake wins over the fallback. Re-arms
-/// stamp the draining generation, so a zero delay waits for the next pass.
+/// Ends one detached claim. A re-arm recorded while the claim ran wins, stamping the draining generation so zero waits a pass.
 fn settleClaim(self: *@This(), ctx: DrainCtx, slot: u32, uuid: Handle, action: SettleAction) void {
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
@@ -459,15 +446,15 @@ fn settleClaim(self: *@This(), ctx: DrainCtx, slot: u32, uuid: Handle, action: S
     if (node.link == .free or node.uuid != uuid or node.claim == .idle) return;
     const claim = node.claim;
     node.claim = .idle;
-    const deadline = switch (claim) {
-        .rearm => |rearm| rearm,
+    const deadline_ns = switch (claim) {
+        .rearm => |recorded| recorded,
         else => switch (action) {
             .free => return self.freeSlotLocked(slot),
             .park => return,
-            .link => |link| link,
+            .arm => |fallback| fallback,
         },
     };
-    self.linkLocked(slot, deadline, ctx.seq, ctx.watermark);
+    self.linkLocked(slot, deadline_ns, ctx.seq, ctx.watermark);
 }
 
 /// Reserves a slot, growing the slab when the free list is empty. The slab
@@ -553,20 +540,19 @@ pub fn deinit(self: *@This(), io: std.Io, allocator: std.mem.Allocator, world: *
     const zone = tracy.Zone.begin(.{ .src = @src() });
     defer zone.end();
 
-    // Every resident entity holds a timer slot, so the slab is the census.
-    // No drain runs here, so no slot is ever in flight.
-    for (self.timers.items, 0..) |node, i| {
+    // Every resident entity holds a timer slot, so the slab is the census. No drain runs here, so no slot is in
+    // flight. Each entity only needs its own unload: the slots and appearances go with their containers below.
+    for (self.timers.items) |*node| {
         if (node.link == .free) continue;
         std.debug.assert(node.claim == .idle);
-        const entity = self.getAndAddRef(io, node.uuid).?;
-        if (entity.ref_count.load(.seq_cst) != 2)
+        const entity = self.map.remove(io, node.uuid).?;
+        if (entity.ref_count.load(.seq_cst) != 1)
             std.debug.panic("entity {d} still referenced during shutdown", .{node.uuid});
-        const removed = self.map.remove(io, node.uuid).?;
-        self.freeSlotLocked(@intCast(i));
-        unloadEntity(io, allocator, world, removed);
+        entity.vtable.unload(entity.ptr, io, world, entity.uuid, allocator);
     }
     std.debug.assert(self.map.count() == 0);
 
+    self.appearances.deinit(allocator);
     self.map.deinit(allocator);
     self.timers.deinit(allocator);
     std.log.info("entities unloaded", .{});
@@ -577,7 +563,7 @@ const testing = std.testing;
 /// Slots in use. Every resident entity owns exactly one.
 fn usedSlots(self: *const @This()) u64 {
     var used: u64 = 0;
-    for (self.timers.items) |node| used += @intFromBool(node.link != .free);
+    for (self.timers.items) |*node| used += @intFromBool(node.link != .free);
     return used;
 }
 
@@ -752,13 +738,13 @@ test "dormant entities sleep until woken" {
 
     var random_uuid: Handle = undefined;
     testing.io.random(std.mem.asBytes(&random_uuid));
-    try testing.expectEqual(false, registry.schedule(testing.io, random_uuid, 0));
-    try testing.expect(registry.schedule(testing.io, uuid, 0));
+    try testing.expect(!registry.rescheduleAt(testing.io, random_uuid, nowNs(testing.io), 0));
+    try testing.expect(registry.rescheduleAt(testing.io, uuid, nowNs(testing.io), 0));
     try drainAt(&registry, nowNs(testing.io));
     try testing.expectEqual(1, updates.load(.seq_cst));
 
-    try testing.expect(registry.schedule(testing.io, uuid, 0));
-    try testing.expect(registry.schedule(testing.io, uuid, 0));
+    try testing.expect(registry.rescheduleAt(testing.io, uuid, nowNs(testing.io), 0));
+    try testing.expect(registry.rescheduleAt(testing.io, uuid, nowNs(testing.io), 0));
     try drainAt(&registry, nowNs(testing.io));
     try testing.expectEqual(2, updates.load(.seq_cst));
 }
@@ -786,9 +772,7 @@ fn fuzzRegistry(_: void, smith: *std.testing.Smith) !void {
 
     var updates: std.atomic.Value(u32) = .init(0);
     var held: [4]?*Entity = @splat(null);
-    defer for (&held) |maybe_entity| {
-        if (maybe_entity) |en| en.release();
-    };
+    defer for (&held) |maybe_entity| if (maybe_entity) |en| en.release();
     var hold_i: usize = 0;
     // Recent uuids bias wake/delete ops toward residents. Stale entries miss.
     var recent: [4]Handle = @splat(0);
@@ -837,7 +821,7 @@ fn fuzzRegistry(_: void, smith: *std.testing.Smith) !void {
                 _ = registry.markDeleted(testing.io, target);
             },
             .schedule => {
-                _ = registry.schedule(testing.io, target, smith.value(u6));
+                _ = registry.rescheduleAt(testing.io, target, nowNs(testing.io), smith.value(u6));
             },
             .update => {
                 registry.drain(testing.io, testing.allocator, test_world, nowNs(testing.io)) catch |err|

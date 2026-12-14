@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const tracy = @import("tracy");
 
@@ -43,15 +44,33 @@ pub const Generator = struct {
     pub const Params = struct {
         /// The host fills a null seed before create. Every noise seed derives from it.
         seed: ?u64 = null,
-        terrain_noise: Noise.Noise(f32),
-        terrain_noise2: Noise.Noise(f32),
-        cave_noise: Noise.Noise(f32),
-        terrain_min: i32,
-        terrain_max: i32,
-        caveness: f32,
-        scale: f32,
-        caves: bool,
-        trees: bool,
+        terrain_noise: Noise.Noise(f32) = .{
+            .seed = 0,
+            .noise_type = .perlin,
+            .frequency = 0.00008,
+            .fractal_type = .none,
+            .octaves = 1,
+        },
+        terrain_noise2: Noise.Noise(f32) = .{
+            .seed = -2735234,
+            .noise_type = .perlin,
+            .frequency = 0.0002,
+            .fractal_type = .ridged,
+            .octaves = 12,
+        },
+        cave_noise: Noise.Noise(f32) = .{
+            .seed = 0,
+            .noise_type = .simplex_smooth,
+            .fractal_type = .none,
+            .frequency = 0.009,
+            .octaves = 1,
+        },
+        terrain_min: i32 = -512,
+        terrain_max: i32 = 512,
+        caveness: f32 = 0.4,
+        scale: f32 = 1.0,
+        caves: bool = false,
+        trees: bool = true,
 
         fn setSeeds(self: *Params, seed: u64) void {
             self.terrain_noise.seed ^= @bitCast(std.hash.Murmur2_32.hashUint64(seed +% 1));
@@ -59,35 +78,7 @@ pub const Generator = struct {
             self.cave_noise.seed ^= @bitCast(std.hash.Murmur2_32.hashUint64(seed +% 3));
         }
 
-        pub const default: Params = .{
-            .terrain_noise = Noise.Noise(f32){
-                .seed = 0,
-                .noise_type = .perlin,
-                .frequency = 0.00008,
-                .fractal_type = .none,
-                .octaves = 1,
-            },
-            .cave_noise = Noise.Noise(f32){
-                .seed = 0,
-                .noise_type = .simplex_smooth,
-                .fractal_type = .none,
-                .frequency = 0.009,
-                .octaves = 1,
-            },
-            .terrain_noise2 = Noise.Noise(f32){
-                .seed = -2735234,
-                .noise_type = .perlin,
-                .frequency = 0.0002,
-                .fractal_type = .ridged,
-                .octaves = 12,
-            },
-            .terrain_min = -512,
-            .terrain_max = 512,
-            .caveness = 0.4,
-            .caves = false,
-            .trees = true,
-            .scale = 1.0,
-        };
+        pub const default: Params = .{};
     };
 
     pub fn init(allocator: std.mem.Allocator, max_cache_bytes: usize, params: Params, seed: u64) !Generator {
@@ -115,20 +106,29 @@ pub const Generator = struct {
         grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block,
     ) error{ Unrecoverable, OutOfMemory, Canceled }!void {
         var block_grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
-        const gen_zone: tracy.Zone = .begin(.{ .src = @src(), .name = "gen" });
-        defer gen_zone.end();
+        const zone: tracy.Zone = .begin(.{ .src = @src(), .name = "genChunk" });
+        defer zone.end();
 
         const level_scale = World.ChunkPos.toScale(chunk_pos.level);
         const pos = chunk_pos.position;
         const chunk_offset: @Vector(3, f32) = @floatFromInt(pos * @as(@Vector(3, i32), @splat(ChunkSize)));
 
-        // If the entire chunk rests below world zero, it starts as water.
-        var has_terrain = pos[1] < 0;
-        @memset(&block_grid, @splat(@splat(if (has_terrain) .water else .air)));
-
         const terrain_heights = self.getTerrainHeight(io, .{ pos[0], pos[2] }, chunk_pos.level) catch return error.Unrecoverable;
 
-        var rand_impl = std.Random.DefaultPrng.init(self.seed +% @as(u64, @truncate(@as(u96, @bitCast(pos)))));
+        // Above world zero a chunk over every column's surface holds only air, and nothing grows in it.
+        if (pos[1] >= 0) {
+            var highest: i32 = std.math.minInt(i32);
+            for (terrain_heights) |row| highest = @max(highest, @reduce(.Max, @as(@Vector(ChunkSize, i32), row)));
+            if (@divFloor(highest, @as(i32, ChunkSize)) < pos[1]) return blocks.mergeUniform(.air);
+        }
+
+        // Everything below world zero starts as sea, its top block just below zero.
+        var has_terrain = pos[1] < 0;
+        for (&block_grid) |*plane| for (plane, 0..) |*row, y| {
+            row.* = @splat(Block.sea(@intCast(y), -1 - pos[1] * ChunkSize));
+        };
+
+        var prng = std.Random.DefaultPrng.init(self.seed +% @as(u64, @truncate(@as(u96, @bitCast(pos)))));
 
         const scaled_dirt_depth = @as(i32, @intFromFloat(5.0 / @max(1.0, level_scale)));
         const tree_chance: f32 = 0.01 * self.params.scale;
@@ -150,14 +150,14 @@ pub const Generator = struct {
 
                 for (plane[0..@intCast(column.height + 1)], 0..) |*row, yy| {
                     const local: @Vector(3, f32) = @floatFromInt(@Vector(3, usize){ xx, yy, zz });
-                    row[zz] = self.genBlock(&rand_impl, (chunk_offset + local) * @as(@Vector(3, f32), @splat(level_scale)), @intCast(yy), column);
+                    row[zz] = self.genBlock(&prng, (chunk_offset + local) * @as(@Vector(3, f32), @splat(level_scale)), @intCast(yy), column);
                     if (row[zz] != .air) has_terrain = true;
                 }
 
                 if (!self.params.trees or is_top_chunk or !is_above_zero) continue;
                 if (plane[@intCast(column.height)][zz] != .grass) continue;
-                if (rand_impl.random().float(f32) >= tree_chance) continue;
-                generateTree(&block_grid, xx, zz, column.height, self.params.scale * level_scale, &rand_impl);
+                if (prng.random().float(f32) >= tree_chance) continue;
+                generateTree(&block_grid, xx, zz, column.height, self.params.scale * level_scale, &prng);
             }
         }
 
@@ -181,12 +181,12 @@ pub const Generator = struct {
         if (cave_density >= self.params.caveness) return .air;
         if (column.is_top_chunk) return .stone;
 
-        // Absolute depth keeps cover stable across detail levels.
-        const gm = @max(1, @as(i32, @intFromFloat(scaled[1])));
+        // Absolute height keeps cover stable across detail levels.
+        const scaled_y = @max(1, @as(i32, @intFromFloat(scaled[1])));
 
         const rand = prng.random();
-        if (yy == column.height and rand.intRangeLessThan(i32, 0, 256) > gm and column.is_above_zero) return .grass;
-        if (yy >= column.dirt_threshold and rand.intRangeLessThan(i32, 0, 512) > gm) return .dirt;
+        if (yy == column.height and rand.intRangeLessThan(i32, 0, 256) > scaled_y and column.is_above_zero) return .grass;
+        if (yy >= column.dirt_threshold and rand.intRangeLessThan(i32, 0, 512) > scaled_y) return .dirt;
         return .stone;
     }
 
@@ -196,13 +196,13 @@ pub const Generator = struct {
         z: usize,
         height: i32,
         combined_scale: f32,
-        rand: *std.Random.DefaultPrng,
+        prng: *std.Random.DefaultPrng,
     ) void {
         if (combined_scale > 16.0) return; // Trees stop past very low detail.
 
         const scale_max = @max(1.0, combined_scale);
-        const tree_type = @as(u8, @intFromFloat(@as(f32, @floatFromInt(rand.random().intRangeAtMost(u8, 0, 1))) / scale_max));
-        const tree_height = @as(u8, @intFromFloat(@as(f32, @floatFromInt(rand.random().intRangeAtMost(u8, 4, 16))) / scale_max));
+        const tree_type = @as(u8, @intFromFloat(@as(f32, @floatFromInt(prng.random().intRangeAtMost(u8, 0, 1))) / scale_max));
+        const tree_height = @as(u8, @intFromFloat(@as(f32, @floatFromInt(prng.random().intRangeAtMost(u8, 4, 16))) / scale_max));
 
         if (tree_height == 0) return;
 
@@ -233,15 +233,16 @@ pub const Generator = struct {
         z: usize,
         y: i32,
         width: usize,
-        round: bool,
+        is_round: bool,
     ) void {
         if (y < 0 or y >= ChunkSize) return;
+        const x_min = x -| width;
         const z_min = z -| width;
-        for (chunk_blocks[x -| width..@min(ChunkSize, x + width + 1)], x -| width..) |*plane, leaf_x| {
+        for (chunk_blocks[x_min..@min(ChunkSize, x + width + 1)], x_min..) |*plane, leaf_x| {
             for (plane[@intCast(y)][z_min..@min(ChunkSize, z + width + 1)], z_min..) |*block, leaf_z| {
                 const dx = @max(leaf_x, x) - @min(leaf_x, x);
                 const dz = @max(leaf_z, z) - @min(leaf_z, z);
-                if (round and dx * dx + dz * dz > width * width) continue;
+                if (is_round and dx * dx + dz * dz > width * width) continue;
                 block.* = .leaves;
             }
         }
@@ -417,7 +418,8 @@ pub const generator_api_vtable: generator_api.GeneratorApi = .{
 };
 
 comptime {
-    @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
+    // Test binaries link several generators, so only non-test builds export the shared symbol.
+    if (!builtin.is_test) @export(&generator_api_vtable, .{ .name = generator_api.api_export_name });
 }
 
 test "proposeSpawn is deterministic and plausible" {

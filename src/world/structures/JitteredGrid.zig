@@ -16,8 +16,10 @@ pub fn JitteredGrid(comptime n: usize, comptime T: type) type {
         /// Upper bound of the jitter offset inside a cell.
         inner_box_size: @Int(.unsigned, @bitSizeOf(T) - 1) = 128,
 
+        /// Returns the jittered offset of this cell's structure when `position` sees it, or null.
+        /// The offset is relative to the cell origin, not an absolute position.
         pub fn getStructure(self: *const Self, position: Vector, level: std.math.Log2Int(T)) ?Vector {
-            // Mis-set placers would divide by zero or overshoot the cell; degrade instead.
+            // Mis-set placers would divide by zero or overshoot the cell. Degrade instead.
             var grid = self.*;
             grid.box_size = @max(grid.box_size, 1);
             grid.inner_box_size = @min(@max(grid.inner_box_size, 1), grid.box_size);
@@ -39,4 +41,8 @@ pub fn JitteredGrid(comptime n: usize, comptime T: type) type {
             return if (in_range) structure_pos else null;
         }
     };
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

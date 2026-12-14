@@ -1,69 +1,55 @@
 #version 460 core
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_mesh_shader : require
 
+#include "meshlet.glsl"
 #include "shadow.glsl"
+#include "clouds.glsl"
+#include "sky.glsl"
 
 layout(early_fragment_tests) in;
 
+// The grass pipeline (ChunkRenderer.createGrassPipeline) sets it: every grass face is colored, so no texture is read,
+// and its face direction is the face the blade grows from, so a blade takes its ground's light and filtered shadow.
+layout(constant_id = 0) const bool grass_faces = false;
+
 layout(location = 0) out vec4 frag_color;
 
-layout(location = 1) in vec3 in_coords;
-layout(location = 2) in vec3 frag_pos;
-layout(location = 3) flat in vec3 sun_dir_norm;
-layout(location = 4) flat in uint side;
-layout(location = 5) flat in uint block_array_layer;
-layout(location = 6) flat in float sun_day;
+layout(location = 2) perprimitiveEXT flat in uint face_info;
 layout(set = 0, binding = 0) uniform sampler2D textures[];
 
-const vec3 face_normals[6] = vec3[](
-    vec3(-1.0,  0.0,  0.0),
-    vec3( 1.0,  0.0,  0.0),
-    vec3( 0.0, -1.0,  0.0),
-    vec3( 0.0,  1.0,  0.0),
-    vec3( 0.0,  0.0, -1.0),
-    vec3( 0.0,  0.0,  1.0)
-);
-
-const uvec2 tex_coord_axes[6] = uvec2[](
-    uvec2(1, 2),
-    uvec2(1, 2),
-    uvec2(0, 2),
-    uvec2(0, 2),
-    uvec2(0, 1),
-    uvec2(0, 1)
-);
-
-// How strongly face orientation affects brightness. 1.0 keeps the full directional
-// term; lower values pull it toward a constant, so lit and unlit faces differ less.
+// How strongly face orientation affects brightness: 1.0 keeps the full directional term.
 const float normal_effect = 0.5;
-// Ambient (sky) term endpoints mixed by sun_day: the floor brightness at night vs noon.
-// The 0.2 night floor runs darker than the transparent/scatter 0.3 floor; separate
-// quantity, so each stays per-file.
-const float ambient_min = 0.2;
-const float ambient_max = 0.5;
+
+// The direct light `strength` from unit `to_light` (the sun or the moon) on camera-relative `frag_pos`, shadowed by the
+// cascades when they serve that light and by the clouds. directionInwardNormal gives inward normals, so Lambert is
+// dot(normal, -to_light).
+float directLight(vec3 to_light, float strength, bool served, vec3 frag_pos, vec3 normal) {
+    float ndl = max(dot(normal, -to_light), 0.0);
+    float direct = mix(1.0, ndl, normal_effect) * strength;
+    // An off light needs no taps, and the cascade debug view tints instead of shadowing.
+    if (direct <= 0.0) return 0.0;
+    if (served && shadow_params.debug_colors == 0u) direct *= sampleShadow(frag_pos, normal, ndl);
+    return direct * cloudDirectLight(to_light, frag_pos, eyeFraction(pc.globals.views[pc.view]));
+}
 
 void main()
 {
-    vec3 normal = face_normals[side];
-    vec2 tex_coords = vec2(in_coords[tex_coord_axes[side][0]], in_coords[tex_coord_axes[side][1]]) * 2.0;
+    vec3 frag_pos = viewFragPos(pc.globals.views[pc.view], gl_FragCoord);
+    uint side = faceDirection(face_info);
+    vec3 normal = directionInwardNormal(side);
 
-    frag_color = texture(textures[nonuniformEXT(block_array_layer)], (tex_coords + 1.0) / 2.0);
-    // face_normals are the inward (geometric) cube-face normals, so Lambert is
-    // dot(normal, -sun_dir): light travels away from the sun along -sun_dir.
-    float ndl = max(dot(normal, -sun_dir_norm), 0.0);
-    float directional = mix(1.0, ndl, normal_effect);
-    float light = mix(ambient_min, ambient_max, sun_day) + directional * sun_day;
-
-    if (shadow_params.cascade_count != 0u) {
-        if (shadow_params.debug_colors != 0u) {
-            // Debug view: tint the final color by cascade so the split boundaries show.
-            frag_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
-        } else {
-            float shadow = sampleShadow(frag_pos, normal, ndl);
-            // The ambient (sky) term stays unshadowed so shadowed areas keep a natural
-            // floor instead of crushing to black; only the direct sun term darkens.
-            light = mix(ambient_min, ambient_max, sun_day) + directional * sun_day * shadow;
-        }
-    }
+    // The fetch runs for colored faces too, at texture 0, so its implicit derivatives stay in uniform control flow.
+    bool colored = grass_faces || faceColored(face_info);
+    vec4 texel = grass_faces ? vec4(1.0) : texture(textures[nonuniformEXT(colored ? 0u : faceMaterial(face_info))], faceUv(frag_pos, face_info, pc.view));
+    frag_color = colored ? vec4(faceColor(face_info), 1.0) : texel;
+    if (meshletColorsOn()) frag_color.rgb = meshletDebugColor(faceDebugHash(face_info));
+    // Debug view: tint the final color by cascade so the split boundaries show.
+    if (shadow_params.cascade_count != 0u && shadow_params.debug_colors != 0u) frag_color.rgb *= cascadeDebugColor(shadowCascadeIndex(frag_pos));
+    // The light in shadow, the same at every time of day, plus each direct term where a face meets its light. Clouds
+    // and cast shadows dim only the direct terms: the open sky around them still lights the ground.
+    SkyParams sky = SkyParams(pc.globals.sky);
+    float light = sky.ambient + directLight(pc.sun.xyz, sky.sun_light, !moonShadows(sky), frag_pos, normal) +
+        directLight(sky.moon_dir.xyz, sky.moon_light, moonShadows(sky), frag_pos, normal);
     frag_color = vec4(light * frag_color.rgb, frag_color.a);
 }

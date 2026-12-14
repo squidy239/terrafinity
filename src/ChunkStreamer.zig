@@ -1,8 +1,8 @@
-//! Decides which chunks are loaded and meshed. The streamer owns a `ChunkClipmap`
+//! Decides which chunks to load and mesh. The streamer owns a `ChunkClipmap`
 //! and changes it only inside `pass`, which never overlaps itself, so the clipmap
 //! needs no locks: load tasks report back through `completions` and the next pass
 //! applies them. A pass touches only what changed: the slabs the windows moved
-//! through, the finished tasks, and the lingering list.
+//! through, the finished tasks, and the lingering set.
 const std = @import("std");
 
 const tracy = @import("tracy");
@@ -15,8 +15,7 @@ const ChunkStreamer = @This();
 /// Extra chunks each window holds past the keep set, so a lingering mesh survives
 /// this much travel at its level before eviction detaches it.
 const lingering_margin = 2;
-/// A detached mesh farther than this many window radii from the player is dropped
-/// even while nothing covers it yet, which bounds the set and clears teleports.
+/// Drop a detached mesh beyond this many window half extents, which bounds the set and clears a teleport.
 const detached_reach = 2;
 /// Streaming settings must hold still this long before the clipmap is rebuilt,
 /// so dragging a slider rebuilds once, on release.
@@ -25,8 +24,9 @@ const settings_debounce_ms = 300;
 current: ?Current = null,
 pending_settings: ?struct { settings: Settings, since: std.Io.Timestamp } = null,
 completions: Completions = .{},
-/// Active chunks outside the keep set, waiting until something covers them.
-lingering: std.ArrayList(World.ChunkPos) = .empty,
+/// Active chunks outside the keep set, waiting until something covers them. Every
+/// entry is active in its window: eviction removes it and a rebuild clears the set.
+lingering: std.AutoHashMapUnmanaged(World.ChunkPos, void) = .empty,
 /// Meshes of chunks evicted from their window before anything covered them.
 /// They have no cell. `unloadDetached` drops them once an ancestor shows the area.
 detached: std.AutoHashMapUnmanaged(World.ChunkPos, void) = .empty,
@@ -38,6 +38,18 @@ loads_in_flight: std.AutoHashMapUnmanaged(World.ChunkPos, void) = .empty,
 loads: std.ArrayList(World.ChunkPos) = .empty,
 active_count: u64 = 0,
 last_unload: std.Io.Timestamp = .zero,
+/// One burst of loading, from the first dispatch until nothing is in flight. It exists only to report how long the
+/// whole load pipeline (dispatch, storage or generation, meshing, upload) took in wall-clock time.
+load_session: ?LoadSession = null,
+/// Completed sessions, for numbering the report.
+load_sessions_done: u32 = 0,
+
+const LoadSession = struct {
+    start: std.Io.Timestamp,
+    dispatched: u64 = 0,
+    meshed: u64 = 0,
+    skipped: u64 = 0,
+};
 
 const Current = struct {
     clipmap: ChunkClipmap,
@@ -55,6 +67,8 @@ fn horizontal(v: @Vector(2, u32)) @Vector(3, u32) {
 }
 
 pub const Settings = struct {
+    /// The level of the world's cells (`World.WorldConfig.standard_level`). Levels below it are detail levels.
+    standard_level: i32,
     lowest_level: i32,
     highest_level: i32,
     render_distance: @Vector(2, u32),
@@ -67,9 +81,9 @@ pub const Settings = struct {
         return .{ .center = center, .outer = horizontal(distance), .hole = horizontal(hole) };
     }
 
-    /// Stops each generation ring short of the child ring it feeds by the overlap. Detail levels never mark coverage, so the refinement floor stays at 0.
+    /// Stops each generation ring short of the child ring it feeds by the overlap. Detail levels never mark coverage, so the refinement floor stays at the standard level.
     fn holeRadius(settings: Settings, level: i32) @Vector(2, u32) {
-        if (level <= settings.lowest_level or (settings.lowest_level < 0 and level == 0)) return @splat(0);
+        if (level <= settings.lowest_level or (settings.lowest_level < settings.standard_level and level == settings.standard_level)) return @splat(0);
         const half: @Vector(2, i32) = @intCast(settings.render_distance / @as(@Vector(2, u32), @splat(World.scale_factor)));
         return @intCast(@max(half - @as(@Vector(2, i32), @splat(settings.lod_overlap)), @as(@Vector(2, i32), @splat(0))));
     }
@@ -95,7 +109,7 @@ const Kind = enum { load, remesh };
 
 pub const Request = struct {
     pos: World.ChunkPos,
-    /// Loads carry the settings they were queued under, so the task can skip a chunk the player has since left.
+    /// Loads carry the settings in effect when the streamer queued them, so the task can skip a chunk the player has since left.
     kind: union(Kind) { load: Settings, remesh },
 };
 
@@ -113,9 +127,9 @@ pub const Completions = struct {
     /// The pass's half of the double buffer, swapped with `list` by `take`.
     taken: std.ArrayList(Completion) = .empty,
     /// Tasks whose completion is not pushed yet. `list` always has room for all of
-    /// them, so a task can report from a `defer`, even while it is being canceled.
+    /// them, so a task can report from a `defer`, even during cancellation.
     in_flight: usize = 0,
-    /// Set while `list` holds completions no pass has taken. The frame thread reads it
+    /// Set while `list` holds completions that no pass took yet. The frame thread reads it
     /// lock-free to decide whether a pass has work.
     pending: std.atomic.Value(bool) = .init(false),
 
@@ -127,6 +141,7 @@ pub const Completions = struct {
         completions.in_flight += count;
     }
 
+    /// Records one finished task. The caller must have reserved its slot with `reserve`.
     pub fn push(completions: *Completions, io: std.Io, completion: Completion) void {
         completions.mutex.lockUncancelable(io);
         defer completions.mutex.unlock(io);
@@ -177,7 +192,8 @@ pub fn pass(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, view: 
     }
 
     try streamer.applyCompletions(io, gpa, host);
-    try streamer.dispatchLoads(io, gpa, host);
+    try streamer.dispatchLoads(io, gpa, host, now);
+    streamer.reportLoadSession(now);
 
     if (streamer.last_unload.durationTo(now).toMilliseconds() >= unload_interval_ms) {
         streamer.last_unload = now;
@@ -221,10 +237,10 @@ fn rebuild(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, view: V
         for (old.clipmap.levels, 0..) |*lvl, index| {
             const level_index = old.clipmap.levelIndex(index);
             for (lvl.cells, 0..) |state, slot| {
-                if (!state.active and !state.edited) continue;
+                if (state.mesh == .none) continue;
                 const pos: World.ChunkPos = .{ .level = level_index, .position = old.clipmap.positionAt(lvl.center, slot) };
                 if (next.clipmap.get(pos)) |next_state| {
-                    next_state.* = .{ .active = state.active, .edited = state.edited };
+                    next_state.mesh = state.mesh;
                     continue;
                 }
                 try streamer.detach(io, gpa, pos, state, host);
@@ -241,18 +257,18 @@ fn rebuild(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, view: V
         const level_index = current.clipmap.levelIndex(index);
         const keep = current.settings.keepRegion(level_index, lvl.center);
         for (lvl.cells, 0..) |*state, slot| {
-            if (!state.active) continue;
+            if (state.mesh != .active) continue;
             const pos: World.ChunkPos = .{ .level = level_index, .position = current.clipmap.positionAt(lvl.center, slot) };
             streamer.setCoverage(pos, true);
-            if (!keep.contains(pos.position)) try streamer.addLingering(gpa, pos, state);
+            if (!keep.contains(pos.position)) try streamer.lingering.put(gpa, pos, {});
         }
         const load: Visitor(@TypeOf(host)) = .{ .streamer = streamer, .io = io, .gpa = gpa, .host = host, .level = level_index };
         try keep.forEachDifference(null, load, @TypeOf(load).load);
     }
 }
 
-/// Moves every window to the player. Positions leaving a window are evicted first,
-/// for all levels, so coverage bubbles through the windows they were counted in.
+/// Moves every window to the player. It evicts positions that leave a window first,
+/// for all levels, so coverage bubbles through the windows that counted them.
 fn recenter(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, player_block: World.BlockPos, host: anytype) !void {
     const current = &streamer.current.?;
     const clipmap = &current.clipmap;
@@ -263,14 +279,20 @@ fn recenter(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, player
     var visitor: Visitor(@TypeOf(host)) = .{ .streamer = streamer, .io = io, .gpa = gpa, .host = host, .level = undefined };
     for (clipmap.levels, 0..) |*lvl, index| {
         visitor.level = clipmap.levelIndex(index);
-        const new_window = clipmap.window(ChunkClipmap.centerFor(player_block, visitor.level));
+        const new_center = ChunkClipmap.centerFor(player_block, visitor.level);
+        // Coarse levels move on a small share of chunk crossings, and an unmoved window leaves nothing.
+        if (@reduce(.And, new_center == lvl.center)) continue;
+        const new_window = clipmap.window(new_center);
         try clipmap.window(lvl.center).forEachDifference(new_window, visitor, @TypeOf(visitor).evict);
     }
 
     for (clipmap.levels, 0..) |*lvl, index| {
         const level_index = clipmap.levelIndex(index);
+        const new_center = ChunkClipmap.centerFor(player_block, level_index);
+        // The keep region follows the center alone, so an unmoved level has no difference to visit.
+        if (@reduce(.And, new_center == lvl.center)) continue;
         const old_keep = current.settings.keepRegion(level_index, lvl.center);
-        lvl.center = ChunkClipmap.centerFor(player_block, level_index);
+        lvl.center = new_center;
         const new_keep = current.settings.keepRegion(level_index, lvl.center);
         visitor.level = level_index;
         try old_keep.forEachDifference(new_keep, visitor, @TypeOf(visitor).leave);
@@ -295,6 +317,7 @@ fn Visitor(comptime Host: type) type {
             const pos: World.ChunkPos = .{ .level = visitor.level, .position = position };
             const state = streamer.current.?.clipmap.get(pos).?;
             if (state.isCovering()) streamer.setCoverage(pos, false);
+            if (state.mesh == .active) _ = streamer.lingering.remove(pos);
             try streamer.detach(visitor.io, visitor.gpa, pos, state.*, visitor.host);
             state.* = .{};
         }
@@ -302,7 +325,7 @@ fn Visitor(comptime Host: type) type {
         fn leave(visitor: @This(), position: ChunkClipmap.Position) !void {
             const pos: World.ChunkPos = .{ .level = visitor.level, .position = position };
             const state = visitor.streamer.current.?.clipmap.get(pos) orelse return;
-            if (state.active) try visitor.streamer.addLingering(visitor.gpa, pos, state);
+            if (state.mesh == .active) try visitor.streamer.lingering.put(visitor.gpa, pos, {});
         }
     };
 }
@@ -310,10 +333,10 @@ fn Visitor(comptime Host: type) type {
 /// Hands the mesh of a chunk losing its cell to the detached set, so its area stays
 /// drawn until something covers it. An edit's mesh lacks structures and just goes.
 fn detach(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, pos: World.ChunkPos, state: ChunkClipmap.State, host: anytype) !void {
-    if (state.active) {
+    if (state.mesh == .active) {
         try streamer.detached.put(gpa, pos, {});
         streamer.active_count -= 1;
-    } else if (state.edited) {
+    } else if (state.mesh == .edited) {
         try streamer.removeMesh(io, pos, host);
     }
 }
@@ -324,30 +347,24 @@ fn removeMesh(streamer: *ChunkStreamer, io: std.Io, pos: World.ChunkPos, host: a
     try host.removeMesh(io, pos);
 }
 
-fn addLingering(streamer: *ChunkStreamer, gpa: std.mem.Allocator, pos: World.ChunkPos, state: *ChunkClipmap.State) !void {
-    try streamer.lingering.ensureUnusedCapacity(gpa, 1);
-    streamer.addLingeringAssumeCapacity(pos, state);
-}
-
-fn addLingeringAssumeCapacity(streamer: *ChunkStreamer, pos: World.ChunkPos, state: *ChunkClipmap.State) void {
-    if (state.lingering) return;
-    streamer.lingering.appendAssumeCapacity(pos);
-    state.lingering = true;
-}
-
 /// Applies every finished task. The caller runs passes cancel-protected and treats any error as fatal, so a partly applied batch is never resumed.
 fn applyCompletions(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, host: anytype) !void {
     const taken = try streamer.completions.take(io, gpa);
-    try streamer.lingering.ensureUnusedCapacity(gpa, taken.len);
+    try streamer.lingering.ensureUnusedCapacity(gpa, @intCast(taken.len));
     try streamer.loads.ensureUnusedCapacity(gpa, taken.len);
     for (taken) |completion| try streamer.apply(io, completion, host);
 }
 
-/// Applies one task result. Capacity for one lingering and one load entry is reserved by the caller.
+/// Applies one task result. The caller reserves capacity for one lingering and one load entry.
 fn apply(streamer: *ChunkStreamer, io: std.Io, completion: Completion, host: anytype) !void {
     const current = &streamer.current.?;
     const pos = completion.pos;
-    if (completion.kind == .load) _ = streamer.loads_in_flight.remove(pos);
+    if (completion.kind == .load) {
+        _ = streamer.loads_in_flight.remove(pos);
+        if (streamer.load_session) |*session| {
+            if (completion.meshed) session.meshed += 1 else session.skipped += 1;
+        }
+    }
     const state = current.clipmap.get(pos) orelse {
         // Evicted while the task ran. A detached chunk keeps the fresh mesh in place of its old one.
         if (completion.meshed and !streamer.detached.contains(pos)) try host.removeMesh(io, pos);
@@ -360,31 +377,30 @@ fn apply(streamer: *ChunkStreamer, io: std.Io, completion: Completion, host: any
                 // The fresh mesh replaces a detached one, which must not be revived after a later unload.
                 _ = streamer.detached.remove(pos);
                 streamer.markActive(pos, state);
-                if (!keep) streamer.addLingeringAssumeCapacity(pos, state);
+                if (!keep) streamer.lingering.putAssumeCapacity(pos, {});
                 return;
             }
-            if (state.active) return;
-            if (state.edited) try streamer.removeMesh(io, pos, host);
-            state.edited = false;
+            if (state.mesh == .active) return;
+            if (state.mesh == .edited) try streamer.removeMesh(io, pos, host);
+            state.mesh = .none;
             if (keep) streamer.loads.appendAssumeCapacity(pos);
         },
         // An edit meshed a chunk that is not active yet. That mesh lacks structures,
         // so the chunk gets a full load, or it is outside the keep set and goes away.
         .remesh => {
-            if (!completion.meshed or state.active) return;
+            if (!completion.meshed or state.mesh == .active) return;
             const loading = streamer.loads_in_flight.contains(pos);
             if (!keep and !loading) return streamer.removeMesh(io, pos, host);
-            state.edited = true;
+            state.mesh = .edited;
             if (!loading) streamer.loads.appendAssumeCapacity(pos);
         },
     }
 }
 
 fn markActive(streamer: *ChunkStreamer, pos: World.ChunkPos, state: *ChunkClipmap.State) void {
-    state.edited = false;
-    if (state.active) return;
+    if (state.mesh == .active) return;
     const was_covering = state.isCovering();
-    state.active = true;
+    state.mesh = .active;
     streamer.active_count += 1;
     if (!was_covering) streamer.setCoverage(pos, true);
 }
@@ -394,7 +410,7 @@ fn setCoverage(streamer: *ChunkStreamer, pos: World.ChunkPos, covered: bool) voi
     const clipmap = &streamer.current.?.clipmap;
     var child = pos;
     // Detail levels never mark coverage.
-    while (child.level >= 0 and child.level < clipmap.highestLevel()) {
+    while (child.level >= streamer.current.?.settings.standard_level and child.level < clipmap.highestLevel()) {
         const parent = child.parent();
         const state = clipmap.get(parent).?;
         const bit = ChunkClipmap.childBit(child);
@@ -406,8 +422,26 @@ fn setCoverage(streamer: *ChunkStreamer, pos: World.ChunkPos, covered: bool) voi
     }
 }
 
+/// Ends the running load session once every task has reported back, and logs and marks its wall-clock time in Tracy.
+fn reportLoadSession(streamer: *ChunkStreamer, now: std.Io.Timestamp) void {
+    const in_flight: i64 = @intCast(streamer.loads_in_flight.count());
+    tracy.plot(.{ .name = "streamer in flight", .value = .{ .i64 = in_flight } });
+    tracy.plot(.{ .name = "streamer meshes", .value = .{ .i64 = @intCast(streamer.meshCount()) } });
+    const session = streamer.load_session orelse return;
+    if (in_flight != 0) return;
+    streamer.load_session = null;
+    streamer.load_sessions_done += 1;
+    const ms = session.start.durationTo(now).toMilliseconds();
+    var buffer: [160]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "load pipeline #{d}: {d} chunks ({d} meshed, {d} skipped) in {d} ms", .{ streamer.load_sessions_done, session.dispatched, session.meshed, session.skipped, ms }) catch "load pipeline done";
+    std.log.info("{s}", .{text});
+    tracy.message(.{ .text = text, .color = .{ .r = 0, .g = 255, .b = 0, .a = 255 } });
+}
+
 /// Dispatches a load for every keep-set candidate that is neither active nor loading, nearest rings first.
-fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, host: anytype) !void {
+fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, host: anytype, now: std.Io.Timestamp) !void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "ChunkStreamer.dispatchLoads" });
+    defer zone.end();
     const current = &streamer.current.?;
     defer streamer.loads.clearRetainingCapacity();
 
@@ -419,7 +453,13 @@ fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, h
         if (previous) |prev| if (!loadsFirst(&current.clipmap, prev, pos)) continue;
         previous = pos;
         const state = current.clipmap.get(pos) orelse continue;
-        if (state.active or !current.keeps(pos) or streamer.loads_in_flight.contains(pos)) continue;
+        if (!current.keeps(pos) or streamer.loads_in_flight.contains(pos)) continue;
+        // A chunk back in the keep set that still shows its mesh needs no load, but whatever it simulated stopped
+        // while it was out of the set.
+        if (state.mesh == .active) {
+            try host.keepAgain(io, pos);
+            continue;
+        }
         streamer.loads.items[unique] = pos;
         unique += 1;
     }
@@ -430,9 +470,11 @@ fn dispatchLoads(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, h
     // Marking loads in flight here keeps the dispatchers off shared state.
     const candidates = streamer.loads.items[0..unique];
     for (candidates) |pos| streamer.loads_in_flight.putAssumeCapacityNoClobber(pos, {});
+    if (streamer.load_session == null) streamer.load_session = .{ .start = now };
+    streamer.load_session.?.dispatched += unique;
+    zone.value(unique);
 
-    // One dispatcher per level: when the pool is full, `async` runs a load inline on
-    // its dispatcher, and the other levels keep spawning on the threads that free up.
+    // One dispatcher per level. A full pool runs `async` inline on its dispatcher. The other levels keep spawning on the threads that free up.
     var group: std.Io.Group = .init;
     var rest = candidates;
     while (rest.len > 0) {
@@ -470,27 +512,22 @@ fn ring(clipmap: *const ChunkClipmap, pos: World.ChunkPos) u32 {
     return @reduce(.Max, @abs(pos.position - clipmap.levelAt(pos.level).?.center));
 }
 
-/// Removes lingering chunks that are covered again, keeping the rest for a later pass.
+/// Forgets each lingering chunk back in the keep set and removes the mesh of one outside it that something else covers.
 fn unloadLingering(streamer: *ChunkStreamer, io: std.Io, host: anytype) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "ChunkStreamer.unloadLingering" });
     defer zone.end();
     const current = &streamer.current.?;
-    var kept: usize = 0;
-    defer streamer.lingering.shrinkRetainingCapacity(kept);
-    for (streamer.lingering.items) |pos| {
-        // An evicted entry no longer owns its slot.
-        const state = current.clipmap.get(pos) orelse continue;
-        if (!state.lingering) continue;
+    // Removing by pointer only tombstones the slot, so iteration stays valid.
+    var it = streamer.lingering.keyIterator();
+    while (it.next()) |pos_ptr| {
+        const pos = pos_ptr.*;
+        const state = current.clipmap.get(pos).?;
+        const keep = current.keeps(pos);
         // A removal could land after an in-flight load's upload and strand it, so wait for the load.
-        const loading = streamer.loads_in_flight.contains(pos);
-        if (state.active and !current.keeps(pos) and (loading or !streamer.canUnload(pos, state.*))) {
-            streamer.lingering.items[kept] = pos;
-            kept += 1;
-            continue;
-        }
-        state.lingering = false;
-        if (!state.active or current.keeps(pos)) continue;
-        state.active = false;
+        if (!keep and (streamer.loads_in_flight.contains(pos) or !streamer.canUnload(pos, state.*))) continue;
+        streamer.lingering.removeByPtr(pos_ptr);
+        if (keep) continue;
+        state.mesh = .none;
         streamer.active_count -= 1;
         if (!state.isCovering()) streamer.setCoverage(pos, false);
         try host.removeMesh(io, pos);
@@ -501,17 +538,15 @@ fn unloadLingering(streamer: *ChunkStreamer, io: std.Io, host: anytype) !void {
 /// An ancestor counts only when the player is far enough that no refinement is pending.
 fn canUnload(streamer: *ChunkStreamer, pos: World.ChunkPos, state: ChunkClipmap.State) bool {
     // Detail levels never mark coverage, so they unload as soon as they leave the keep set.
-    if (pos.level < 0) return true;
     const current = &streamer.current.?;
+    if (pos.level < current.settings.standard_level) return true;
     const clipmap = &current.clipmap;
     var ancestor = pos;
     while (ancestor.level < clipmap.highestLevel()) {
         ancestor = ancestor.parent();
-        if (!clipmap.get(ancestor).?.active) continue;
+        if (clipmap.get(ancestor).?.mesh != .active) continue;
         if (state.allCoveredChildren()) return true;
-        // Keep this mesh while the player is close enough that the loader
-        // could still be refining the area, so a stale low-res view does
-        // not flash before the higher-res chunks land.
+        // Keep this mesh while the loader can still refine the area near the player. A stale low-res view must not flash before the higher-res chunks land.
         const refine_region: ChunkClipmap.Region = .{ .center = clipmap.levelAt(pos.level).?.center, .outer = horizontal(current.settings.render_distance / @as(@Vector(2, u32), @splat(World.scale_factor))) };
         return !refine_region.contains(pos.position);
     }
@@ -537,17 +572,15 @@ fn unloadDetached(streamer: *ChunkStreamer, io: std.Io, gpa: std.mem.Allocator, 
         const pos = pos_ptr.*;
         if (current.clipmap.get(pos)) |state| {
             if (streamer.loads_in_flight.contains(pos)) {
-                // The load replaces the mesh. If the task skips the load, this flag removes the mesh.
-                state.edited = true;
+                // The load replaces the mesh. If the task skips the load, this state removes the mesh.
+                state.mesh = .edited;
             } else {
                 streamer.markActive(pos, state);
-                if (!current.keeps(pos)) try streamer.addLingering(gpa, pos, state);
+                if (current.keeps(pos)) try host.keepAgain(io, pos) else try streamer.lingering.put(gpa, pos, {});
             }
-        } else if (!streamer.detachedShownElsewhere(pos)) {
-            continue;
-        } else {
+        } else if (streamer.detachedShownElsewhere(pos)) {
             try host.removeMesh(io, pos);
-        }
+        } else continue;
         streamer.detached.removeByPtr(pos_ptr);
     }
 }
@@ -564,7 +597,7 @@ fn detachedShownElsewhere(streamer: *const ChunkStreamer, pos: World.ChunkPos) b
     while (ancestor.level < clipmap.highestLevel()) {
         ancestor = ancestor.parent();
         const state = clipmap.get(ancestor) orelse continue;
-        if (state.active) return true;
+        if (state.mesh == .active) return true;
     }
     return streamer.pastTopLevel(ancestor);
 }
@@ -587,6 +620,8 @@ const FakeHost = struct {
         _ = host.meshes.remove(pos);
     }
 
+    fn keepAgain(_: *FakeHost, _: std.Io, _: World.ChunkPos) !void {}
+
     fn finish(host: *FakeHost, streamer: *ChunkStreamer, request: Request, meshed: bool) void {
         if (meshed) host.meshes.put(std.testing.allocator, request.pos, {}) catch @panic("OOM");
         streamer.completions.push(std.testing.io, .{ .pos = request.pos, .kind = request.kind, .meshed = meshed });
@@ -601,6 +636,7 @@ const FakeHost = struct {
 fn fuzzSettings(smith: *std.testing.Smith) Settings {
     const lowest = smith.valueRangeAtMost(i32, -1, 1);
     return .{
+        .standard_level = 0,
         .lowest_level = lowest,
         .highest_level = lowest + smith.valueRangeAtMost(i32, 0, 3),
         .render_distance = .{ smith.valueRangeAtMost(u32, 1, 4), smith.valueRangeAtMost(u32, 1, 3) },
@@ -666,15 +702,16 @@ fn fuzzStreamer(_: void, smith: *std.testing.Smith) !void {
     } else @panic("streamer never settled");
 
     const current = &streamer.current.?;
-    var active: u64 = 0;
+    var active_count: u64 = 0;
     for (current.clipmap.levels, 0..) |*lvl, index| {
         const level_index = current.clipmap.levelIndex(index);
         for (lvl.cells, 0..) |state, slot| {
             const pos: World.ChunkPos = .{ .level = level_index, .position = current.clipmap.positionAt(lvl.center, slot) };
-            if (state.active != host.meshes.contains(pos)) @panic("active flag disagrees with the renderer");
-            if (current.keeps(pos) and !state.active) @panic("keep-set chunk not loaded");
-            if (state.active and !current.keeps(pos) and streamer.canUnload(pos, state)) @panic("unloadable chunk still lingering");
-            if (state.active) active += 1;
+            const active = state.mesh == .active;
+            if (active != host.meshes.contains(pos)) @panic("active state disagrees with the renderer");
+            if (current.keeps(pos) and !active) @panic("keep-set chunk not loaded");
+            if (active and !current.keeps(pos) and streamer.canUnload(pos, state)) @panic("unloadable chunk still lingering");
+            if (active) active_count += 1;
             // Recomputes coverage bottom-up and compares it with the stored bits.
             if (level_index >= 0 and level_index < current.clipmap.highestLevel()) {
                 const marked = current.clipmap.get(pos.parent()).?.covered_children & ChunkClipmap.childBit(pos) != 0;
@@ -682,7 +719,7 @@ fn fuzzStreamer(_: void, smith: *std.testing.Smith) !void {
             }
         }
     }
-    if (active != streamer.active_count) @panic("active count drifted");
+    if (active_count != streamer.active_count) @panic("active count drifted");
     var detached = streamer.detached.keyIterator();
     while (detached.next()) |pos| {
         if (current.clipmap.get(pos.*) != null) @panic("detached chunk inside its window");

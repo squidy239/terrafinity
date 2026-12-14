@@ -4,223 +4,165 @@ const tracy = @import("tracy");
 const vk = @import("vulkan");
 const DeviceProxy = vk.DeviceProxy;
 
-const ConcurrentHashMap = @import("../../../libs/ConcurrentHashMap.zig").ConcurrentHashMap;
-const Renderer = @import("../../../Renderer.zig");
 const VulkanContext = @import("../../../VulkanContext.zig").VulkanContext;
-const Chunk = @import("../../../world/Chunk.zig");
-const World = @import("../../../world/World.zig");
-const ChunkPos = World.ChunkPos;
-const Mesher = @import("../../Mesher.zig");
+const Renderer = @import("../../../Renderer.zig");
 const core = @import("../core.zig");
 const Frustum = @import("../Frustum.zig").Frustum;
 const gpu = @import("../gpu.zig");
+const GpuProfiler = @import("../tracy_gpu.zig").GpuProfiler;
 const DepthPyramid = @import("../occlusion/DepthPyramid.zig").DepthPyramid;
 const OitCompositor = @import("../OitCompositor.zig").OitCompositor;
 const ShadowRenderer = @import("../shadow/ShadowRenderer.zig").ShadowRenderer;
 const BlockMaterials = @import("BlockMaterials.zig").BlockMaterials;
+const MeshPublisher = @import("MeshPublisher.zig");
 const textures = @import("textures.zig");
+const VoxelObject = @import("../../VoxelObject.zig");
+const VoxelObjects = @import("VoxelObjects.zig");
 
-const vertex_shader_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("vert_spv")));
-const fragment_shader_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("frag_spv")));
-const transparent_frag_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("trans_frag_spv")));
-const cull_shader_spv: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, @embedFile("cull_spv")));
+const Vec3d = @Vector(3, f64);
+const Vec3f = @Vector(3, f32);
 
-const RenderBufferKey = union(enum) {
-    @"opaque": ChunkPos,
-    transparent: ChunkPos,
-};
-
-const batch_size = 64;
-const pending_queue_size = 512;
-/// Stack scratch for one chunk's meshing; larger meshes spill to the fallback allocator.
-const mesh_scratch_bytes = 64 * 1024;
-
-const SubmissionBatch = struct {
-    /// Command buffers of the entries that upload faces. Clears record none.
-    cmds: [batch_size]vk.CommandBuffer = undefined,
-    cmd_count: usize = 0,
-    entries: [batch_size]Entry = undefined,
-    count: usize = 0,
-    /// Max graphics value the batch's face regions depend on; the transfer submit
-    /// waits for this instead of the newest frame so fresh regions drain ungated.
-    max_safe_graphics: u64 = 0,
-    mutex: std.Io.Mutex = .init,
-
-    /// One mesh replacement. An entry without meshes clears the position and holds no pool.
-    const Entry = struct {
-        chunk_pos: ChunkPos,
-        pool: vk.CommandPool,
-        opaque_mesh: ?gpu.UploadResult,
-        transparent_mesh: ?gpu.UploadResult,
-    };
-};
-
-const PendingMeshUpload = struct {
-    chunk_pos: ChunkPos,
-    timeline_value: u64,
-    pool: vk.CommandPool,
-    opaque_mesh: ?gpu.MeshBuffer,
-    transparent_mesh: ?gpu.MeshBuffer,
-};
-
-const RetiredMeshEntry = struct {
-    gpu_index: u32,
-    mesh: gpu.MeshBuffer,
-    graphics_timeline_value: u64,
-    free_index: bool,
-};
-
-/// Scene-side effect of a completed upload, applied by publishPending inside the
-/// frame's GPU-idle window. Recording is cheap so the drain task can defer every
-/// candidate-buffer write until the cull cannot be reading it.
-const Publication = union(enum) {
-    /// Uploaded mesh to publish at the key.
-    retire: struct {
-        mesh: gpu.MeshBuffer,
-        key: RenderBufferKey,
-        chunk_pos: ChunkPos,
-    },
-    /// No mesh arrived for the key: drop whatever sits there.
-    remove: RenderBufferKey,
-    /// A retired mesh's candidate slot is safe to free now.
-    free_index: u32,
-};
-
-const PushConstants = extern struct {
-    projview: [16]f32,
-    sun_dir: [3]f32,
-    time: f32,
-    mesh_base: u32,
-};
-
-const push_constants_size = @offsetOf(PushConstants, "mesh_base") + @sizeOf(u32);
-
-comptime {
-    if (push_constants_size != 84) @compileError("PushConstants effective size mismatch with GLSL layout (expected 84)");
+/// Inline so the `@embedFile` pointer stays comptime-known for the alignment cast.
+inline fn embedSpirv(comptime name: []const u8) []const u32 {
+    return @alignCast(std.mem.bytesAsSlice(u32, @embedFile(name)));
 }
+
+const task_shader_spv = embedSpirv("chunk_task_spv");
+const mesh_shader_spv = embedSpirv("chunk_mesh_spv");
+const fragment_shader_spv = embedSpirv("frag_spv");
+const transparent_frag_spv = embedSpirv("trans_frag_spv");
+const instance_cull_spv = embedSpirv("instance_cull_spv");
+const list_finalize_spv = embedSpirv("list_finalize_spv");
+const voxelize_spv = embedSpirv("voxelize_spv");
+const composite_vert_spv = embedSpirv("comp_vert_spv");
+const composite_frag_spv = embedSpirv("comp_frag_spv");
+const grass_task_spv = embedSpirv("grass_task_spv");
+const grass_mesh_spv = embedSpirv("grass_mesh_spv");
+const grass_wind_spv = embedSpirv("grass_wind_spv");
+const clouds_comp_spv = embedSpirv("clouds_comp_spv");
+const clouds_task_spv = embedSpirv("clouds_task_spv");
+const clouds_mesh_spv = embedSpirv("clouds_mesh_spv");
+
+/// The voxel clouds' heightfield lattice in device memory (clouds.glsl), which clouds.comp rewrites every frame before
+/// any read. Like the grass wind grid, one buffer serves every frame slot. It grows to what the frame's clouds need
+/// (`ensureCloudCapacity`).
+const CloudBuffers = struct {
+    lattice: []u32,
+    /// Set once a growth failed for lack of memory, so the warning shows once.
+    warned_out_of_memory: bool = false,
+
+    /// The lattice points the buffer starts with, which the default clouds fit.
+    const initial_points = 1 << 16;
+
+    /// Grows the lattice to hold `params`, with half again as much to spare, once every submitted frame finished with
+    /// the old one. Call it on the frame thread before recording.
+    fn ensureCapacity(self: *CloudBuffers, memory: *gpu.GpuMemory, vk_ctx: *VulkanContext, params: gpu.CloudParams) !void {
+        const points: usize = params.lattice_points;
+        if (points <= self.lattice.len) return;
+        const alloc = memory.gpuOnly();
+        const lattice = try alloc.alloc(u32, points + points / 2);
+        errdefer alloc.free(lattice);
+        try vk_ctx.waitSubmittedFrames();
+        alloc.free(self.lattice);
+        self.lattice = lattice;
+    }
+};
+
 /// Row-major zm Mat4f flattened into column-major GLSL mat4: dst[row * 4 + col] = src[col * 4 + row].
 const projview_transpose_mask: [16]i32 = .{ 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
 
-const CullPushConstants = extern struct {
-    planes: [6][4]f32,
-    player_pos: [4]f32 align(16),
-    total_candidates: u32,
-    draw_capacity: u32,
-    /// See the mode constants below; decoded by cull.comp.
-    mode: u32,
-    /// Minimum chunk AABB size in world blocks to cast a shadow (0 = off).
-    min_chunk_size: f32,
-};
-
-comptime {
-    // Kept at or below 128 bytes, the Vulkan minimum guaranteed push-constant size;
-    // the occlusion camera lives in the Hi-Z params buffer instead.
-    if (@sizeOf(CullPushConstants) != 128) @compileError("CullPushConstants size mismatch with GLSL layout");
-}
-
-/// Early main pass: frustum + visible-last-frame, opaque only.
-const cull_mode_early: u32 = 0;
-/// Late main pass: frustum + Hi-Z occlusion, updates visibility bits.
-const cull_mode_late: u32 = 1;
-/// Shadow cull for cascade slot k dispatches with mode = cull_mode_shadow_base + k.
-const cull_mode_shadow_base: u32 = 2;
-
+/// Invocations per instance_cull.comp workgroup.
 const cull_workgroup_size: u32 = 64;
 
-const GraphicsState = struct {
-    opaque_pipeline_layout: vk.PipelineLayout = .null_handle,
-    transparent_pipeline_layout: vk.PipelineLayout = .null_handle,
-    pipeline: vk.Pipeline = .null_handle,
-    transparent_pipeline: vk.Pipeline = .null_handle,
+/// Every stage that reads the push constants.
+const push_stages: vk.ShaderStageFlags = .{ .compute = true, .task_ext = true, .mesh_ext = true, .fragment = true };
+/// Every shader stage that reads or writes the scene buffers.
+const scene_stages: vk.PipelineStageFlags2 = .{ .compute_shader = true, .task_shader_ext = true, .mesh_shader_ext = true };
+
+/// Set indices of the shared chunk pipeline layout.
+const texture_set: u32 = 0;
+/// The pushed frame set: opaque depth, shadow array, shadow params, occlusion pyramid, opaque color.
+const frame_set: u32 = 1;
+
+const Pipelines = struct {
+    /// One layout for every chunk pipeline, compute included, so bound state carries over.
+    layout: vk.PipelineLayout = .null_handle,
+    frame_set_layout: vk.DescriptorSetLayout = .null_handle,
+    instance_cull: vk.Pipeline = .null_handle,
+    list_finalize: vk.Pipeline = .null_handle,
+    voxelize: vk.Pipeline = .null_handle,
+    /// Fills the grass wind grid each frame.
+    grass_wind: vk.Pipeline = .null_handle,
+    /// Builds the voxel clouds' heightfield lattice each frame.
+    clouds_build: vk.Pipeline = .null_handle,
+    @"opaque": vk.Pipeline = .null_handle,
+    transparent: vk.Pipeline = .null_handle,
+    /// Draws the voxel clouds' volumes in the transparent pass.
+    clouds: vk.Pipeline = .null_handle,
+    /// Draws the grass list's voxel blades in the final opaque pass.
+    grass: vk.Pipeline = .null_handle,
+    /// Composes the opaque scene, the OIT targets, and the camera's medium into the swapchain image.
+    composite: vk.Pipeline = .null_handle,
+    /// The depth-only shadow pipeline, tagged with the ShadowRenderer.pipeline_version that built it.
+    shadow: ?struct {
+        pipeline: vk.Pipeline,
+        version: u32,
+    } = null,
 };
 
-const CullState = struct {
-    pipeline_layout: vk.PipelineLayout = .null_handle,
-    pipeline: vk.Pipeline = .null_handle,
-    descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-    descriptor_pool: vk.DescriptorPool = .null_handle,
-    descriptor_sets_per_frame: []vk.DescriptorSet = &.{},
-};
-
-/// Per-frame data the composer gathers before chunk passes are recorded.
+/// Per-frame data the composer gathers before it records the chunk passes.
 pub const PassContext = struct {
+    io: std.Io,
     cmd_buffer: vk.CommandBuffer,
     frame_idx: u32,
     extent: vk.Extent2D,
-    view_pos: @Vector(3, f64),
+    /// From `rebase`.
+    eye: gpu.Eye,
     projview: @Vector(16, f32),
-    frustum: Frustum,
-    total_candidates: u32,
-    elapsed_sec: f32,
-    sun_dir: @Vector(3, f32),
+    /// The unit sun direction, and its day factor in w: the push constants' `sun`.
+    sun: [4]f32,
+    /// The volumes only absorb (`RenderOptions.inside_transparent`).
     inside_transparent: bool,
     occlusion_culling: bool,
-    swapchain_old_layout: vk.ImageLayout,
-    swapchain_layout_ptr: ?*vk.ImageLayout,
+    debug_overlay: Renderer.DebugOverlay,
+    /// From `water.params`.
+    water: gpu.WaterParams,
+    /// A zero radius draws no grass.
+    grass: gpu.GrassParams,
+    /// From `clouds.params`; a zero level count draws no clouds.
+    clouds: gpu.CloudParams,
+    /// `SkyRenderer.paramsAddress` for this frame slot.
+    sky_params: u64,
     output_image: vk.Image,
     output_view: vk.ImageView,
-    color_image: vk.Image,
-    color_view: vk.ImageView,
-    depth_image: vk.Image,
-    depth_view: vk.ImageView,
-    depth_sampled_view: vk.ImageView,
-    depth_aspect_mask: vk.ImageAspectFlags,
-    frame_sequence: u64,
-    /// The face buffer every barrier and draw of this frame uses, snapshotted once so a
-    /// concurrent grow cannot split the frame across two buffers.
+    targets: *const core.SceneTargets,
+    /// The face buffer every barrier and draw uses, snapshotted once so a concurrent grow cannot split the frame.
     face: gpu.GpuRegionAllocator.Binding,
-    /// Shared shadow state; null until VulkanRenderer wires it in.
-    shadow: ?*ShadowRenderer,
-    msaa_color_view: ?vk.ImageView = null,
-    color_resolve_view: ?vk.ImageView = null,
-    msaa_depth_view: ?vk.ImageView = null,
-    depth_resolve_view: ?vk.ImageView = null,
-    depth_resolve_mode: vk.ResolveModeFlags = .{},
-    /// Whether the depth resolve is conservative for the Hi-Z MIN-reduce. A
-    /// non-conservative (average/sample-zero) resolve disables occlusion culling.
-    depth_resolve_conservative: bool = false,
-    msaa_sample_count: u32 = 1,
 };
 
-/// Renders the voxel chunk scene: opaque + weighted-blended transparent passes driven
-/// by the shared indirect scene, block materials, and block texture atlas.
+/// Renders the voxel chunk scene with task/mesh shaders: two-phase occlusion, opaque and transparent passes, shadow tiles.
 pub const ChunkRenderer = @This();
 
 vk_ctx: *VulkanContext,
-allocator: std.mem.Allocator,
 dev: DeviceProxy,
-memory: *gpu.GpuMemory,
-single_time: *core.SingleTime,
-uploader: *gpu.MeshUploader,
-scene: *gpu.IndirectScene,
+scene: *gpu.MeshletScene,
 oit: *OitCompositor,
-render_options: *const Renderer.RenderOptions,
-render_options_lock: *std.Io.RwLock,
 shadow: *ShadowRenderer,
 pyramid: *DepthPyramid,
 
+memory: *gpu.GpuMemory,
 texture_manager: textures.TextureManager,
 block_materials: BlockMaterials,
-graphics_state: GraphicsState = .{},
-cull: CullState = .{},
-last_cull_version: u32 = std.math.maxInt(u32),
-meshes: ConcurrentHashMap(RenderBufferKey, gpu.MeshBuffer, std.hash_map.AutoContext(RenderBufferKey), 32),
-pending_uploads_queue: std.Io.Queue(PendingMeshUpload) = undefined,
-pending_uploads_queue_buffer: [pending_queue_size]PendingMeshUpload = undefined,
-peeked_upload: ?PendingMeshUpload = null,
-submission_batch: SubmissionBatch = .{},
-/// Held from taking a batch until its entries are queued, so batches reach the pending
-/// queue in the order they left `submission_batch`.
-submit_order_mutex: std.Io.Mutex = .init,
-retire_mutex: std.Io.Mutex = .init,
-retired_meshes_mutex: std.Io.Mutex = .init,
-retired_meshes: std.ArrayList(RetiredMeshEntry) = undefined,
-pending_publications: std.ArrayList(Publication) = undefined,
-/// Frame-thread-only scratch that receives the stolen publication list each publish.
-publish_scratch: std.ArrayList(Publication) = undefined,
-drain_is_running: std.atomic.Value(bool) = .init(false),
-drain_future: ?std.Io.Future(@typeInfo(@TypeOf(drainOnce)).@"fn".return_type.?) = null,
+voxel_objects: VoxelObjects,
+/// The grass wind grid in device memory, which grass_wind.comp writes and grass.mesh reads later in the same frame. One
+/// buffer serves every frame slot: the frame reset's barriers order the previous frame's reads before the next write.
+grass_wind: []u32,
+cloud_buffers: CloudBuffers,
+pipelines: Pipelines = .{},
+/// Meshes, uploads, and publishes the chunk meshes this renderer draws.
+publisher: MeshPublisher,
 
+/// Loads the texture pack and block materials, then builds the shared layout and compute pipelines.
 pub fn init(
     self: *ChunkRenderer,
     io: std.Io,
@@ -229,1171 +171,955 @@ pub fn init(
     memory: *gpu.GpuMemory,
     single_time: *core.SingleTime,
     uploader: *gpu.MeshUploader,
-    scene: *gpu.IndirectScene,
+    scene: *gpu.MeshletScene,
     oit: *OitCompositor,
     shadow: *ShadowRenderer,
     pyramid: *DepthPyramid,
-    render_options: *const Renderer.RenderOptions,
-    render_options_lock: *std.Io.RwLock,
+    /// Borrowed only for the duration of the call, to load the pack's textures and materials.
+    selected_pack: []const u8,
 ) !void {
     self.* = .{
         .vk_ctx = vk_ctx,
-        .allocator = allocator,
         .dev = vk_ctx.dev,
-        .memory = memory,
-        .single_time = single_time,
-        .uploader = uploader,
         .scene = scene,
         .oit = oit,
         .shadow = shadow,
         .pyramid = pyramid,
-        .render_options = render_options,
-        .render_options_lock = render_options_lock,
-        .meshes = .init,
+        .memory = memory,
         .texture_manager = undefined,
         .block_materials = undefined,
+        .voxel_objects = undefined,
+        .grass_wind = undefined,
+        .cloud_buffers = undefined,
+        .publisher = undefined,
     };
-    self.retired_meshes = .empty;
-    self.pending_publications = .empty;
-    self.publish_scratch = .empty;
 
-    self.pending_uploads_queue = std.Io.Queue(PendingMeshUpload).init(&self.pending_uploads_queue_buffer);
-    self.peeked_upload = null;
+    self.publisher.init(allocator, vk_ctx, uploader, scene, shadow);
 
-    self.uploader.setFlush(self, &flushUploads);
-
-    self.render_options_lock.lockSharedUncancelable(io);
-    const gamma_correction = self.render_options.gamma_correction;
-    const selected_pack = self.render_options.selected_pack;
-    self.render_options_lock.unlockShared(io);
-
-    self.texture_manager = textures.TextureManager.init(.{
+    try self.texture_manager.load(io, allocator, .{
         .dev = vk_ctx.dev,
         .vk_ctx = vk_ctx,
         .memory = memory,
         .single_time = single_time,
-    }, gamma_correction);
-    try self.texture_manager.loadTextures(io, allocator, selected_pack);
+    }, selected_pack);
     errdefer self.texture_manager.deinit();
 
-    self.block_materials = .{ .dev = vk_ctx.dev, .vk_ctx = vk_ctx, .memory = memory };
-    try self.block_materials.load(io, allocator, selected_pack);
+    self.block_materials = .{ .dev = vk_ctx.dev, .memory = memory };
+    try self.block_materials.load(io, allocator, single_time, selected_pack);
     errdefer self.block_materials.deinit();
 
-    try self.createCullResources();
+    try self.voxel_objects.init(io, allocator, vk_ctx, memory, single_time, selected_pack);
+    errdefer self.voxel_objects.deinit();
+
+    self.grass_wind = try memory.gpuOnly().alloc(u32, gpu.grass_wind_max_cells * gpu.grass_wind_max_cells);
+    errdefer memory.gpuOnly().free(self.grass_wind);
+
+    self.cloud_buffers = .{ .lattice = try memory.gpuOnly().alloc(u32, CloudBuffers.initial_points) };
+    errdefer memory.gpuOnly().free(self.cloud_buffers.lattice);
+
+    try self.createLayoutAndComputePipelines();
 }
 
+/// Frees every pending, retired, and shown mesh, then the pipelines and loaded assets.
 pub fn deinit(self: *ChunkRenderer, io: std.Io) void {
-    // Stop the background drain before touching any state it shares with the queues.
-    if (self.drain_future) |*future| {
-        // Cancel waits for the drain and reports its final result; error.Canceled means it stopped.
-        _ = future.cancel(io) catch |err| {
-            if (err != error.Canceled) std.log.err("ChunkRenderer: background drain failed during deinit: {any}", .{err});
-        };
-        self.drain_future = null;
-    }
-    if (self.peeked_upload) |pending| self.destroyPendingUpload(io, pending);
-    while (true) {
-        var buf: PendingMeshUpload = undefined;
-        const got = self.pending_uploads_queue.getUncancelable(io, (&buf)[0..1], 0) catch unreachable;
-        if (got == 0) break;
-        self.destroyPendingUpload(io, buf);
-    }
-    for (self.retired_meshes.items) |entry| self.uploader.freeMesh(io, entry.mesh, 0);
-    self.retired_meshes.deinit(self.allocator);
-    self.freePublications(io, self.pending_publications.items);
-    self.pending_publications.deinit(self.allocator);
-    // publishPending keeps a failed unapplied tail here; free those meshes too.
-    self.freePublications(io, self.publish_scratch.items);
-    self.publish_scratch.deinit(self.allocator);
+    self.publisher.deinit(io);
 
-    var it = self.meshes.iterator();
-    defer it.deinit(io);
-    while (it.next(io) catch unreachable) |entry| self.uploader.freeMesh(io, entry.value_ptr.*, 0);
-    self.meshes.deinit(io, self.allocator);
+    self.destroyPipelines();
 
-    self.destroyGraphicsState();
-
-    core.destroyIfValid(self.dev, &self.cull.pipeline, &self.vk_ctx.vkalloc);
-    core.destroyIfValid(self.dev, &self.cull.pipeline_layout, &self.vk_ctx.vkalloc);
-    self.destroyCullDescriptorResources();
-    core.destroyIfValid(self.dev, &self.cull.descriptor_set_layout, &self.vk_ctx.vkalloc);
-
+    self.memory.gpuOnly().free(self.cloud_buffers.lattice);
+    self.memory.gpuOnly().free(self.grass_wind);
+    self.voxel_objects.deinit();
     self.block_materials.deinit();
     self.texture_manager.deinit();
 }
 
-fn destroyGraphicsState(self: *ChunkRenderer) void {
-    core.destroyIfValid(self.dev, &self.graphics_state.pipeline, &self.vk_ctx.vkalloc);
-    core.destroyIfValid(self.dev, &self.graphics_state.transparent_pipeline, &self.vk_ctx.vkalloc);
-    core.destroyIfValid(self.dev, &self.graphics_state.opaque_pipeline_layout, &self.vk_ctx.vkalloc);
-    core.destroyIfValid(self.dev, &self.graphics_state.transparent_pipeline_layout, &self.vk_ctx.vkalloc);
+fn destroyPipelines(self: *ChunkRenderer) void {
+    const vkalloc = &self.vk_ctx.vkalloc;
+    if (self.pipelines.shadow) |*shadow| core.destroyIfValid(self.dev, &shadow.pipeline, vkalloc);
+    self.pipelines.shadow = null;
+    for ([_]*vk.Pipeline{ &self.pipelines.@"opaque", &self.pipelines.transparent, &self.pipelines.grass, &self.pipelines.composite, &self.pipelines.instance_cull, &self.pipelines.list_finalize, &self.pipelines.voxelize, &self.pipelines.grass_wind, &self.pipelines.clouds_build, &self.pipelines.clouds }) |pipeline| core.destroyIfValid(self.dev, pipeline, vkalloc);
+    core.destroyIfValid(self.dev, &self.pipelines.layout, vkalloc);
+    core.destroyIfValid(self.dev, &self.pipelines.frame_set_layout, vkalloc);
 }
 
-fn freePublications(self: *ChunkRenderer, io: std.Io, publications: []const Publication) void {
-    for (publications) |publication| switch (publication) {
-        .retire => |r| self.uploader.freeMesh(io, r.mesh, 0),
-        .remove => {},
-        .free_index => {},
+/// Creates the shared pipeline layout and the compute pipelines. `createPipelines` adds
+/// the graphics pipelines once the render targets exist.
+fn createLayoutAndComputePipelines(self: *ChunkRenderer) !void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createLayoutAndComputePipelines" });
+    defer zone.end();
+    errdefer self.destroyPipelines();
+    const vkalloc = &self.vk_ctx.vkalloc;
+
+    var frame_bindings: [frame_set_bindings]vk.DescriptorSetLayoutBinding = undefined;
+    for (&frame_bindings, 0..) |*binding, index| binding.* = .{
+        .binding = @intCast(index),
+        .descriptor_type = if (index == 2) .uniform_buffer else .combined_image_sampler,
+        .descriptor_count = 1,
+        .stage_flags = if (index == 3) .{ .compute = true, .task_ext = true } else .{ .fragment = true },
+        .p_immutable_samplers = null,
     };
-}
-
-fn flushUploads(ctx: *anyopaque, io: std.Io) !void {
-    const self: *ChunkRenderer = @ptrCast(@alignCast(ctx));
-    try self.processPendingUploads(io);
-}
-
-pub fn addChunk(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, encoding: Chunk.Encoding, neighbor_faces: *const [6]Chunk.Encoding.Face) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "addChunk" });
-    defer zone.end();
-
-    var buffer: [mesh_scratch_bytes]u8 = undefined;
-    var bfa: std.heap.BufferFirstAllocator = .init(&buffer, self.allocator);
-    var opaque_faces: std.ArrayList(Mesher.Face) = .empty;
-    defer opaque_faces.deinit(bfa.allocator());
-    var transparent_faces: std.ArrayList(Mesher.Face) = .empty;
-    defer transparent_faces.deinit(bfa.allocator());
-    {
-        const zone_mesh = tracy.Zone.begin(.{ .src = @src(), .name = "mesh" });
-        defer zone_mesh.end();
-        try Mesher.mesh(bfa.allocator(), encoding, neighbor_faces, &opaque_faces, &transparent_faces);
-    }
-
-    try self.addMesh(io, chunk_pos, opaque_faces.items, transparent_faces.items);
-}
-
-pub fn removeChunk(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos) !void {
-    try self.addMesh(io, chunk_pos, &.{}, &.{});
-}
-
-/// Returns true when an opaque or transparent mesh currently exists at the position.
-pub fn hasMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos) bool {
-    return self.meshes.get(io, .{ .@"opaque" = chunk_pos }) != null or
-        self.meshes.get(io, .{ .transparent = chunk_pos }) != null;
-}
-
-pub fn addMesh(self: *ChunkRenderer, io: std.Io, chunk_pos: ChunkPos, opaque_mesh: []const Mesher.Face, transparent_mesh: []const Mesher.Face) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "addMesh" });
-    defer zone.end();
-
-    // Nothing to upload: skip command resource acquisition entirely. The clear still
-    // joins the batch, so it cannot overtake an earlier upload of this position that
-    // is waiting there.
-    if (opaque_mesh.len == 0 and transparent_mesh.len == 0) {
-        return self.appendToBatch(io, null, .{ .chunk_pos = chunk_pos, .pool = .null_handle, .opaque_mesh = null, .transparent_mesh = null });
-    }
-
-    // Acquire every bounded resource up front, all or nothing: past this point the
-    // upload never blocks on acquisition, so whatever it holds is on a bounded path
-    // to submission and the uploader's backpressure loops can always make progress.
-    const reservation = blk: {
-        const zone_reserve = tracy.Zone.begin(.{ .src = @src(), .name = "reserve_upload" });
-        defer zone_reserve.end();
-        break :blk try self.uploader.reserveUpload(io, .{
-            @intCast(opaque_mesh.len * @sizeOf(Mesher.Face)),
-            @intCast(transparent_mesh.len * @sizeOf(Mesher.Face)),
-        });
-    };
-    // Until the reservation is handed to the submission batch, this call owns the pool,
-    // both staging slices and both face regions. Leaking them on an error path strands
-    // an unbound staging entry, which wedges the FIFO ring permanently.
-    errdefer self.uploader.cancelReservation(io, reservation);
-
-    const pool = reservation.borrowed.pool;
-    const cmd = reservation.borrowed.cmd;
-
-    try self.dev.resetCommandPool(pool, .{});
-
-    try self.dev.beginCommandBuffer(cmd, &.{ .flags = .{ .one_time_submit = true }, .p_inheritance_info = null });
-
-    var opaque_res: ?gpu.UploadResult = null;
-    var transparent_res: ?gpu.UploadResult = null;
-    if (opaque_mesh.len > 0) opaque_res = self.recordMeshUpload(opaque_mesh, cmd, reservation.staging[0].?, reservation.regions[0].?);
-    if (transparent_mesh.len > 0) transparent_res = self.recordMeshUpload(transparent_mesh, cmd, reservation.staging[1].?, reservation.regions[1].?);
-
-    try self.dev.endCommandBuffer(cmd);
-
-    try self.appendToBatch(io, cmd, .{ .chunk_pos = chunk_pos, .pool = pool, .opaque_mesh = opaque_res, .transparent_mesh = transparent_res });
-}
-
-/// Adds `entry` and its command buffer, if it records one, to the submission batch.
-fn appendToBatch(self: *ChunkRenderer, io: std.Io, cmd: ?vk.CommandBuffer, entry: SubmissionBatch.Entry) !void {
-    const batch = &self.submission_batch;
-    while (true) {
-        const zone_batch = tracy.Zone.begin(.{ .src = @src(), .name = "addMesh_lock_batch" });
-        batch.mutex.lockUncancelable(io);
-        zone_batch.end();
-        if (batch.count < batch_size) break;
-        batch.mutex.unlock(io);
-        // The batch is full: flush it outside the lock. Submit and queue pushes can
-        // block on the GPU, which must not stall other addMesh calls.
-        try self.submitBatch(io);
-    }
-    defer batch.mutex.unlock(io);
-
-    if (cmd) |command_buffer| {
-        batch.cmds[batch.cmd_count] = command_buffer;
-        batch.cmd_count += 1;
-    }
-    batch.entries[batch.count] = entry;
-    batch.count += 1;
-    const uploads: [2]?gpu.UploadResult = .{ entry.opaque_mesh, entry.transparent_mesh };
-    for (uploads) |result| {
-        if (result) |upload| batch.max_safe_graphics = @max(batch.max_safe_graphics, upload.safe_graphics);
-    }
-}
-
-/// Fills the pre-reserved staging slice and records the copy into the pre-reserved
-/// face region. Performs no resource acquisition and cannot block.
-fn recordMeshUpload(self: *ChunkRenderer, faces: []const Mesher.Face, cmd: vk.CommandBuffer, staging_slice: []u8, face_alloc: gpu.GpuRegionAllocator.AllocResult) gpu.UploadResult {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordMeshUpload" });
-    defer zone.end();
-
-    const buffer_size: vk.DeviceSize = @intCast(faces.len * @sizeOf(Mesher.Face));
-
-    const indexer = std.enums.EnumIndexer(World.Block);
-    for (faces, std.mem.bytesAsSlice(Mesher.Face, staging_slice)[0..faces.len]) |face, *dest| {
-        dest.* = face;
-        dest.block_type = @intCast(indexer.indexOf(@fromBackingInt(@intCast(face.block_type))));
-    }
-
-    const staging_info = self.memory.backing_allocator.getBufferAndOffset(.cpu_to_gpu, staging_slice.ptr);
-
-    const face_byte_offset = face_alloc.offset;
-    const face_buf = face_alloc.buffer;
-    const face_buf_offset = face_alloc.buffer_offset;
-
-    // Hazard barrier on the transfer queue: prior transfer writes to this region (which may
-    // have been reused) must finish before the copy overwrites it. No ownership transfer:
-    // the buffer is concurrent-shared, so both family indices stay QUEUE_FAMILY_IGNORED.
-    core.pipelineBarrier(cmd, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(face_buf, face_buf_offset + face_byte_offset, buffer_size, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .all_transfer = true }, .{ .transfer_write = true }))[0..1]);
-
-    self.dev.cmdCopyBuffer2(cmd, &.{
-        .src_buffer = staging_info.buffer,
-        .dst_buffer = face_buf,
-        .region_count = 1,
-        .p_regions = (&vk.BufferCopy2{
-            .src_offset = staging_info.offset,
-            .dst_offset = face_buf_offset + face_byte_offset,
-            .size = buffer_size,
-        })[0..1],
-    });
-
-    // Release: make the copy's writes available to the graphics queue, which acquires
-    // them in cmdAcquireFaceBuffer after the transfer semaphore signals.
-    core.pipelineBarrier(cmd, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(face_buf, face_buf_offset + face_byte_offset, buffer_size, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .all_transfer = true }, .{}))[0..1]);
-
-    return .{
-        .mesh = .{
-            .face_offset = @intCast(face_byte_offset / @sizeOf(Mesher.Face)),
-            .face_byte_count = buffer_size,
-            .face_count = @intCast(faces.len),
-            .gpu_index = 0,
-        },
-        .staging_slice = staging_slice,
-        .safe_graphics = face_alloc.safe_graphics,
-    };
-}
-
-fn submitBatch(self: *ChunkRenderer, io: std.Io) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "submitBatch" });
-    defer zone.end();
-
-    // Another flush could otherwise queue a later batch first, and an older upload of a
-    // position would then replace its newer mesh or survive its clear.
-    self.submit_order_mutex.lockUncancelable(io);
-    defer self.submit_order_mutex.unlock(io);
-
-    // Swap the batch out under the lock; submit and queue pushes happen outside it
-    // because they can block on the GPU and must not hold up other addMesh calls.
-    const zone_lock = tracy.Zone.begin(.{ .src = @src(), .name = "submitBatch_lock" });
-    self.submission_batch.mutex.lockUncancelable(io);
-    if (self.submission_batch.count == 0) {
-        self.submission_batch.mutex.unlock(io);
-        zone_lock.end();
-        return;
-    }
-    var batch_copy: SubmissionBatch = self.submission_batch;
-    self.submission_batch.count = 0;
-    self.submission_batch.cmd_count = 0;
-    self.submission_batch.max_safe_graphics = 0;
-    self.submission_batch.mutex.unlock(io);
-    zone_lock.end();
-    const entries = batch_copy.entries[0..batch_copy.count];
-
-    // A batch of only clears submits nothing and gets the newest transfer value, so
-    // its clears retire after every upload submitted before them.
-    const next_val = self.uploader.submitToTransferQueue(io, batch_copy.cmds[0..batch_copy.cmd_count], batch_copy.max_safe_graphics) catch |err| {
-        // Nothing was submitted, so staging, regions, and pools can be released safely.
-        for (entries) |entry| {
-            if (entry.opaque_mesh) |upload| self.cancelUpload(io, upload);
-            if (entry.transparent_mesh) |upload| self.cancelUpload(io, upload);
-            if (entry.pool != .null_handle) self.uploader.returnPool(entry.pool);
-        }
-        return err;
-    };
-
-    // Bind every slice before pushing any item: a push that fails partway through
-    // the batch must not leave unbound staging entries behind, or retire stops at
-    // the first entry without a timeline value and the ring wedges permanently.
-    for (entries) |entry| {
-        if (entry.opaque_mesh) |upload| self.uploader.bindStaging(io, upload.staging_slice, next_val);
-        if (entry.transparent_mesh) |upload| self.uploader.bindStaging(io, upload.staging_slice, next_val);
-    }
-
-    for (entries) |entry| {
-        try self.pushPendingUpload(io, .{
-            .chunk_pos = entry.chunk_pos,
-            .timeline_value = next_val,
-            .pool = entry.pool,
-            .opaque_mesh = if (entry.opaque_mesh) |upload| upload.mesh else null,
-            .transparent_mesh = if (entry.transparent_mesh) |upload| upload.mesh else null,
-        });
-    }
-}
-
-fn pushPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUpload) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "pushPendingUpload" });
-    defer zone.end();
-
-    while (true) {
-        if (try self.pending_uploads_queue.put(io, &.{pending}, 0) == 1) return;
-        // The queue is full. A retire pass either frees a slot (something retired)
-        // or holds the front item out as the peek; in both cases the next put
-        // succeeds against the freed slot.
-        try self.retireCompletedUploads(io);
-        // Writers set this under retire_mutex; read a stable copy under the same lock.
-        self.retire_mutex.lockUncancelable(io);
-        const front = self.peeked_upload;
-        self.retire_mutex.unlock(io);
-        if (front) |front_upload| {
-            // The front item's batch is the oldest pending transfer, so waiting on
-            // its timeline value is satisfied by already-submitted work; the next
-            // retire pass then consumes it and frees its slot. The wait is bounded
-            // in normal operation; a timeout means the GPU is stalled and must be
-            // reported instead of hanging silently.
-            const result = try self.dev.waitSemaphores(&.{
-                .semaphore_count = 1,
-                .p_semaphores = (&self.vk_ctx.transfer_semaphore)[0..1],
-                .p_values = (&front_upload.timeline_value)[0..1],
-            }, gpu.transfer_wait_timeout_ns);
-            if (result != .success) std.log.warn("ChunkRenderer: pending upload queue stalled waiting for transfer value {d}; GPU may be stuck", .{front_upload.timeline_value});
-        }
-    }
-}
-
-/// Returns a failed pending upload to the tail of the queue so later retire passes
-/// retry it while the rest of the queue keeps draining. Cannot block: the item's
-/// pool is still held (it is returned only on a successful retire), so the queue
-/// can hold at most 511 other items and one slot is always free.
-fn requeuePendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUpload) void {
-    _ = self.pending_uploads_queue.putUncancelable(io, (&pending)[0..1], 1) catch unreachable;
-}
-
-fn destroyMeshBuffer(self: *ChunkRenderer, io: std.Io, mesh: gpu.MeshBuffer) void {
-    self.uploader.freeMesh(io, mesh, self.vk_ctx.frame_number.load(.acquire));
-}
-
-fn cancelUpload(self: *ChunkRenderer, io: std.Io, result: gpu.UploadResult) void {
-    self.uploader.cancelStaging(io, result.staging_slice);
-    self.uploader.freeMesh(io, result.mesh, self.vk_ctx.frame_number.load(.acquire));
-}
-
-fn destroyPendingUpload(self: *ChunkRenderer, io: std.Io, pending: PendingMeshUpload) void {
-    if (pending.opaque_mesh) |opaque_m| self.destroyMeshBuffer(io, opaque_m);
-    if (pending.transparent_mesh) |transparent| self.destroyMeshBuffer(io, transparent);
-    if (pending.pool != .null_handle) self.uploader.returnPool(pending.pool);
-}
-
-/// Reserves capacity for one retirement before a map mutation, so the matching
-/// enqueueRetiredMesh append cannot fail once the mutation is applied.
-fn reserveRetiredMesh(self: *ChunkRenderer, io: std.Io) !void {
-    self.retired_meshes_mutex.lockUncancelable(io);
-    defer self.retired_meshes_mutex.unlock(io);
-    try self.retired_meshes.ensureUnusedCapacity(self.allocator, 1);
-}
-
-/// Appends a retirement; the caller must have reserved via reserveRetiredMesh first.
-/// The frame thread is the only appender, so the reservation survives until here.
-fn enqueueRetiredMesh(self: *ChunkRenderer, io: std.Io, gpu_index: u32, mesh: gpu.MeshBuffer, free_index: bool) void {
-    const retire_frame = self.vk_ctx.frame_number.load(.acquire);
-    // The frame publishes while the drain task frees due entries, so the list needs
-    // its own lock: publishPending never holds retire_mutex across an apply.
-    self.retired_meshes_mutex.lockUncancelable(io);
-    defer self.retired_meshes_mutex.unlock(io);
-    self.retired_meshes.appendAssumeCapacity(.{
-        .gpu_index = gpu_index,
-        .mesh = mesh,
-        .graphics_timeline_value = retire_frame + VulkanContext.max_frames_in_flight,
-        .free_index = free_index,
-    });
-}
-
-/// Records one half of a completed upload for publishPending. Callers reserve before
-/// appending; on failure the whole item is requeued because its pool is still held.
-fn recordHalf(self: *ChunkRenderer, pending: PendingMeshUpload, key: RenderBufferKey, mesh: ?gpu.MeshBuffer) void {
-    if (mesh) |uploaded_mesh| {
-        self.pending_publications.appendAssumeCapacity(.{ .retire = .{
-            .mesh = uploaded_mesh,
-            .key = key,
-            .chunk_pos = pending.chunk_pos,
-        } });
-    } else {
-        self.pending_publications.appendAssumeCapacity(.{ .remove = key });
-    }
-}
-
-fn applyRemoveUpload(self: *ChunkRenderer, io: std.Io, key: RenderBufferKey) !void {
-    const existing = self.meshes.fetchRemove(io, key);
-    if (existing) |old_mesh| {
-        self.scene.markInactive(old_mesh.gpu_index);
-        self.enqueueRetiredMesh(io, old_mesh.gpu_index, old_mesh, true);
-    }
-}
-
-fn applyRetireUpload(self: *ChunkRenderer, io: std.Io, new_mesh_in: gpu.MeshBuffer, key: RenderBufferKey, chunk_pos: ChunkPos) !void {
-    var new_mesh = new_mesh_in;
-
-    const ratio = ChunkPos.levelToBlockRatioFloat(chunk_pos.level);
-    const scale = ChunkPos.toScale(chunk_pos.level);
-    var mesh_blockpos = @as(@Vector(3, f64), @floatFromInt(chunk_pos.position)) * @as(@Vector(3, f64), @splat(ratio));
-    // Centered cubes put faces at +-0.5*scale around integer centers, so a
-    // coarse face lands on integer grid lines while fine faces sit on
-    // half-integers. Bias the origin by (scale-1)/2 blocks so each coarse
-    // voxel exactly contains its children and all levels share one face grid.
-    mesh_blockpos += @as(@Vector(3, f64), @splat(0.5 * (@as(f64, scale) - 1.0)));
-    const abs_vec: [4]f32 = .{ @floatCast(mesh_blockpos[0]), @floatCast(mesh_blockpos[1]), @floatCast(mesh_blockpos[2]), 1.0 };
-    const is_transparent = key == .transparent;
-    const transform: gpu.CandidateTransform = .{
-        .absolute_position = abs_vec,
-        .scale = scale,
-    };
-
-    const existing = self.meshes.get(io, key);
-    if (existing) |old_mesh| {
-        // A previous attempt may have fully retired this upload before failing on the
-        // other half; re-processing it would free a region the live mesh still reads.
-        if (old_mesh.face_offset == new_mesh.face_offset and
-            old_mesh.face_count == new_mesh.face_count and
-            old_mesh.face_byte_count == new_mesh.face_byte_count)
-        {
-            return;
-        }
-        new_mesh.gpu_index = old_mesh.gpu_index;
-        self.scene.writeCandidate(old_mesh.gpu_index, new_mesh, is_transparent, transform);
-        const removed = try self.meshes.fetchPut(io, self.allocator, key, new_mesh);
-        if (removed) |old| self.enqueueRetiredMesh(io, old.gpu_index, old, false);
-    } else {
-        const gpu_idx = try self.scene.allocIndex();
-        new_mesh.gpu_index = gpu_idx;
-        self.scene.writeCandidate(gpu_idx, new_mesh, is_transparent, transform);
-
-        const removed = self.meshes.fetchPut(io, self.allocator, key, new_mesh) catch |err| {
-            // Roll back so a retry of this publish starts from a clean slate:
-            // without this the slot would keep drawing an unregistered mesh and the
-            // index would be permanently consumed.
-            self.scene.releaseCandidate(gpu_idx);
-            return err;
-        };
-        if (removed) |old| {
-            self.scene.markInactive(old.gpu_index);
-            self.enqueueRetiredMesh(io, old.gpu_index, old, true);
-        }
-    }
-}
-
-fn retireCompletedUploads(self: *ChunkRenderer, io: std.Io) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "retireCompletedUploads" });
-    defer zone.end();
-
-    self.retire_mutex.lockUncancelable(io);
-    defer self.retire_mutex.unlock(io);
-
-    const current_transfer_val = try self.dev.getSemaphoreCounterValue(self.vk_ctx.transfer_semaphore);
-    self.uploader.retireStaging(io, current_transfer_val);
-
-    while (true) {
-        const pending = if (self.peeked_upload) |pending_upload| pending_upload else blk: {
-            var pending_buffer: PendingMeshUpload = undefined;
-            const got = try self.pending_uploads_queue.get(io, (&pending_buffer)[0..1], 0);
-            if (got == 0) return;
-            break :blk pending_buffer;
-        };
-
-        if (current_transfer_val >= pending.timeline_value) {
-            // Two records per item; reserve first so the appends cannot fail, and a
-            // failed reserve requeues the untouched item for the next pass.
-            self.pending_publications.ensureUnusedCapacity(self.allocator, 2) catch |err| {
-                self.requeuePendingUpload(io, pending);
-                self.peeked_upload = null;
-                return err;
-            };
-            self.recordHalf(pending, .{ .@"opaque" = pending.chunk_pos }, pending.opaque_mesh);
-            self.recordHalf(pending, .{ .transparent = pending.chunk_pos }, pending.transparent_mesh);
-
-            if (pending.pool != .null_handle) self.uploader.returnPool(pending.pool);
-            self.peeked_upload = null;
-        } else {
-            self.peeked_upload = pending;
-            break;
-        }
-    }
-}
-
-/// Applies completed uploads in the frame's GPU-idle window; never waits on the drain.
-/// A failed apply is refunded and retried next frame instead of failing the frame.
-pub fn publishPending(self: *ChunkRenderer, io: std.Io) void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "publishPending" });
-    defer zone.end();
-
-    // Swap the whole list out rather than stealing a slice: the drain task appends to
-    // the same backing buffer, so a stolen slice would be clobbered mid-iteration.
-    self.retire_mutex.lockUncancelable(io);
-    std.mem.swap(std.ArrayList(Publication), &self.publish_scratch, &self.pending_publications);
-    self.retire_mutex.unlock(io);
-    var clear_scratch = true;
-    defer if (clear_scratch) self.publish_scratch.clearRetainingCapacity();
-
-    const pending = self.publish_scratch.items;
-    for (pending, 0..) |publication, i| {
-        self.applyPublication(io, publication) catch |err| {
-            std.log.err("ChunkRenderer: publication failed (error {s}); retrying next frame", .{@errorName(err)});
-            // Keep the unapplied tail in the scratch list. The next call swaps it
-            // back into pending_publications without needing another allocation.
-            const tail_len = pending.len - i;
-            @memmove(self.publish_scratch.items[0..tail_len], pending[i..]);
-            self.publish_scratch.items.len = tail_len;
-            clear_scratch = false;
-            return;
-        };
-    }
-}
-
-fn applyPublication(self: *ChunkRenderer, io: std.Io, publication: Publication) !void {
-    switch (publication) {
-        .retire => |r| {
-            // Reserve before any map mutation so the displaced mesh can always be retired.
-            try self.reserveRetiredMesh(io);
-            try self.applyRetireUpload(io, r.mesh, r.key, r.chunk_pos);
-        },
-        .remove => |key| {
-            try self.reserveRetiredMesh(io);
-            try self.applyRemoveUpload(io, key);
-        },
-        .free_index => |gpu_index| self.scene.releaseCandidate(gpu_index),
-    }
-}
-
-/// Submits the pending upload batch and retires completed transfers. Called by the
-/// drain task and by the uploader's flush backpressure; never runs on the frame path.
-fn processPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "processPendingUploads" });
-    defer zone.end();
-
-    try self.submitBatch(io);
-    try self.retireCompletedUploads(io);
-}
-
-pub fn flushPendingUploads(self: *ChunkRenderer, io: std.Io) !void {
-    try self.submitBatch(io);
-}
-
-/// One full drain pass: flush the submission batch, retire completed uploads and
-/// free retired GPU resources. Runs to completion on a background task without any
-/// frame time budget; scene-side writes go through publishPending's idle window.
-fn drainOnce(self: *ChunkRenderer, io: std.Io) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "drainOnce" });
-    defer zone.end();
-    defer self.drain_is_running.store(false, .seq_cst);
-
-    try self.processPendingUploads(io);
-    try self.processRetired(io);
-}
-
-/// Mirrors the loader's restartFuture: when the previous pass finished, reap it and
-/// dispatch the next one. The frame never waits on a pass that is still running.
-pub fn restartDrain(self: *ChunkRenderer, io: std.Io) !void {
-    if (self.drain_is_running.load(.seq_cst)) return;
-    if (self.drain_future) |*future| future.await(io) catch |err| {
-        // Drop the poisoned future so one transient drain error cannot wedge every later frame.
-        self.drain_future = null;
-        return err;
-    };
-
-    self.drain_is_running.store(true, .seq_cst);
-    self.drain_future = io.concurrent(drainOnce, .{ self, io }) catch io.async(drainOnce, .{ self, io });
-}
-
-/// Retires GPU resources once the graphics timeline passes their recorded frame.
-fn processRetired(self: *ChunkRenderer, io: std.Io) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "processRetired" });
-    defer zone.end();
-
-    self.retire_mutex.lockUncancelable(io);
-    defer self.retire_mutex.unlock(io);
-
-    const current_graphics_val = try self.dev.getSemaphoreCounterValue(self.vk_ctx.graphics_timeline_semaphore);
-
-    self.uploader.processRetiredFaceBuffers(io, current_graphics_val);
-
-    const items = &self.retired_meshes;
-    self.retired_meshes_mutex.lockUncancelable(io);
-    defer self.retired_meshes_mutex.unlock(io);
-    var i: usize = items.items.len;
-    while (i > 0) {
-        i -= 1;
-        const entry = items.items[i];
-        if (current_graphics_val >= entry.graphics_timeline_value) {
-            if (entry.free_index) {
-                // Freeing a candidate slot writes the candidate buffer, so it is routed
-                // through publishPending's idle window like every other scene write.
-                self.pending_publications.append(self.allocator, .{ .free_index = entry.gpu_index }) catch |err| {
-                    std.log.warn("ChunkRenderer: deferring candidate slot free (error {s}); retrying next pass", .{@errorName(err)});
-                    continue; // entry stays queued; retry on the next pass
-                };
-            }
-            self.uploader.freeMesh(io, entry.mesh, current_graphics_val);
-            _ = items.swapRemove(i);
-        }
-    }
-}
-
-fn createCullResources(self: *ChunkRenderer) !void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createCullResources" });
-    defer zone.end();
-    if (self.cull.descriptor_set_layout == .null_handle) {
-        var bindings: [5]vk.DescriptorSetLayoutBinding = undefined;
-        for (&bindings, 0..) |*b, i| b.* = .{ .binding = @intCast(i), .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute = true }, .p_immutable_samplers = null };
-        self.cull.descriptor_set_layout = try core.createDescriptorSetLayout(self.dev, &self.vk_ctx.vkalloc, .{}, &bindings);
-    }
-
-    const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = @intCast(VulkanContext.max_frames_in_flight * 5) };
-    try core.createFrameDescriptorPool(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.cull.descriptor_pool, self.cull.descriptor_set_layout, &self.cull.descriptor_sets_per_frame, (&pool_size)[0..1]);
-    errdefer self.destroyCullDescriptorResources();
-
-    const pc_range: vk.PushConstantRange = .{
-        .stage_flags = .{ .compute = true },
-        .offset = 0,
-        .size = @sizeOf(CullPushConstants),
-    };
-    const set_layouts: [2]vk.DescriptorSetLayout = .{ self.cull.descriptor_set_layout, self.pyramid.occlusion_set_layout };
-    self.cull.pipeline_layout = try self.dev.createPipelineLayout(&.{
+    self.pipelines.frame_set_layout = try core.createDescriptorSetLayout(self.dev, vkalloc, .{ .push_descriptor = true }, &frame_bindings);
+
+    const set_layouts: [2]vk.DescriptorSetLayout = .{ self.texture_manager.descriptor_set_layout, self.pipelines.frame_set_layout };
+    const pc_range: vk.PushConstantRange = .{ .stage_flags = push_stages, .offset = 0, .size = @sizeOf(gpu.PushConstants) };
+    self.pipelines.layout = try self.dev.createPipelineLayout(&.{
         .flags = .{},
         .set_layout_count = set_layouts.len,
         .p_set_layouts = &set_layouts,
         .push_constant_range_count = 1,
         .p_push_constant_ranges = (&pc_range)[0..1],
-    }, &self.vk_ctx.vkalloc);
-    errdefer {
-        self.dev.destroyPipelineLayout(self.cull.pipeline_layout, &self.vk_ctx.vkalloc);
-        self.cull.pipeline_layout = .null_handle;
+    }, vkalloc);
+
+    self.pipelines.instance_cull = try self.createComputePipeline(instance_cull_spv);
+    self.pipelines.list_finalize = try self.createComputePipeline(list_finalize_spv);
+    self.pipelines.voxelize = try self.createComputePipeline(voxelize_spv);
+    self.pipelines.grass_wind = try self.createComputePipeline(grass_wind_spv);
+    self.pipelines.clouds_build = try self.createComputePipeline(clouds_comp_spv);
+}
+
+/// Keeps the posed `objects` inside the camera-relative view `projview` and gives their bricks scene slots, then grows
+/// the voxel pools that frame slot `frame_idx`'s last submission overflowed and reserves their batches. Call it on the
+/// frame thread before recording, like `publishPending`, after the wait on that slot's fence.
+pub fn prepareVoxelObjects(self: *ChunkRenderer, objects: []const VoxelObject, projview: @Vector(16, f32), view_pos: Vec3d, frame_idx: u32) !void {
+    try self.voxel_objects.cull(self.scene, objects, Frustum.extractFrustumPlanes(projview), view_pos);
+    try self.voxel_objects.applyFeedback(self.scene, frame_idx);
+}
+
+/// Invocations per voxelize.comp workgroup.
+const voxelize_workgroup_size: u32 = 128;
+
+/// Voxelizes this frame's objects brick by brick into the dynamic face buffer and writes their instances. Runs after
+/// the instance upload, which would overwrite the instances, and before the first cull.
+fn recordVoxelize(self: *ChunkRenderer, ctx: *const PassContext, work: u32) void {
+    const brick_count = self.voxel_objects.brickCount();
+    if (brick_count == 0) return;
+    const work_groups = std.math.divCeil(u32, work, voxelize_workgroup_size) catch unreachable;
+    const cmd = ctx.cmd_buffer;
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "voxelize" });
+        defer gpu_zone.end();
+        self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.voxelize);
+        const passes: [5]struct { gpu.VoxelPass, u32 } = .{
+            .{ .bin_count, work_groups },
+            .{ .bin_scan, 1 },
+            .{ .bin_scatter, work_groups },
+            .{ .fill, brick_count },
+            .{ .emit, brick_count },
+        };
+        for (passes, 0..) |pass, index| {
+            if (index > 0) self.computeBarrier(cmd);
+            self.pushConstantsRaw(ctx, gpu.main_view, @backingInt(pass[0]));
+            if (pass[1] > 0) self.dev.cmdDispatch(cmd, pass[1], 1, 1);
+        }
     }
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, scene_stages, .{ .shader_read = true });
+    self.voxel_objects.recordDemandCopy(cmd, ctx.frame_idx);
+}
 
-    const comp_module = try core.createShaderModule(self.vk_ctx, cull_shader_spv);
-    defer self.dev.destroyShaderModule(comp_module, &self.vk_ctx.vkalloc);
+/// Invocations along each side of a grass_wind.comp workgroup.
+const grass_wind_workgroup_side: u32 = 8;
 
-    const cpci: vk.ComputePipelineCreateInfo = .{
+/// Fills the grass wind grid for this frame's grass draw. It runs after the frame reset, whose barriers order the
+/// previous frame's grass reads before this write.
+fn recordGrassWind(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const size = ctx.grass.wind_size;
+    if (size == 0 or ctx.grass.radius <= 0) return;
+    const cmd = ctx.cmd_buffer;
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "grass_wind" });
+        defer gpu_zone.end();
+        self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.grass_wind);
+        self.pushConstants(ctx, gpu.main_view, .early);
+        const groups = std.math.divCeil(u32, size, grass_wind_workgroup_side) catch unreachable;
+        self.dev.cmdDispatch(cmd, groups, groups, 1);
+    }
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .mesh_shader_ext = true }, .{ .shader_read = true });
+}
+
+/// Invocations in a clouds.comp workgroup.
+const clouds_workgroup_size: u32 = 64;
+
+/// A dispatch of `groups` workgroups spread over rows of `cloud_dispatch_row` (clouds.glsl `cloudWorkgroupIndex`),
+/// so a large one stays within the per-dimension limit. The shaders skip the last row's spare workgroups.
+fn cloudDispatch(groups: u32) [2]u32 {
+    return .{ @min(groups, gpu.cloud_dispatch_row), std.math.divCeil(u32, groups, gpu.cloud_dispatch_row) catch unreachable };
+}
+
+/// Grows the cloud buffers to this frame's `clouds`. Without the memory for them, it warns once and draws no clouds.
+/// Call it on the frame thread before recording.
+pub fn ensureCloudCapacity(self: *ChunkRenderer, clouds: *gpu.CloudParams) !void {
+    if (clouds.level_count == 0) return;
+    self.cloud_buffers.ensureCapacity(self.memory, self.vk_ctx, clouds.*) catch |err| switch (err) {
+        error.OutOfMemory => {
+            if (!self.cloud_buffers.warned_out_of_memory) std.log.warn("ChunkRenderer: no memory for {d} cloud lattice points; drawing no clouds. This warns once", .{clouds.lattice_points});
+            self.cloud_buffers.warned_out_of_memory = true;
+            clouds.* = .{};
+        },
+        else => |other| return other,
+    };
+}
+
+/// Builds the clouds' heightfield lattice for every later reader: the opaque pass's shadow, the cloud draw, and the
+/// transparent and composite passes' camera medium. Like the grass wind, it runs after the frame reset, whose barriers
+/// order the previous frame's reads before these writes.
+fn recordClouds(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const clouds = ctx.clouds;
+    if (clouds.level_count == 0) return;
+    const cmd = ctx.cmd_buffer;
+    const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "clouds" });
+    defer gpu_zone.end();
+    self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.clouds_build);
+    self.pushConstants(ctx, gpu.main_view, .early);
+    const groups = cloudDispatch(std.math.divCeil(u32, clouds.lattice_points, clouds_workgroup_size) catch unreachable);
+    self.dev.cmdDispatch(cmd, groups[0], groups[1], 1);
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .task_shader_ext = true, .mesh_shader_ext = true, .fragment_shader = true }, .{ .shader_read = true });
+}
+
+fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
+    const module = try core.createShaderModule(self.vk_ctx, spv);
+    defer self.dev.destroyShaderModule(module, &self.vk_ctx.vkalloc);
+    const info: vk.ComputePipelineCreateInfo = .{
         .flags = .{},
-        .stage = core.shaderStageCreateInfo(.{ .compute = true }, comp_module),
-        .layout = self.cull.pipeline_layout,
+        .stage = core.shaderStageCreateInfo(.{ .compute = true }, module),
+        .layout = self.pipelines.layout,
         .base_pipeline_handle = .null_handle,
         .base_pipeline_index = -1,
     };
-    const res = try self.dev.createComputePipelines(.null_handle, (&cpci)[0..1], &self.vk_ctx.vkalloc, (&self.cull.pipeline)[0..1]);
+    var pipeline: vk.Pipeline = undefined;
+    const res = try self.dev.createComputePipelines(.null_handle, (&info)[0..1], &self.vk_ctx.vkalloc, (&pipeline)[0..1]);
     if (res != .success) return error.PipelineCreationFailed;
-
-    self.last_cull_version = std.math.maxInt(u32);
-    self.updateCullDescriptorsIfNeeded();
+    return pipeline;
 }
 
-fn destroyCullDescriptorResources(self: *ChunkRenderer) void {
-    core.destroyFrameDescriptorResources(self.dev, self.allocator, &self.vk_ctx.vkalloc, &self.cull.descriptor_pool, &self.cull.descriptor_sets_per_frame);
+fn pushConstants(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: gpu.Phase) void {
+    self.pushConstantsRaw(ctx, view, @backingInt(phase));
 }
 
-fn updateCullDescriptorSet(self: *ChunkRenderer, frame_idx: u32) void {
-    const scene = self.scene;
-    const frame = &scene.frame_buffers[frame_idx];
-    const infos: [5]vk.DescriptorBufferInfo = .{
-        .{ .buffer = scene.persistent.buffer, .offset = scene.persistent.offset, .range = scene.persistent.slice.len * @sizeOf(gpu.MeshCandidate) },
-        .{ .buffer = frame.indirect_draw, .offset = frame.indirect_draw_offset, .range = scene.draw_capacity * gpu.slot_count * @sizeOf(vk.DrawIndirectCommand) },
-        .{ .buffer = frame.mesh_data, .offset = frame.mesh_data_offset, .range = scene.draw_capacity * gpu.slot_count * @sizeOf(gpu.MeshData) },
-        .{ .buffer = frame.count, .offset = frame.count_offset, .range = @sizeOf(gpu.CullCount) },
-        .{ .buffer = scene.visibility_buffer, .offset = scene.visibility_offset, .range = scene.visibility_slice.len * @sizeOf(u32) },
+/// Pushes the constants with a raw phase word, which voxelize.comp reads as its pass.
+fn pushConstantsRaw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: u32) void {
+    const constants: gpu.PushConstants = .{
+        .globals = self.scene.frameResources(ctx.frame_idx).globals.deviceAddress(self.memory, self.dev),
+        .view = view,
+        .phase = phase,
+        .sun = ctx.sun,
     };
-    var writes: [5]vk.WriteDescriptorSet = undefined;
-    for (&writes, &infos, 0..) |*write, *info, binding| write.* = core.bufferWriteDescriptorSet(self.cull.descriptor_sets_per_frame[frame_idx], @intCast(binding), .storage_buffer, info);
-    self.dev.updateDescriptorSets(&writes, null);
+    self.dev.cmdPushConstants(ctx.cmd_buffer, self.pipelines.layout, push_stages, 0, @sizeOf(gpu.PushConstants), &constants);
 }
 
-/// Re-binds the cull descriptor sets whenever the indirect scene reallocated its buffers.
-fn updateCullDescriptorsIfNeeded(self: *ChunkRenderer) void {
-    const version = self.scene.buffers_version;
-    if (version == self.last_cull_version) return;
-    for (0..VulkanContext.max_frames_in_flight) |frame_index| self.updateCullDescriptorSet(@intCast(frame_index));
-    self.last_cull_version = version;
+/// Bindings in the frame set: the opaque depth, the shadow array and params, the occlusion pyramid, the opaque
+/// color, and the OIT accumulate, reveal, and volume targets.
+const frame_set_bindings = 8;
+
+/// What a pass reads from the frame set beyond the shadows and the occlusion pyramid.
+const FrameSetReads = enum {
+    none,
+    /// The opaque depth and color, which the transparent pass reflects and integrates against.
+    opaque_scene,
+    /// The opaque scene and the OIT targets, which the composite combines.
+    composite,
+};
+
+/// Pushes the frame set: 1-2 the shadow array and params and 3 the occlusion pyramid always, 0 the opaque depth and 4
+/// the opaque color for `opaque_scene` and `composite`, and 5-7 the OIT targets for `composite`. Robustness2 nulls
+/// whatever a pass does not read.
+fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.PipelineBindPoint, pyramid: DepthPyramid.Mips, reads: FrameSetReads) void {
+    const null_info = self.shadow.nullImageInfo();
+    const sampler = self.texture_manager.sampler;
+    const scene = reads != .none;
+    const depth_info: vk.DescriptorImageInfo = if (scene) .{ .image_layout = .depth_stencil_read_only_optimal, .image_view = ctx.targets.depth_sampled_view, .sampler = sampler } else null_info;
+    const color_info: vk.DescriptorImageInfo = if (scene) .{ .image_layout = .shader_read_only_optimal, .image_view = ctx.targets.color.view, .sampler = sampler } else null_info;
+    const shadow_info = self.shadow.shadowImageInfo();
+    const params_info = self.shadow.paramsBufferInfo(ctx.frame_idx);
+    const pyramid_info = self.pyramid.imageInfo(pyramid);
+    var oit_infos: [3]vk.DescriptorImageInfo = @splat(null_info);
+    if (reads == .composite) {
+        const views: [3]vk.ImageView = .{ self.oit.accum.view, self.oit.reveal.view, self.oit.volume_weight.view };
+        for (&oit_infos, views) |*info, view| info.* = .{ .image_layout = .shader_read_only_optimal, .image_view = view, .sampler = sampler };
+    }
+    const writes: [frame_set_bindings]vk.WriteDescriptorSet = .{
+        core.imageWriteDescriptorSet(.null_handle, 0, &depth_info),
+        core.imageWriteDescriptorSet(.null_handle, 1, &shadow_info),
+        core.bufferWriteDescriptorSet(.null_handle, 2, .uniform_buffer, &params_info),
+        core.imageWriteDescriptorSet(.null_handle, 3, &pyramid_info),
+        core.imageWriteDescriptorSet(.null_handle, 4, &color_info),
+        core.imageWriteDescriptorSet(.null_handle, 5, &oit_infos[0]),
+        core.imageWriteDescriptorSet(.null_handle, 6, &oit_infos[1]),
+        core.imageWriteDescriptorSet(.null_handle, 7, &oit_infos[2]),
+    };
+    self.dev.cmdPushDescriptorSetKHR(ctx.cmd_buffer, bind_point, self.pipelines.layout, frame_set, &writes);
 }
 
-fn dispatchCulling(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, current_frame: u32, planes: [6]@Vector(4, f32), total_candidates: u32, view_pos: @Vector(3, f64), mode: u32, min_chunk_size: f32, reset_count: bool) void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "dispatchCulling" });
+/// Orders the next compute dispatch after the reads and writes of the previous one.
+fn computeBarrier(self: *ChunkRenderer, cmd: vk.CommandBuffer) void {
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true });
+}
+
+/// Orders the scene stages after the earlier draws' indirect reads and the scene stages' reads and writes.
+fn drawToCullBarrier(self: *ChunkRenderer, cmd: vk.CommandBuffer) void {
+    core.memoryBarrier(cmd, self.dev, scene_stages.merge(.{ .draw_indirect = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true }, scene_stages, .{ .shader_read = true, .shader_write = true });
+}
+
+/// A GPU zone (Tracy timestamps plus a debug label) on the frame's command buffer.
+fn gpuZone(self: *ChunkRenderer, ctx: *const PassContext, comptime location: tracy.SourceLocation.InitOptions) GpuProfiler.Zone {
+    return self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, location);
+}
+
+/// Culls every instance for one phase of `view_count` consecutive views into their batch
+/// lists, then turns the counts into dispatch sizes for the draws.
+fn recordCull(self: *ChunkRenderer, ctx: *const PassContext, first_view: u32, view_count: u32, phase: gpu.Phase, pyramid: DepthPyramid.Mips) void {
+    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordCull" });
     defer zone.end();
-    const scene = self.scene;
-    const frame = &scene.frame_buffers[current_frame];
-    if (reset_count) {
-        self.dev.cmdFillBuffer(cmd_buffer, frame.count, frame.count_offset, @sizeOf(gpu.CullCount), 0);
-        const min_off = frame.count_offset + @as(vk.DeviceSize, @offsetOf(gpu.CullCount, "aabb_min_ord"));
-        const max_off = frame.count_offset + @as(vk.DeviceSize, @offsetOf(gpu.CullCount, "aabb_max_ord"));
-        self.dev.cmdFillBuffer(cmd_buffer, frame.count, min_off, @sizeOf([3]u32), gpu.aabb_min_inf_ord);
-        self.dev.cmdFillBuffer(cmd_buffer, frame.count, max_off, @sizeOf([3]u32), gpu.aabb_max_inf_ord);
-        core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(frame.count, frame.count_offset, @sizeOf(gpu.CullCount), .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }))[0..1]);
+    const cmd = ctx.cmd_buffer;
+    const instance_count = self.scene.max_allocated_index;
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "instance_cull" });
+        defer gpu_zone.end();
+        self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.instance_cull);
+        self.pushFrameSet(ctx, .compute, pyramid, .none);
+        self.pushConstants(ctx, first_view, phase);
+        if (instance_count > 0) self.dev.cmdDispatch(cmd, std.math.divCeil(u32, instance_count, cull_workgroup_size) catch unreachable, view_count, 1);
     }
-
-    self.dev.cmdBindPipeline(cmd_buffer, .compute, self.cull.pipeline);
-    self.dev.cmdBindDescriptorSets(cmd_buffer, .compute, self.cull.pipeline_layout, 0, (&self.cull.descriptor_sets_per_frame[current_frame])[0..1], null);
-    self.pyramid.pushOcclusionSet(cmd_buffer, self.cull.pipeline_layout, 1, current_frame);
-
-    var push_consts: CullPushConstants = undefined;
-    for (&push_consts.planes, planes) |*dst, plane| dst.* = plane;
-    push_consts.player_pos = .{ @floatCast(view_pos[0]), @floatCast(view_pos[1]), @floatCast(view_pos[2]), 1.0 };
-    push_consts.total_candidates = total_candidates;
-    push_consts.draw_capacity = scene.draw_capacity;
-    push_consts.mode = mode;
-    push_consts.min_chunk_size = min_chunk_size;
-    frame.last_cull_player_pos = view_pos;
-
-    self.dev.cmdPushConstants(cmd_buffer, self.cull.pipeline_layout, .{ .compute = true }, 0, @sizeOf(@TypeOf(push_consts)), &push_consts);
-
-    const group_count = (total_candidates + (cull_workgroup_size - 1)) / cull_workgroup_size;
-    self.dev.cmdDispatch(cmd_buffer, group_count, 1, 1);
+    self.computeBarrier(cmd);
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "list_finalize" });
+        defer gpu_zone.end();
+        self.dev.cmdBindPipeline(cmd, .compute, self.pipelines.list_finalize);
+        self.dev.cmdDispatch(cmd, view_count, 1, 1);
+    }
+    core.memoryBarrier(cmd, self.dev, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .draw_indirect = true, .task_shader_ext = true, .mesh_shader_ext = true }, .{ .indirect_command_read = true, .shader_read = true });
 }
 
-/// Barriers over this frame's indirect-draw, mesh-data, and count buffers, the
-/// shared trio every cull/pass transition protects.
-fn frameBufferBarriers(self: *ChunkRenderer, current_frame: u32, src_stage: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst_stage: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) [3]vk.BufferMemoryBarrier2 {
-    const scene = self.scene;
-    const frame = &scene.frame_buffers[current_frame];
+/// Draws one list with the bound mesh pipeline. The frame set and pipeline must be bound.
+fn recordDraw(self: *ChunkRenderer, ctx: *const PassContext, view: u32, phase: gpu.Phase, list: u32) void {
+    self.pushConstants(ctx, view, phase);
+    self.dev.cmdDrawMeshTasksIndirectEXT(ctx.cmd_buffer, self.scene.batch_device.buffer, self.scene.batch_device.offset + @offsetOf(gpu.FrameCounters, "lists") + @as(vk.DeviceSize, list) * @sizeOf(gpu.ListState), 1, @sizeOf(gpu.ListState));
+}
+
+/// Resets this frame's lists and counters and clears a fresh visibility buffer. The frame
+/// slot's previous submission had no memory dependency on them.
+fn recordFrameReset(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const cmd = ctx.cmd_buffer;
+    // The history copy reads the last frame's culls' writes.
+    // Fragment stages read the views for `viewFragPos`, so they guard the globals copy too.
+    core.memoryBarrier(cmd, self.dev, scene_stages.merge(.{ .draw_indirect = true, .all_transfer = true, .fragment_shader = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true, .transfer_read = true }, .{ .all_transfer = true }, .{ .transfer_write = true, .transfer_read = true });
+    const shadow_tiles: u32 = @intCast(self.shadow.frameTiles().len);
+    const counters = self.scene.initialCounters(shadow_tiles);
+    self.dev.cmdUpdateBuffer(cmd, self.scene.batch_device.buffer, self.scene.batch_device.offset, @sizeOf(gpu.FrameCounters), &counters);
+    self.scene.recordGlobalsUpload(cmd, ctx.frame_idx, shadowViewIndex(shadow_tiles));
+    self.shadow.recordParamsUpload(cmd, ctx.frame_idx);
+    self.voxel_objects.recordUploadAndReset(cmd, ctx.frame_idx);
+    self.block_materials.recordUpdate(cmd);
+    const frame_number = self.vk_ctx.frame_number.load(.acquire);
+    self.scene.recordInstanceUpload(cmd, ctx.frame_idx);
+    // The full clear covers the history copy too. A fill and an overlapping copy would race.
+    const clear_frame = self.scene.instance_visibility_clear_frame;
+    if (clear_frame == null or clear_frame == frame_number) {
+        self.scene.instance_visibility_clear_frame = frame_number;
+        self.dev.cmdFillBuffer(cmd, self.scene.instance_visibility.buffer, self.scene.instance_visibility.offset, @as(vk.DeviceSize, self.scene.instance_visibility.items.len) * @sizeOf(u32), 0);
+    } else if (shadow_tiles > 0 and self.scene.max_allocated_index > 0) {
+        // Cascade bits change only in the shadow late culls at the frame tail, so this copy holds what the shadow early cull reads.
+        // The culls read only slots below `max_allocated_index` (the globals' `instance_count`), so the copy stops there.
+        const range = self.scene.shadowHistoryRange();
+        const copy: vk.BufferCopy = .{ .src_offset = self.scene.instance_visibility.offset, .dst_offset = range.offset, .size = @as(vk.DeviceSize, self.scene.max_allocated_index) * @sizeOf(u32) };
+        self.dev.cmdCopyBuffer(cmd, self.scene.instance_visibility.buffer, self.scene.instance_visibility.buffer, (&copy)[0..1]);
+    }
+    core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, scene_stages.merge(.{ .draw_indirect = true, .fragment_shader = true }), .{ .shader_read = true, .shader_write = true, .indirect_command_read = true });
+}
+
+/// Copies the counters into the host-visible readback for this frame slot's next use.
+fn recordStatsCopy(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const cmd = ctx.cmd_buffer;
+    const frame = self.scene.frameResources(ctx.frame_idx);
+    core.memoryBarrier(cmd, self.dev, scene_stages, .{ .shader_write = true }, .{ .all_transfer = true }, .{ .transfer_read = true });
+    self.dev.cmdCopyBuffer(cmd, self.scene.batch_device.buffer, frame.readback.buffer, (&vk.BufferCopy{ .src_offset = self.scene.batch_device.offset + @offsetOf(gpu.FrameCounters, "stats"), .dst_offset = frame.readback.offset, .size = @sizeOf(gpu.Stats) })[0..1]);
+    core.memoryBarrier(cmd, self.dev, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .host = true, .all_transfer = true }, .{ .host_read = true, .transfer_write = true });
+}
+
+/// Mesh-stage specialization: the workgroup size and whether the mesh needs only positions.
+const MeshSpecialization = extern struct {
+    workgroup_size: u32,
+    depth_only: vk.Bool32,
+};
+
+const mesh_specialization_entries: [2]vk.SpecializationMapEntry = .{
+    .{ .constant_id = 0, .offset = @offsetOf(MeshSpecialization, "workgroup_size"), .size = @sizeOf(u32) },
+    .{ .constant_id = 1, .offset = @offsetOf(MeshSpecialization, "depth_only"), .size = @sizeOf(vk.Bool32) },
+};
+
+/// The task and mesh modules for one specialization. The opaque and transparent pipelines share a pair.
+const MeshStages = struct {
+    task: vk.ShaderModule,
+    mesh: vk.ShaderModule,
+    specialization: MeshSpecialization,
+    info: vk.SpecializationInfo = undefined,
+
+    fn geometry(self: *MeshStages) core.Geometry {
+        self.info = .{ .map_entry_count = mesh_specialization_entries.len, .p_map_entries = &mesh_specialization_entries, .data_size = @sizeOf(MeshSpecialization), .p_data = &self.specialization };
+        return .{ .mesh = .{ .task_module = self.task, .mesh_module = self.mesh, .mesh_specialization = &self.info } };
+    }
+};
+
+fn createMeshStages(self: *ChunkRenderer, depth_only: bool) !MeshStages {
+    const task = try core.createShaderModule(self.vk_ctx, task_shader_spv);
+    errdefer self.dev.destroyShaderModule(task, &self.vk_ctx.vkalloc);
     return .{
-        core.makeBufferBarrier2(frame.indirect_draw, frame.indirect_draw_offset, scene.draw_capacity * gpu.slot_count * @sizeOf(vk.DrawIndirectCommand), src_stage, src_access, dst_stage, dst_access),
-        core.makeBufferBarrier2(frame.mesh_data, frame.mesh_data_offset, scene.draw_capacity * gpu.slot_count * @sizeOf(gpu.MeshData), src_stage, src_access, dst_stage, dst_access),
-        core.makeBufferBarrier2(frame.count, frame.count_offset, @sizeOf(gpu.CullCount), src_stage, src_access, dst_stage, dst_access),
+        .task = task,
+        .mesh = try core.createShaderModule(self.vk_ctx, mesh_shader_spv),
+        .specialization = .{ .workgroup_size = self.vk_ctx.mesh_workgroup_size, .depth_only = .fromBool(depth_only) },
     };
 }
 
-/// Makes the previous frames' draw-side and transfer accesses of the shared cull
-/// buffers visible again before this frame's cull dispatches rewrite them. Queue
-/// submissions order execution but provide no memory dependency by themselves, so
-/// without this the reset fill and cull writes race the prior stats copy (transfer
-/// read of the count buffer) and the opaque passes' vertex reads of mesh data.
-fn preCullFrameBarrier(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, current_frame: u32) void {
-    core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, &self.frameBufferBarriers(current_frame, .{ .draw_indirect = true, .vertex_shader = true, .all_transfer = true }, .{ .indirect_command_read = true, .shader_read = true, .transfer_read = true, .transfer_write = true }, .{ .compute_shader = true, .all_transfer = true }, .{ .shader_read = true, .shader_write = true, .transfer_read = true, .transfer_write = true }));
+fn destroyMeshStages(self: *ChunkRenderer, stages: MeshStages) void {
+    self.dev.destroyShaderModule(stages.task, &self.vk_ctx.vkalloc);
+    self.dev.destroyShaderModule(stages.mesh, &self.vk_ctx.vkalloc);
 }
 
-/// Zero-fills the visibility buffer when it is fresh, or makes last frame's late-cull
-/// visibility writes visible to this frame's cull dispatches. Scoped to the live
-/// candidate count, not the whole (possibly oversized) buffer.
-fn prepareVisibility(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, total_candidates: u32) void {
-    const scene = self.scene;
-    const size: vk.DeviceSize = @as(vk.DeviceSize, total_candidates) * @sizeOf(u32);
-    if (scene.visibility_needs_clear) {
-        scene.visibility_needs_clear = false;
-        self.dev.cmdFillBuffer(cmd_buffer, scene.visibility_buffer, scene.visibility_offset, size, 0);
-        core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(scene.visibility_buffer, scene.visibility_offset, size, .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }))[0..1]);
-        return;
-    }
-    core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(scene.visibility_buffer, scene.visibility_offset, size, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }))[0..1]);
-}
+const write_all_color: vk.ColorComponentFlags = .{ .r = true, .g = true, .b = true, .a = true };
 
-/// Makes the early cull's outputs visible to the draws that consume them (early opaque
-/// pass and the shadow raster at the frame tail).
-fn cullDrawBarrier(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, current_frame: u32) void {
-    core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, &self.frameBufferBarriers(current_frame, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .draw_indirect = true, .vertex_shader = true }, .{ .indirect_command_read = true, .shader_read = true }));
-}
-
-/// The late cull rewrites buffers the early passes just consumed and continues the
-/// early cull's atomic counters, so it must wait for those reads and see those writes.
-fn preLateCullBarrier(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, current_frame: u32) void {
-    const scene = self.scene;
-    const barriers: [4]vk.BufferMemoryBarrier2 = self.frameBufferBarriers(current_frame, .{ .draw_indirect = true, .vertex_shader = true, .compute_shader = true }, .{ .indirect_command_read = true, .shader_read = true, .shader_write = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true }) ++ [1]vk.BufferMemoryBarrier2{core.makeBufferBarrier2(scene.visibility_buffer, scene.visibility_offset, scene.visibility_slice.len * @sizeOf(u32), .{ .compute_shader = true }, .{ .shader_read = true }, .{ .compute_shader = true }, .{ .shader_read = true, .shader_write = true })};
-    core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, &barriers);
-}
-
-/// One barrier covering the late cull's outputs, then the count copy into the
-/// host-visible stats buffer.
-fn cullBarrierAndCopyStats(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, current_frame: u32) void {
-    const frame = &self.scene.frame_buffers[current_frame];
-    // Wider masks than strictly needed per buffer; extra dependencies are free here.
-    core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, &self.frameBufferBarriers(current_frame, .{ .compute_shader = true }, .{ .shader_write = true }, .{ .draw_indirect = true, .all_transfer = true }, .{ .indirect_command_read = true, .transfer_read = true }));
-
-    self.dev.cmdCopyBuffer(cmd_buffer, frame.count, frame.stats, (&vk.BufferCopy{ .src_offset = frame.count_offset, .dst_offset = frame.stats_offset, .size = @sizeOf(gpu.CullCount) })[0..1]);
-
-    // The copy's write must also be available to later submissions' transfer ops
-    // (the next stats copy into this ring slot), not just the host read.
-    core.pipelineBarrier(cmd_buffer, self.dev, vk.BufferMemoryBarrier2, (&core.makeBufferBarrier2(frame.stats, frame.stats_offset, @sizeOf(gpu.CullCount), .{ .all_transfer = true }, .{ .transfer_write = true }, .{ .host = true, .all_transfer = true }, .{ .host_read = true, .transfer_read = true, .transfer_write = true }))[0..1]);
-}
-
+/// Builds the opaque and transparent pipelines for the depth target, then the shadow pipeline.
 pub fn createPipelines(self: *ChunkRenderer, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createGraphicsPipelines" });
     defer zone.end();
+    core.destroyIfValid(self.dev, &self.pipelines.@"opaque", &self.vk_ctx.vkalloc);
+    core.destroyIfValid(self.dev, &self.pipelines.transparent, &self.vk_ctx.vkalloc);
 
-    if (self.graphics_state.opaque_pipeline_layout != .null_handle) self.destroyGraphicsState();
+    var stages = try self.createMeshStages(false);
+    defer self.destroyMeshStages(stages);
 
-    const vert_module = try core.createShaderModule(self.vk_ctx, vertex_shader_spv);
-    defer self.dev.destroyShaderModule(vert_module, &self.vk_ctx.vkalloc);
-
-    try self.createOpaquePipeline(vert_module, depth_format, samples);
-    try self.createTransparentPipeline(vert_module, depth_format);
-}
-
-fn createOpaquePipeline(self: *ChunkRenderer, vert_module: vk.ShaderModule, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
-    const set_layouts: [3]vk.DescriptorSetLayout = .{
-        self.texture_manager.descriptor_set_layout,
-        self.scene.mesh_data_descriptor_set_layout,
-        self.shadow.shadow_set_layout,
-    };
-    try self.buildChunkPipeline(vert_module, fragment_shader_spv, depth_format, &set_layouts, &.{self.vk_ctx.swapchain_format}, &.{core.opaque_blend_attachment}, &self.graphics_state.opaque_pipeline_layout, &self.graphics_state.pipeline, samples);
-}
-
-fn createTransparentPipeline(self: *ChunkRenderer, vert_module: vk.ShaderModule, depth_format: vk.Format) !void {
-    const set_layouts: [4]vk.DescriptorSetLayout = .{
-        self.texture_manager.descriptor_set_layout,
-        self.scene.mesh_data_descriptor_set_layout,
-        self.shadow.shadow_set_layout,
-        self.block_materials.descriptor_set_layout,
-    };
-    const blend_attachments: [3]vk.PipelineColorBlendAttachmentState = .{
-        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .zero, .dst_alpha_blend_factor = .one_minus_src_alpha, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true } },
-        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true } },
-        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = false, .b = false, .a = false } },
-    };
-    const formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16_sfloat };
-    try self.buildChunkPipeline(vert_module, transparent_frag_spv, depth_format, &set_layouts, &formats, &blend_attachments, &self.graphics_state.transparent_pipeline_layout, &self.graphics_state.transparent_pipeline, .{ .@"1" = true });
-}
-
-/// Builds a depth-tested chunk pipeline layout (shared push constant range) and pipeline
-/// from the given set layouts, color formats, and blend attachments.
-fn buildChunkPipeline(
-    self: *ChunkRenderer,
-    vert_module: vk.ShaderModule,
-    frag_spv: []const u32,
-    depth_format: vk.Format,
-    set_layouts: []const vk.DescriptorSetLayout,
-    formats: []const vk.Format,
-    blend: []const vk.PipelineColorBlendAttachmentState,
-    pipeline_layout: *vk.PipelineLayout,
-    pipeline: *vk.Pipeline,
-    samples: vk.SampleCountFlags,
-) !void {
-    const pc_range: vk.PushConstantRange = .{
-        .stage_flags = .{ .vertex = true, .fragment = true },
-        .offset = 0,
-        .size = push_constants_size,
-    };
-    pipeline_layout.* = try self.dev.createPipelineLayout(&.{
-        .flags = .{},
-        .set_layout_count = @intCast(set_layouts.len),
-        .p_set_layouts = set_layouts.ptr,
-        .push_constant_range_count = 1,
-        .p_push_constant_ranges = (&pc_range)[0..1],
-    }, &self.vk_ctx.vkalloc);
-
-    const frag_module = try core.createShaderModule(self.vk_ctx, frag_spv);
-    defer self.dev.destroyShaderModule(frag_module, &self.vk_ctx.vkalloc);
-
-    pipeline.* = try core.buildGraphicsPipeline(self.vk_ctx, .{
-        .vert_module = vert_module,
-        .frag_module = frag_module,
-        .color_formats = formats,
-        .blend_attachments = blend,
+    const opaque_frag = try core.createShaderModule(self.vk_ctx, fragment_shader_spv);
+    defer self.dev.destroyShaderModule(opaque_frag, &self.vk_ctx.vkalloc);
+    self.pipelines.@"opaque" = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = stages.geometry(),
+        .frag_module = opaque_frag,
+        .color_formats = &.{self.vk_ctx.swapchain_format},
+        .blend_attachments = &.{core.opaque_blend_attachment},
         .depth_format = depth_format,
         .depth_test = true,
-        .layout = pipeline_layout.*,
-        .vertex_input = gpu.MeshUploader.faceVertexInputState(),
-        .topology = .triangle_strip,
+        .layout = self.pipelines.layout,
+        .samples = samples,
+    });
+    try self.createGrassPipeline(opaque_frag, depth_format, samples);
+
+    const transparent_frag = try core.createShaderModule(self.vk_ctx, transparent_frag_spv);
+    defer self.dev.destroyShaderModule(transparent_frag, &self.vk_ctx.vkalloc);
+    const blend_attachments: [3]vk.PipelineColorBlendAttachmentState = .{
+        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .zero, .dst_alpha_blend_factor = .one_minus_src_alpha, .alpha_blend_op = .add, .color_write_mask = write_all_color },
+        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = write_all_color },
+        .{ .blend_enable = .true, .src_color_blend_factor = .one, .dst_color_blend_factor = .one, .color_blend_op = .add, .src_alpha_blend_factor = .one, .dst_alpha_blend_factor = .one, .alpha_blend_op = .add, .color_write_mask = .{ .r = true, .g = true, .b = false, .a = false } },
+    };
+    const formats: [3]vk.Format = .{ .r16g16b16a16_sfloat, .r16g16b16a16_sfloat, .r16g16_sfloat };
+    self.pipelines.transparent = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = stages.geometry(),
+        .frag_module = transparent_frag,
+        .color_formats = &formats,
+        .blend_attachments = &blend_attachments,
+        .depth_format = depth_format,
+        .depth_test = true,
+        .layout = self.pipelines.layout,
+    });
+    try self.createCloudPipeline(transparent_frag, &formats, &blend_attachments, depth_format);
+
+    // The composite shares the chunk layout, so it reads the globals, the frame set, and the shadows.
+    core.destroyIfValid(self.dev, &self.pipelines.composite, &self.vk_ctx.vkalloc);
+    const composite_vert = try core.createShaderModule(self.vk_ctx, composite_vert_spv);
+    defer self.dev.destroyShaderModule(composite_vert, &self.vk_ctx.vkalloc);
+    const composite_frag = try core.createShaderModule(self.vk_ctx, composite_frag_spv);
+    defer self.dev.destroyShaderModule(composite_frag, &self.vk_ctx.vkalloc);
+    self.pipelines.composite = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = .{ .vertex = composite_vert },
+        .frag_module = composite_frag,
+        .color_formats = &.{self.vk_ctx.swapchain_format},
+        .blend_attachments = &.{core.opaque_blend_attachment},
+        .layout = self.pipelines.layout,
+    });
+
+    // Build the depth-only shadow pipeline now that the shadow image exists. Otherwise the first frame to
+    // schedule a shadow tile pays the full pipeline compile, a visible hitch. A no-op once the version matches.
+    _ = self.ensureShadowPipeline();
+}
+
+/// Builds the grass pipeline, which shades its colored faces with the opaque fragment stage in the same pass.
+fn createGrassPipeline(self: *ChunkRenderer, opaque_frag: vk.ShaderModule, depth_format: vk.Format, samples: vk.SampleCountFlags) !void {
+    core.destroyIfValid(self.dev, &self.pipelines.grass, &self.vk_ctx.vkalloc);
+    const task = try core.createShaderModule(self.vk_ctx, grass_task_spv);
+    defer self.dev.destroyShaderModule(task, &self.vk_ctx.vkalloc);
+    const mesh = try core.createShaderModule(self.vk_ctx, grass_mesh_spv);
+    defer self.dev.destroyShaderModule(mesh, &self.vk_ctx.vkalloc);
+    // fragshader.frag's `grass_faces` (constant_id 0) skips the texture fetch.
+    const grass_faces: vk.Bool32 = .true;
+    const entry: vk.SpecializationMapEntry = .{ .constant_id = 0, .offset = 0, .size = @sizeOf(vk.Bool32) };
+    const specialization: vk.SpecializationInfo = .{ .map_entry_count = 1, .p_map_entries = (&entry)[0..1], .data_size = @sizeOf(vk.Bool32), .p_data = &grass_faces };
+    self.pipelines.grass = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = .{ .mesh = .{ .task_module = task, .mesh_module = mesh } },
+        .frag_module = opaque_frag,
+        .frag_specialization = &specialization,
+        .color_formats = &.{self.vk_ctx.swapchain_format},
+        .blend_attachments = &.{core.opaque_blend_attachment},
+        .depth_format = depth_format,
+        .depth_test = true,
+        .layout = self.pipelines.layout,
         .samples = samples,
     });
 }
 
+/// Builds the cloud pipeline: the cloud cubes' faces, shaded by the transparent fragment stage like any water face.
+fn createCloudPipeline(self: *ChunkRenderer, transparent_frag: vk.ShaderModule, formats: []const vk.Format, blend_attachments: []const vk.PipelineColorBlendAttachmentState, depth_format: vk.Format) !void {
+    core.destroyIfValid(self.dev, &self.pipelines.clouds, &self.vk_ctx.vkalloc);
+    const task = try core.createShaderModule(self.vk_ctx, clouds_task_spv);
+    defer self.dev.destroyShaderModule(task, &self.vk_ctx.vkalloc);
+    const mesh = try core.createShaderModule(self.vk_ctx, clouds_mesh_spv);
+    defer self.dev.destroyShaderModule(mesh, &self.vk_ctx.vkalloc);
+    self.pipelines.clouds = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = .{ .mesh = .{ .task_module = task, .mesh_module = mesh } },
+        .frag_module = transparent_frag,
+        .color_formats = formats,
+        .blend_attachments = blend_attachments,
+        .depth_format = depth_format,
+        .depth_test = true,
+        .layout = self.pipelines.layout,
+    });
+}
+
+/// Rebuilds the depth-only shadow pipeline when the shadow format or bias changed.
+/// Returns whether a pipeline exists.
+fn ensureShadowPipeline(self: *ChunkRenderer) bool {
+    const shadow = self.shadow;
+    if (self.pipelines.shadow) |built| if (built.version == shadow.pipeline_version) return true;
+    if (shadow.image == .null_handle) return false;
+    self.buildShadowPipeline() catch |err| {
+        std.log.err("ChunkRenderer: shadow pipeline creation failed: {any}", .{err});
+        return false;
+    };
+    return true;
+}
+
+fn buildShadowPipeline(self: *ChunkRenderer) !void {
+    var stages = try self.createMeshStages(true);
+    defer self.destroyMeshStages(stages);
+    const config = self.shadow.config_applied;
+    const pipeline = try core.buildGraphicsPipeline(self.vk_ctx, .{
+        .geometry = stages.geometry(),
+        .depth_format = self.shadow.format,
+        .depth_test = true,
+        .layout = self.pipelines.layout,
+        .depth_bias = .{
+            .constant = config.depth_bias_constant,
+            .slope = config.depth_bias_slope,
+            .clamp = if (self.vk_ctx.features.depth_bias_clamp == .true) config.depth_bias_clamp else 0.0,
+        },
+        .depth_clamp = self.vk_ctx.features.depth_clamp == .true,
+    });
+    if (self.pipelines.shadow) |*shadow| core.destroyIfValid(self.dev, &shadow.pipeline, &self.vk_ctx.vkalloc);
+    self.pipelines.shadow = .{ .pipeline = pipeline, .version = self.shadow.pipeline_version };
+}
+
+/// Records culls, opaque and transparent draws, OIT composition, shadow tiles, and the stats copy.
 pub fn recordPasses(self: *ChunkRenderer, ctx: *const PassContext) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordPasses" });
     defer zone.end();
-    self.updateCullDescriptorsIfNeeded();
-    self.uploader.cmdAcquireFaceBuffer(ctx.cmd_buffer, ctx.face);
+    self.publisher.uploader.cmdAcquireFaceBuffer(ctx.cmd_buffer, ctx.face);
 
-    const pc: PushConstants = .{
-        .projview = @bitCast(@shuffle(f32, ctx.projview, undefined, projview_transpose_mask)),
-        .sun_dir = ctx.sun_dir,
-        .time = ctx.elapsed_sec,
-        .mesh_base = 0,
-    };
-    // The Hi-Z test is only sound against a conservative depth resolve: an average or
-    // sample-zero MSAA resolve can sit nearer than the closest sample, which would cull
-    // visible silhouettes. Disable occlusion culling rather than test a bad pyramid.
-    const hiz_enabled = ctx.occlusion_culling and ctx.depth_resolve_conservative;
-    // The late cull projects with this frame's matrix and camera: the pyramid it
-    // tests against is built from this frame's early opaque depth below.
-    const occlusion_player_pos: [4]f32 = .{ @floatCast(ctx.view_pos[0]), @floatCast(ctx.view_pos[1]), @floatCast(ctx.view_pos[2]), 1.0 };
-    self.pyramid.writeParams(ctx.frame_idx, pc.projview, occlusion_player_pos, hiz_enabled);
-
-    if (ctx.total_candidates > 0) {
-        const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "cull" });
+    // Hi-Z needs a conservative depth resolve: an average or sample-zero MSAA resolve can
+    // sit nearer than the closest sample and cull visible silhouettes. Single-sample depth is exact.
+    const depth_conservative = if (ctx.targets.msaa) |msaa| msaa.depth_resolve_mode.min else true;
+    const hiz_enabled = ctx.occlusion_culling and depth_conservative;
+    self.writeFrameViews(ctx, hiz_enabled);
+    const voxel_work = self.voxel_objects.writeParams(ctx.frame_idx, ctx.eye.wholePosition());
+    // A HOST→shader barrier makes the host writes to `globals` and the `instances` mirror visible
+    // to the device, after every host write and before the instance upload and first cull.
+    core.memoryBarrier(ctx.cmd_buffer, self.dev, .{ .host = true }, .{ .host_write = true }, scene_stages.merge(.{ .all_transfer = true }), .{ .shader_read = true, .transfer_read = true });
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "frame_reset" });
         defer gpu_zone.end();
-        self.dispatchFrameCulling(ctx);
+        self.recordFrameReset(ctx);
+    }
+    self.recordVoxelize(ctx, voxel_work);
+    self.recordGrassWind(ctx);
+    self.recordClouds(ctx);
+
+    const main_lists = gpu.main_lists;
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "cull" });
+        defer gpu_zone.end();
+        self.recordCull(ctx, gpu.main_view, 1, .early, self.pyramid.main);
     }
     {
-        const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "opaque_early" });
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "opaque_early" });
         defer gpu_zone.end();
-        self.recordOpaquePass(ctx, pc, .early);
+        self.recordOpaquePass(ctx, .early, main_lists[0], !hiz_enabled);
     }
-    // Build the occlusion pyramid from the early pass's depth so the late cull judges
-    // skipped chunks with the current view: camera disocclusions draw this frame, in the
-    // late pass, instead of vanishing for a frame. Late-pass geometry is not in it; that
-    // only costs a wasted draw for chunks it newly revealed, never a hole. Skipped when
-    // no Hi-Z test consumes it: the barrier pair is layout-neutral and the late opaque
-    // pass already expects the depth in attachment layout.
+    // The late cull judges skipped chunks against the current view, so camera disocclusions draw
+    // this frame instead of vanishing. Without Hi-Z there is no pyramid to build and nothing to draw late.
+    self.recordLateOcclusion(ctx, main_lists[1], hiz_enabled);
+    // Depth is final now. Transparent tests against it and samples it in the shader.
+    self.depthToSampledBarrier(ctx, .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true }, .{ .depth_stencil_attachment_read = true, .shader_read = true });
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "transparent" });
+        defer gpu_zone.end();
+        self.recordTransparentPass(ctx, main_lists[2]);
+    }
+
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "oit_composition" });
+        defer gpu_zone.end();
+        self.recordComposition(ctx);
+    }
+
+    // Shadow tiles fill the frame tail, overlapping the next frame's culls. The next frame samples them.
+    if (self.shadow.frameTiles().len > 0 and self.ensureShadowPipeline()) {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow" });
+        defer gpu_zone.end();
+        self.recordShadowTiles(ctx);
+    }
+
+    {
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "stats_copy" });
+        defer gpu_zone.end();
+        self.recordStatsCopy(ctx);
+    }
+    self.publisher.uploader.cmdReleaseFaceBuffer(ctx.cmd_buffer, ctx.face);
+}
+
+/// Culls the main view again after the early pass. With Hi-Z it also builds the pyramid and draws the skipped chunks.
+fn recordLateOcclusion(self: *ChunkRenderer, ctx: *const PassContext, list: u32, hiz_enabled: bool) void {
     if (hiz_enabled) {
         self.depthToSampledBarrier(ctx, .{ .compute_shader = true }, .{ .shader_read = true });
         {
-            const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "hiz_build" });
+            const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "hiz_build" });
             defer gpu_zone.end();
-            self.pyramid.recordBuild(ctx.cmd_buffer, ctx.depth_sampled_view);
+            self.pyramid.recordBuild(ctx.cmd_buffer, self.pyramid.main, .{
+                .view = ctx.targets.depth_sampled_view,
+                .layout = .depth_stencil_read_only_optimal,
+            });
         }
         self.depthToAttachmentBarrier(ctx, .{ .compute_shader = true }, .{ .shader_read = true });
     }
     {
-        const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "hiz_late_cull" });
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "hiz_late_cull" });
         defer gpu_zone.end();
-        self.recordLateCull(ctx);
+        // Orders the early pass's visibility reads before the late tasks write them.
+        core.memoryBarrier(ctx.cmd_buffer, self.dev, scene_stages, .{ .shader_read = true, .shader_write = true }, scene_stages, .{ .shader_read = true, .shader_write = true });
+        self.recordCull(ctx, gpu.main_view, 1, .late, self.pyramid.main);
     }
+    if (!hiz_enabled) return;
+    const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "opaque_late" });
+    defer gpu_zone.end();
+    // The late pass loads the early pass's attachments, which the depth barriers above do not cover.
+    core.memoryBarrier(ctx.cmd_buffer, self.dev, depth_write_stages, .{ .color_attachment_write = true, .depth_stencil_attachment_write = true }, depth_write_stages, .{ .color_attachment_read = true, .color_attachment_write = true, .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true });
+    self.recordOpaquePass(ctx, .late, list, true);
+}
+
+/// Writes this frame's globals, the main view, and one view per scheduled shadow tile.
+fn writeFrameViews(self: *ChunkRenderer, ctx: *const PassContext, hiz_enabled: bool) void {
+    var grass = ctx.grass;
+    grass.wind = self.memory.deviceAddress(self.dev, .gpu_only, self.grass_wind.ptr);
+    var clouds = ctx.clouds;
+    clouds.lattice = self.memory.deviceAddress(self.dev, .gpu_only, self.cloud_buffers.lattice.ptr);
+    self.scene.writeGlobals(ctx.frame_idx, .{
+        .instances = undefined,
+        .instance_visibility = undefined,
+        .shadow_history = undefined,
+        .batches = undefined,
+        .lists = undefined,
+        .stats = undefined,
+        .instance_count = undefined,
+        .faces = gpu.bufferAddress(self.dev, ctx.face.buffer) + ctx.face.offset,
+        .dynamic_faces = self.voxel_objects.facesAddress(),
+        .voxel_frame = self.voxel_objects.frameAddress(ctx.frame_idx),
+        .debug_flags = .{ .meshlet_colors = ctx.debug_overlay.meshlet_colors, .no_volume_scatter = ctx.inside_transparent },
+        .materials = self.block_materials.deviceAddress(),
+        .sky = ctx.sky_params,
+        .water = ctx.water,
+        .grass = grass,
+        .clouds = clouds,
+    });
+    const eye_block: [3]f32 = ctx.eye.block;
+    const eye_fraction: [3]f32 = ctx.eye.fraction;
+    var planes: [6][4]f32 = undefined;
+    for (&planes, Frustum.extractFrustumPlanes(ctx.projview).planes) |*dst, plane| dst.* = plane;
+    const projview: [16]f32 = @bitCast(@shuffle(f32, ctx.projview, undefined, projview_transpose_mask));
+    var rays = pixelRays(projview, ctx.extent);
+    for (&rays, eye_fraction) |*ray, fraction| ray[3] = textureShift(fraction);
+    self.scene.writeView(ctx.frame_idx, gpu.main_view, .{
+        .projview = projview,
+        .ray_x = rays[0],
+        .ray_y = rays[1],
+        .ray_origin = rays[2],
+        .planes = planes,
+        .eye = .{ eye_block[0], eye_block[1], eye_block[2], 0 },
+        .eye_fraction = eye_fraction,
+        .pyramid_size = self.pyramid.main.size(),
+        .mip_count = self.pyramid.main.mipCount(),
+        .flags = .{ .occlusion = hiz_enabled, .shadow = false },
+        .direction_mask = gpu.View.all_directions,
+        .visibility_bit = 0,
+        .lists = gpu.main_lists,
+    });
+    for (self.shadow.frameTiles(), 0..) |tile, slot| self.scene.writeView(ctx.frame_idx, shadowViewIndex(@intCast(slot)), tile.view);
+}
+
+/// One axis of `fract(eye + 0.5)`, in f64 from `Eye.fraction`: the eye's anchor and whole blocks are
+/// whole numbers. A face's uv is its camera-relative position plus this shift (`faceUv`), because
+/// every face's min corner is a whole block coordinate and the textures repeat per block.
+fn textureShift(eye_fraction: f32) f32 {
+    const shifted = @as(f64, eye_fraction) + 0.5;
+    return @floatCast(shifted - @floor(shifted));
+}
+
+fn matrixRow(m: *const [16]f32, r: usize) Vec3d {
+    return .{ m[r], m[4 + r], m[8 + r] };
+}
+
+fn crossProduct(a: Vec3d, b: Vec3d) Vec3d {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
+/// The `View.ray_*` vectors for a camera-relative GLSL column-major `projview` with the eye at the
+/// origin, so clip x, y and w are linear in position. The ray with clip w = 1 through NDC (x, y)
+/// solves rows (x, y, w) · d = (x, y, 1). NDC is affine in the pixel coordinate.
+fn pixelRays(projview: [16]f32, extent: vk.Extent2D) [3][4]f32 {
+    const x_row = matrixRow(&projview, 0);
+    const y_row = matrixRow(&projview, 1);
+    const w_row = matrixRow(&projview, 3);
+    const inv_det = 1.0 / @reduce(.Add, x_row * crossProduct(y_row, w_row));
+    // Columns of the inverse of the matrix with rows x, y, w.
+    const per_ndc_x = crossProduct(y_row, w_row) * @as(Vec3d, @splat(inv_det));
+    const per_ndc_y = crossProduct(w_row, x_row) * @as(Vec3d, @splat(inv_det));
+    const at_ndc_center = crossProduct(x_row, y_row) * @as(Vec3d, @splat(inv_det));
+    // NDC = pixel * 2 / size - 1 on both axes.
+    const ray_x = per_ndc_x * @as(Vec3d, @splat(2.0 / @as(f64, @floatFromInt(extent.width))));
+    const ray_y = per_ndc_y * @as(Vec3d, @splat(2.0 / @as(f64, @floatFromInt(extent.height))));
+    const ray_origin = at_ndc_center - per_ndc_x - per_ndc_y;
+    var rays: [3][4]f32 = undefined;
+    for (&rays, [3]Vec3d{ ray_x, ray_y, ray_origin }) |*dst, src| dst.* = .{ @floatCast(src[0]), @floatCast(src[1]), @floatCast(src[2]), 0 };
+    return rays;
+}
+
+fn shadowViewIndex(tile_slot: u32) u32 {
+    return gpu.main_view + 1 + tile_slot;
+}
+
+/// Draws every scheduled shadow tile: one early cull of last frame's casters for all tiles,
+/// then per tile its early pass and, with occlusion on, a pyramid of that depth and a late
+/// pass of what it did not hide.
+fn recordShadowTiles(self: *ChunkRenderer, ctx: *const PassContext) void {
+    const cmd = ctx.cmd_buffer;
+    const shadow = self.shadow;
+    const tile_count: u32 = @intCast(shadow.frameTiles().len);
+    shadow.recordTilesBegin(ctx.io, cmd, ctx.frame_idx);
+    // The main view's passes write the instance and meshlet history the shadow culls and tasks read.
+    self.drawToCullBarrier(cmd);
+    // The first tile's measured cost includes the shared early cull, so the budget still sees it.
+    shadow.recordTileStart(cmd, ctx.frame_idx, 0);
+    // Each tile's early list has its own slice of the early region, so one dispatch culls them all.
     {
-        const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "opaque_late" });
+        const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow_early_cull" });
         defer gpu_zone.end();
-        self.recordOpaquePass(ctx, pc, .late);
+        self.recordCull(ctx, shadowViewIndex(0), tile_count, .early, shadow.tile_pyramid);
     }
-    // Depth is final now; transparent tests against it and samples it in the shader.
-    self.depthToSampledBarrier(ctx, .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true }, .{ .depth_stencil_attachment_read = true, .shader_read = true });
-    {
-        const gpu_zone = self.vk_ctx.gpu_profiler.beginZone(ctx.cmd_buffer, ctx.frame_idx, .{ .src = @src(), .name = "transparent" });
-        defer gpu_zone.end();
-        self.recordTransparentPass(ctx, pc);
-    }
-
-    self.oit.recordCompositionPass(.{
-        .cmd_buffer = ctx.cmd_buffer,
-        .extent = ctx.extent,
-        .output_image = ctx.output_image,
-        .output_view = ctx.output_view,
-        .frame_idx = ctx.frame_idx,
-        .scatter_enabled = @intFromBool(!ctx.inside_transparent),
-        .scatter_light = OitCompositor.volumeScatterLight(ctx.sun_dir),
-        .swapchain_old_layout = ctx.swapchain_old_layout,
-        .swapchain_layout_ptr = ctx.swapchain_layout_ptr,
-    }, ctx.color_image);
-
-    // The shadow raster fills the tail of the frame where the GPU is draining and
-    // overlaps with the next frame's cull/vertex work; its output is sampled next frame.
-    // Gated on candidates: with none, no cull ran, so the count buffer was never zeroed.
-    if (shadowActive(ctx)) |shadow| shadow.recordShadowPass(ctx.cmd_buffer, ctx.frame_idx, ctx.face);
-
-    self.uploader.cmdReleaseFaceBuffer(ctx.cmd_buffer, ctx.face);
-}
-
-/// True when the shadow cull+raster should run this frame: a cascade is active and
-/// there are candidates (the cull dispatch, which zeroes the count buffer, ran).
-fn shadowActive(ctx: *const PassContext) ?*ShadowRenderer {
-    if (ctx.total_candidates == 0) return null;
-    const shadow = ctx.shadow orelse return null;
-    if (shadow.frameCascadeCount() == 0) return null;
-    return shadow;
-}
-
-/// Pushes the shared set-2 push-descriptor set for the given pipeline: binding 0 is the
-/// opaque depth sampler (NULL for the opaque pipeline, which never samples it), binding
-/// 1 the shadow array + comparison sampler (NULL when shadows are disabled), binding 2
-/// the per-frame ShadowParams buffer (always valid; cascade_count == 0 early-outs).
-fn pushShadowSet2(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, pipeline_layout: vk.PipelineLayout, frame_idx: u32, opaque_depth_info: ?*const vk.DescriptorImageInfo) void {
-    const depth_info = if (opaque_depth_info) |info| info.* else self.shadow.nullImageInfo();
-    const shadow_info = self.shadow.shadowImageInfo();
-    const params_info = self.shadow.paramsBufferInfo(frame_idx);
-    var writes: [3]vk.WriteDescriptorSet = undefined;
-    writes[0] = core.imageWriteDescriptorSet(.null_handle, 0, &depth_info);
-    writes[1] = core.imageWriteDescriptorSet(.null_handle, 1, &shadow_info);
-    writes[2] = core.bufferWriteDescriptorSet(.null_handle, 2, .storage_buffer, &params_info);
-    self.dev.cmdPushDescriptorSetKHR(cmd_buffer, .graphics, pipeline_layout, 2, &writes);
-}
-
-/// Culls the early main pass and every active shadow cascade into this frame's CullCount.
-/// The reset-less cascade and late culls are safe only because the early cull just zeroed
-/// the whole CullCount, and the shadow raster never draws a count that was not reset.
-fn dispatchFrameCulling(self: *ChunkRenderer, ctx: *const PassContext) void {
-    self.preCullFrameBarrier(ctx.cmd_buffer, ctx.frame_idx);
-    self.prepareVisibility(ctx.cmd_buffer, ctx.total_candidates);
-    self.dispatchCulling(ctx.cmd_buffer, ctx.frame_idx, ctx.frustum.planes, ctx.total_candidates, ctx.view_pos, cull_mode_early, 0.0, true);
-    if (shadowActive(ctx)) |shadow| {
-        for (0..shadow.frameCascadeCount()) |slot| {
-            self.dispatchCulling(ctx.cmd_buffer, ctx.frame_idx, shadow.frameCascadePlanes(@intCast(slot)), ctx.total_candidates, ctx.view_pos, cull_mode_shadow_base + @as(u32, @intCast(slot)), shadow.frameMinChunkSize(), false);
+    for (0..tile_count) |slot| {
+        const tile_slot: u32 = @intCast(slot);
+        const tile_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow_tile" });
+        defer tile_zone.end();
+        const lists = gpu.shadowLists(tile_slot);
+        if (tile_slot > 0) {
+            // The previous tile's late tasks write the meshlet history this tile's early tasks read.
+            if (ctx.occlusion_culling) core.memoryBarrier(cmd, self.dev, .{ .task_shader_ext = true }, .{ .shader_write = true }, .{ .task_shader_ext = true }, .{ .shader_read = true, .shader_write = true });
+            shadow.recordTileStart(cmd, ctx.frame_idx, tile_slot);
         }
+        {
+            const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow_draw_early" });
+            defer gpu_zone.end();
+            self.recordShadowDraw(ctx, tile_slot, .early, lists[0], true);
+        }
+        if (ctx.occlusion_culling) {
+            {
+                const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow_pyramid" });
+                defer gpu_zone.end();
+                shadow.recordTilePyramid(cmd, tile_slot);
+            }
+            // Tiles share the late region, so the previous tile's late draw must finish reading it, and
+            // this tile's early tasks must read the meshlet history before the late tasks rewrite it.
+            self.drawToCullBarrier(cmd);
+            {
+                const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow_late_cull" });
+                defer gpu_zone.end();
+                self.recordCull(ctx, shadowViewIndex(tile_slot), 1, .late, shadow.tile_pyramid);
+            }
+            const gpu_zone = self.gpuZone(ctx, .{ .src = @src(), .name = "shadow_draw_late" });
+            defer gpu_zone.end();
+            self.recordShadowDraw(ctx, tile_slot, .late, lists[1], false);
+        }
+        shadow.recordTileFinish(ctx.io, cmd, ctx.frame_idx, tile_slot);
     }
-    self.cullDrawBarrier(ctx.cmd_buffer, ctx.frame_idx);
 }
 
-/// Runs the late cull: re-tests every candidate against this frame's early-pass
-/// occlusion pyramid, draws newly disoccluded opaque meshes and all visible transparent
-/// meshes, and records the visibility bits the next frame's early cull reads.
-fn recordLateCull(self: *ChunkRenderer, ctx: *const PassContext) void {
-    const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordLateCull" });
-    defer zone.end();
-
-    if (ctx.total_candidates == 0) return;
-    self.preLateCullBarrier(ctx.cmd_buffer, ctx.frame_idx);
-    self.dispatchCulling(ctx.cmd_buffer, ctx.frame_idx, ctx.frustum.planes, ctx.total_candidates, ctx.view_pos, cull_mode_late, 0.0, false);
-    self.cullBarrierAndCopyStats(ctx.cmd_buffer, ctx.frame_idx);
+fn recordShadowDraw(self: *ChunkRenderer, ctx: *const PassContext, tile_slot: u32, phase: gpu.Phase, list: u32, clear: bool) void {
+    self.shadow.recordTileRenderingBegin(ctx.cmd_buffer, tile_slot, clear);
+    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.shadow.?.pipeline);
+    self.pushFrameSet(ctx, .graphics, self.shadow.tile_pyramid, .none);
+    self.recordDraw(ctx, shadowViewIndex(tile_slot), phase, list);
+    self.dev.cmdEndRendering(ctx.cmd_buffer);
 }
+
+/// Depth tests, plus the MSAA depth resolve, which runs in the color output stage.
+const depth_write_stages: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true, .color_attachment_output = true };
 
 /// Transitions depth from attachment to read-only, visible to the given consumers.
 fn depthToSampledBarrier(self: *ChunkRenderer, ctx: *const PassContext, dst_stage: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) void {
     core.pipelineBarrier(ctx.cmd_buffer, self.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(
-        ctx.depth_image,
+        ctx.targets.depth.image,
         .depth_stencil_attachment_optimal,
         .depth_stencil_read_only_optimal,
-        .{ .early_fragment_tests = true, .late_fragment_tests = true },
-        .{ .depth_stencil_attachment_write = true },
+        depth_write_stages,
+        .{ .depth_stencil_attachment_write = true, .color_attachment_write = true },
         dst_stage,
         dst_access,
-        ctx.depth_aspect_mask,
+        ctx.targets.depthAspectMask(),
     ))[0..1]);
 }
 
-/// Transitions depth back from read-only to attachment after the given sampled readers,
-/// so the following pass can depth-test and write again.
+/// Transitions depth back from read-only to attachment so the next pass can depth-test and write.
 fn depthToAttachmentBarrier(self: *ChunkRenderer, ctx: *const PassContext, src_stage: vk.PipelineStageFlags2, src_access: vk.AccessFlags2) void {
     core.pipelineBarrier(ctx.cmd_buffer, self.dev, vk.ImageMemoryBarrier2, (&core.makeImageBarrier2(
-        ctx.depth_image,
+        ctx.targets.depth.image,
         .depth_stencil_read_only_optimal,
         .depth_stencil_attachment_optimal,
         src_stage,
         src_access,
-        .{ .early_fragment_tests = true, .late_fragment_tests = true },
-        .{ .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true },
-        ctx.depth_aspect_mask,
+        depth_write_stages,
+        .{ .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true, .color_attachment_write = true },
+        ctx.targets.depthAspectMask(),
     ))[0..1]);
 }
 
-/// Binds the per-frame sets shared by every chunk pipeline: set 0 the bindless texture
-/// array, set 1 the mesh-data storage buffer for `frame_idx`.
-fn bindSharedDescriptorSets(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, pipeline_layout: vk.PipelineLayout, frame_idx: u32) void {
-    self.dev.cmdBindDescriptorSets(cmd_buffer, .graphics, pipeline_layout, 0, (&self.texture_manager.descriptor_set)[0..1], null);
-    const mesh_desc_set = self.scene.mesh_data_descriptor_sets_per_frame[frame_idx];
-    self.dev.cmdBindDescriptorSets(cmd_buffer, .graphics, pipeline_layout, 1, (&mesh_desc_set)[0..1], null);
-}
-
-const OpaquePhase = enum { early, late };
-
-fn recordOpaquePass(self: *ChunkRenderer, ctx: *const PassContext, pc: PushConstants, phase: OpaquePhase) void {
+/// `final` marks the last opaque pass of the frame. With MSAA only it resolves color, since each
+/// resolve reads every sample of the screen, and it drops the samples, which nothing reads later.
+/// Every pass resolves depth: Hi-Z reads the early pass's, the transparent pass the final one's.
+fn recordOpaquePass(self: *ChunkRenderer, ctx: *const PassContext, phase: gpu.Phase, list: u32, final: bool) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordOpaquePass" });
     defer zone.end();
 
-    const use_msaa = ctx.msaa_color_view != null and ctx.color_resolve_view != null and ctx.msaa_sample_count > 1;
-    const use_msaa_depth = ctx.msaa_depth_view != null and ctx.depth_resolve_view != null and ctx.msaa_sample_count > 1;
-    const color_attachment = if (use_msaa) core.renderingAttachmentColorResolve(ctx.msaa_color_view.?, ctx.color_resolve_view.?, .load, .{ 0.0, 0.0, 0.0, 1.0 }) else core.renderingAttachmentColor(ctx.color_view, .load, .{ 0.0, 0.0, 0.0, 1.0 });
-    const depth_attachment = if (use_msaa_depth) core.renderingAttachmentDepthResolve(ctx.msaa_depth_view.?, ctx.depth_resolve_view.?, .depth_stencil_attachment_optimal, .load, 0.0, ctx.depth_resolve_mode) else core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_attachment_optimal, .load, 0.0);
+    // The early pass clears depth itself so ZCULL starts from a clear in the pass that tests against it.
+    const depth_load: vk.AttachmentLoadOp = if (phase == .early) .clear else .load;
+    const clear_color: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 };
+    const targets = ctx.targets;
+    var color_attachment = core.renderingAttachmentColor(targets.color.view, .load, clear_color);
+    var depth_attachment = core.renderingAttachmentDepth(targets.depth.view, .depth_stencil_attachment_optimal, depth_load, 0.0);
+    if (targets.msaa) |msaa| {
+        const sample_store: vk.AttachmentStoreOp = if (final) .dont_care else .store;
+        color_attachment = if (final) core.renderingAttachmentColorResolve(msaa.color.view, targets.color.view, .load, clear_color) else core.renderingAttachmentColor(msaa.color.view, .load, clear_color);
+        color_attachment.store_op = sample_store;
+        depth_attachment = core.renderingAttachmentDepthResolve(msaa.depth.view, targets.depth.view, .depth_stencil_attachment_optimal, depth_load, 0.0, msaa.depth_resolve_mode);
+        depth_attachment.store_op = sample_store;
+    }
 
     self.dev.cmdBeginRendering(ctx.cmd_buffer, &core.renderingInfo(ctx.extent, &.{color_attachment}, &depth_attachment));
 
-    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.graphics_state.pipeline);
-
+    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.@"opaque");
     core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{ .back = true }, .{ .compare_op = .greater, .write = true });
-
-    self.bindSharedDescriptorSets(ctx.cmd_buffer, self.graphics_state.opaque_pipeline_layout, ctx.frame_idx);
-
-    // Set 2: push-descriptor shared layout. Binding 0 is unused by the opaque shader,
-    // so it is pushed as null (robustness2.null_descriptor makes that legal).
-    self.pushShadowSet2(ctx.cmd_buffer, self.graphics_state.opaque_pipeline_layout, ctx.frame_idx, null);
-
-    const slot: u32 = switch (phase) {
-        .early => gpu.opaque_early_slot,
-        .late => gpu.opaque_late_slot,
-    };
-    self.pushChunkConstants(ctx.cmd_buffer, self.graphics_state.opaque_pipeline_layout, pc, slot * self.scene.draw_capacity);
-
-    if (ctx.total_candidates > 0) {
-        const count_field: vk.DeviceSize = switch (phase) {
-            .early => @offsetOf(gpu.CullCount, "opaque_count"),
-            .late => @offsetOf(gpu.CullCount, "opaque_late_count"),
-        };
-        const frame = &self.scene.frame_buffers[ctx.frame_idx];
-        self.drawChunkMeshes(ctx, frame.indirect_draw_offset + @as(vk.DeviceSize, slot * self.scene.draw_capacity) * @sizeOf(vk.DrawIndirectCommand), frame.count_offset + count_field);
+    self.dev.cmdBindDescriptorSets(ctx.cmd_buffer, .graphics, self.pipelines.layout, texture_set, (&self.texture_manager.descriptor_set)[0..1], null);
+    self.pushFrameSet(ctx, .graphics, self.pyramid.main, .none);
+    self.recordDraw(ctx, gpu.main_view, phase, list);
+    // Grass draws in the final pass, so MSAA resolves it with the rest. Only camera-facing faces are emitted.
+    if (final and ctx.grass.radius > 0) {
+        self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.grass);
+        core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, .{ .compare_op = .greater, .write = true });
+        self.recordDraw(ctx, gpu.main_view, phase, gpu.grass_list);
     }
 
     self.dev.cmdEndRendering(ctx.cmd_buffer);
 }
 
-fn recordTransparentPass(self: *ChunkRenderer, ctx: *const PassContext, pc: PushConstants) void {
+fn recordTransparentPass(self: *ChunkRenderer, ctx: *const PassContext, list: u32) void {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "recordTransparentPass" });
     defer zone.end();
-    const oit_color_aspect: vk.ImageAspectFlags = .{ .color = true };
-    const oit_old_layout: vk.ImageLayout = if (ctx.frame_sequence > 0) .shader_read_only_optimal else .undefined;
-    const oit_src_stage: vk.PipelineStageFlags2 = if (ctx.frame_sequence > 0) .{ .fragment_shader = true } else .{ .top_of_pipe = true };
-    const oit_src_access: vk.AccessFlags2 = if (ctx.frame_sequence > 0) .{ .shader_read = true } else .{};
-    var oit_pre_barriers: [3]vk.ImageMemoryBarrier2 = undefined;
+    // The pass clears every OIT target, so each starts from UNDEFINED after last frame's composite read. The opaque
+    // color is final: the water reflects it here, and the composite reads it after.
+    var oit_pre_barriers: [4]vk.ImageMemoryBarrier2 = undefined;
     const oit_images: [3]vk.Image = .{ self.oit.accum.image, self.oit.reveal.image, self.oit.volume_weight.image };
-    for (oit_images, &oit_pre_barriers) |image, *barrier| {
-        barrier.* = core.makeImageBarrier2(image, oit_old_layout, .color_attachment_optimal, oit_src_stage, oit_src_access, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, oit_color_aspect);
+    for (oit_images, oit_pre_barriers[0..3]) |image, *barrier| {
+        barrier.* = core.makeImageBarrier2(image, .undefined, .color_attachment_optimal, .{ .fragment_shader = true }, .{ .shader_read = true }, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .color = true });
     }
+    oit_pre_barriers[3] = core.makeImageBarrier2(ctx.targets.color.image, .color_attachment_optimal, .shader_read_only_optimal, .{ .color_attachment_output = true }, .{ .color_attachment_write = true }, .{ .fragment_shader = true }, .{ .shader_read = true }, .{ .color = true });
     core.pipelineBarrier(ctx.cmd_buffer, self.dev, vk.ImageMemoryBarrier2, &oit_pre_barriers);
 
     const oit_accum_attachment = core.renderingAttachmentColor(self.oit.accum.view, .clear, .{ 0.0, 0.0, 0.0, 1.0 });
     const oit_reveal_attachment = core.renderingAttachmentColor(self.oit.reveal.view, .clear, .{ 0.0, 0.0, 0.0, 0.0 });
     const oit_volume_attachment = core.renderingAttachmentColor(self.oit.volume_weight.view, .clear, .{ 0.0, 0.0, 0.0, 0.0 });
-    const oit_depth_attachment = core.renderingAttachmentDepth(ctx.depth_view, .depth_stencil_read_only_optimal, .load, 0.0);
+    const oit_depth_attachment = core.renderingAttachmentDepth(ctx.targets.depth.view, .depth_stencil_read_only_optimal, .load, 0.0);
     self.dev.cmdBeginRendering(ctx.cmd_buffer, &core.renderingInfo(ctx.extent, &.{ oit_accum_attachment, oit_reveal_attachment, oit_volume_attachment }, &oit_depth_attachment));
 
-    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.graphics_state.transparent_pipeline);
-
+    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.transparent);
     core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, .{ .compare_op = .greater_or_equal, .write = false });
+    self.dev.cmdBindDescriptorSets(ctx.cmd_buffer, .graphics, self.pipelines.layout, texture_set, (&self.texture_manager.descriptor_set)[0..1], null);
 
-    self.bindSharedDescriptorSets(ctx.cmd_buffer, self.graphics_state.transparent_pipeline_layout, ctx.frame_idx);
-
-    const depth_image_info: vk.DescriptorImageInfo = .{
-        .image_layout = .depth_stencil_read_only_optimal,
-        .image_view = ctx.depth_sampled_view,
-        .sampler = self.texture_manager.sampler,
-    };
-    self.pushShadowSet2(ctx.cmd_buffer, self.graphics_state.transparent_pipeline_layout, ctx.frame_idx, &depth_image_info);
-
-    if (self.block_materials.descriptor_set != .null_handle) self.dev.cmdBindDescriptorSets(ctx.cmd_buffer, .graphics, self.graphics_state.transparent_pipeline_layout, 3, (&self.block_materials.descriptor_set)[0..1], null);
-
-    self.pushChunkConstants(ctx.cmd_buffer, self.graphics_state.transparent_pipeline_layout, pc, gpu.transparent_slot * self.scene.draw_capacity);
-
-    if (ctx.total_candidates > 0) {
-        const frame = &self.scene.frame_buffers[ctx.frame_idx];
-        self.drawChunkMeshes(ctx, frame.indirect_draw_offset + @as(vk.DeviceSize, gpu.transparent_slot * self.scene.draw_capacity) * @sizeOf(vk.DrawIndirectCommand), frame.count_offset + @as(vk.DeviceSize, @intCast(@offsetOf(gpu.CullCount, "transparent_count"))));
+    self.pushFrameSet(ctx, .graphics, self.pyramid.main, .opaque_scene);
+    self.recordDraw(ctx, gpu.main_view, .transparent, list);
+    if (ctx.clouds.level_count != 0) {
+        // One task workgroup per tile of every level; each culls itself against the view and the frame set's depth
+        // pyramid. The dynamic state carries over.
+        self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.clouds);
+        self.pushConstants(ctx, gpu.main_view, .transparent);
+        const groups = cloudDispatch(ctx.clouds.tile_count);
+        self.dev.cmdDrawMeshTasksEXT(ctx.cmd_buffer, groups[0], groups[1], 1);
     }
 
     self.dev.cmdEndRendering(ctx.cmd_buffer);
 }
 
-/// Pushes the chunk push constants with the given mesh base offset.
-fn pushChunkConstants(self: *ChunkRenderer, cmd_buffer: vk.CommandBuffer, pipeline_layout: vk.PipelineLayout, pc: PushConstants, mesh_base: u32) void {
-    var pc_x = pc;
-    pc_x.mesh_base = mesh_base;
-    self.dev.cmdPushConstants(cmd_buffer, pipeline_layout, .{ .vertex = true, .fragment = true }, 0, push_constants_size, &pc_x);
+/// Composes the opaque scene, the OIT targets, and the volume of the medium the camera sits in into the swapchain
+/// image, leaving it ready to present.
+fn recordComposition(self: *ChunkRenderer, ctx: *const PassContext) void {
+    self.oit.beginComposition(ctx.cmd_buffer, ctx.output_image, ctx.output_view);
+    self.dev.cmdBindPipeline(ctx.cmd_buffer, .graphics, self.pipelines.composite);
+    core.setDynamicState(self.dev, ctx.cmd_buffer, ctx.extent, .{}, null);
+    self.pushFrameSet(ctx, .graphics, self.pyramid.main, .composite);
+    self.pushConstants(ctx, gpu.main_view, .transparent);
+    self.dev.cmdDraw(ctx.cmd_buffer, core.fullscreen_triangle_vertices, 1, 0, 0);
+    self.oit.endComposition(ctx.cmd_buffer, ctx.output_image);
 }
 
-/// Binds the face vertex buffer and issues the indirect count draw for the pass.
-fn drawChunkMeshes(self: *ChunkRenderer, ctx: *const PassContext, draw_offset: vk.DeviceSize, count_offset: vk.DeviceSize) void {
-    self.dev.cmdBindVertexBuffers(ctx.cmd_buffer, 0, (&ctx.face.buffer)[0..1], (&ctx.face.offset)[0..1]);
+test {
+    std.testing.refAllDecls(@This());
+}
 
-    const frame = &self.scene.frame_buffers[ctx.frame_idx];
-    self.dev.cmdDrawIndirectCount(ctx.cmd_buffer, frame.indirect_draw, draw_offset, frame.count, count_offset, self.scene.draw_capacity, @sizeOf(vk.DrawIndirectCommand));
+test "pixelRays rebuilds the camera-relative position from pixel and clip w" {
+    const extent: vk.Extent2D = .{ .width = 1920, .height = 1080 };
+    const front: Vec3f = .{ 0.6, -0.3, -0.742 };
+    const projview: [16]f32 = @bitCast(@shuffle(f32, core.computeViewProjection(front, 16.0 / 9.0, 1.2), undefined, projview_transpose_mask));
+    const rays = pixelRays(projview, extent);
+    const position: [3]f32 = .{ 37.5, -12.25, -41.0 };
+    // clip[r] = sum_c projview[c * 4 + r] * (position, 1)[c], as GLSL multiplies.
+    var clip: [4]f32 = @splat(0);
+    for (&clip, 0..) |*component, r| {
+        for (0..4) |c| component.* += projview[c * 4 + r] * (if (c < 3) position[c] else 1.0);
+    }
+    const pixel: [2]f32 = .{ (clip[0] / clip[3] + 1) * 0.5 * @as(f32, @floatFromInt(extent.width)), (clip[1] / clip[3] + 1) * 0.5 * @as(f32, @floatFromInt(extent.height)) };
+    for (position, 0..) |expected, axis| {
+        const rebuilt = (pixel[0] * rays[0][axis] + pixel[1] * rays[1][axis] + rays[2][axis]) * clip[3];
+        try std.testing.expectApproxEqAbs(expected, rebuilt, 1e-3);
+    }
+}
+
+test "textureShift matches the per-face uv origin modulo whole blocks" {
+    const eyes: [5]f64 = .{ 0.0, 12.3, -7.75, 1_000_000.3, -10_000_000.71 };
+    const corners: [3]f64 = .{ 0, -5, 100_000 };
+    for (eyes) |eye| for (corners) |corner| {
+        const split: gpu.Eye = .init(@splat(@round(eye)), @splat(eye));
+        // The removed per-face form: uv = relative position - (corner - eye - 0.5).
+        const relative: f64 = 0.37;
+        const per_face = relative - (corner - split.position[0] - 0.5);
+        const shifted = relative + textureShift(split.fraction[0]);
+        const difference = per_face - shifted;
+        try std.testing.expectApproxEqAbs(@round(difference), difference, 1e-6);
+    };
 }
 
 test "projview transpose shuffle matches scalar loop" {
     const src: @Vector(16, f32) = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
     const shuffled: [16]f32 = @bitCast(@shuffle(f32, src, undefined, projview_transpose_mask));
     var expected: [16]f32 = undefined;
-    for (0..16) |i| {
-        const row = i / 4;
-        const col = i % 4;
-        expected[i] = src[col * 4 + row];
-    }
+    for (&expected, 0..) |*element, i| element.* = src[(i % 4) * 4 + i / 4];
     try std.testing.expectEqual(expected, shuffled);
 }

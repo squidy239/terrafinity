@@ -29,22 +29,35 @@ pub fn build(b: *std.Build) void {
 
     const ShaderDef = struct {
         name: []const u8,
-        out: []const u8,
         src: []const u8,
         deps: []const []const u8 = &.{},
     };
 
+    const meshlet_glsl = "src/Renderer/vulkan/chunk_renderer/meshlet.glsl";
+    const occlusion_glsl = "src/Renderer/vulkan/occlusion/occlusion.glsl";
+    const shadow_glsl = "src/Renderer/vulkan/shadow/shadow.glsl";
+    const sky_glsl = "src/Renderer/vulkan/sky/sky.glsl";
+    const water_glsl = "src/Renderer/vulkan/chunk_renderer/water.glsl";
+    const clouds_glsl = "src/Renderer/vulkan/chunk_renderer/clouds.glsl";
     const shaders = [_]ShaderDef{
-        .{ .name = "vert", .out = "vertexshader.spv", .src = "src/Renderer/vulkan/chunk_renderer/vertexshader.vert", .deps = &.{"src/Renderer/vulkan/shadow/face_decode.glsl"} },
-        .{ .name = "frag", .out = "fragshader.spv", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{"src/Renderer/vulkan/shadow/shadow.glsl"} },
-        .{ .name = "trans_frag", .out = "transparent_frag.spv", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{"src/Renderer/vulkan/shadow/shadow.glsl"} },
-        .{ .name = "comp_vert", .out = "composite_vert.spv", .src = "src/Renderer/vulkan/composite_vert.vert" },
-        .{ .name = "comp_frag", .out = "composite_frag.spv", .src = "src/Renderer/vulkan/composite_frag.frag" },
-        .{ .name = "cull", .out = "cull.spv", .src = "src/Renderer/vulkan/chunk_renderer/cull.comp", .deps = &.{"src/Renderer/vulkan/occlusion/occlusion.glsl"} },
-        .{ .name = "depth_pyramid", .out = "depth_pyramid.spv", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
-        .{ .name = "sky_vert", .out = "sky_vert.spv", .src = "src/Renderer/vulkan/sky/sky.vert" },
-        .{ .name = "sky_frag", .out = "sky_frag.spv", .src = "src/Renderer/vulkan/sky/sky.frag" },
-        .{ .name = "shadow_vert", .out = "shadow_vert.spv", .src = "src/Renderer/vulkan/shadow/shadow.vert", .deps = &.{"src/Renderer/vulkan/shadow/face_decode.glsl"} },
+        .{ .name = "clouds_comp", .src = "src/Renderer/vulkan/chunk_renderer/clouds.comp", .deps = &.{ meshlet_glsl, clouds_glsl } },
+        .{ .name = "clouds_task", .src = "src/Renderer/vulkan/chunk_renderer/clouds.task", .deps = &.{ meshlet_glsl, clouds_glsl, occlusion_glsl } },
+        .{ .name = "clouds_mesh", .src = "src/Renderer/vulkan/chunk_renderer/clouds.mesh", .deps = &.{ meshlet_glsl, clouds_glsl } },
+        .{ .name = "chunk_task", .src = "src/Renderer/vulkan/chunk_renderer/chunk.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "chunk_mesh", .src = "src/Renderer/vulkan/chunk_renderer/chunk.mesh", .deps = &.{meshlet_glsl} },
+        .{ .name = "grass_task", .src = "src/Renderer/vulkan/chunk_renderer/grass.task", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "grass_mesh", .src = "src/Renderer/vulkan/chunk_renderer/grass.mesh", .deps = &.{meshlet_glsl} },
+        .{ .name = "grass_wind", .src = "src/Renderer/vulkan/chunk_renderer/grass_wind.comp", .deps = &.{meshlet_glsl} },
+        .{ .name = "instance_cull", .src = "src/Renderer/vulkan/chunk_renderer/instance_cull.comp", .deps = &.{ meshlet_glsl, occlusion_glsl } },
+        .{ .name = "list_finalize", .src = "src/Renderer/vulkan/chunk_renderer/list_finalize.comp", .deps = &.{meshlet_glsl} },
+        .{ .name = "voxelize", .src = "src/Renderer/vulkan/chunk_renderer/voxelize.comp", .deps = &.{meshlet_glsl} },
+        .{ .name = "frag", .src = "src/Renderer/vulkan/chunk_renderer/fragshader.frag", .deps = &.{ meshlet_glsl, shadow_glsl, clouds_glsl, sky_glsl } },
+        .{ .name = "trans_frag", .src = "src/Renderer/vulkan/chunk_renderer/transparent_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, sky_glsl, water_glsl, clouds_glsl } },
+        .{ .name = "comp_vert", .src = "src/Renderer/vulkan/composite_vert.vert" },
+        .{ .name = "comp_frag", .src = "src/Renderer/vulkan/composite_frag.frag", .deps = &.{ meshlet_glsl, shadow_glsl, sky_glsl, water_glsl, clouds_glsl } },
+        .{ .name = "depth_pyramid", .src = "src/Renderer/vulkan/occlusion/depth_pyramid.comp" },
+        .{ .name = "sky_vert", .src = "src/Renderer/vulkan/sky/sky.vert" },
+        .{ .name = "sky_frag", .src = "src/Renderer/vulkan/sky/sky.frag", .deps = &.{sky_glsl} },
     };
 
     const sanitize_thread = sanitize != .None;
@@ -70,57 +83,59 @@ pub fn build(b: *std.Build) void {
         const cmd = b.addSystemCommand(&shader_base_cmd);
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/shadow"), .{ .prefix = "-I" });
         cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/occlusion"), .{ .prefix = "-I" });
-        const out = cmd.addOutputFileArg2(def.out, .{ .prefix = "-o" });
-        cmd.addFileArg2(b.path(def.src), .{});
+        cmd.addDirectoryArg2(b.path("src/Renderer/vulkan/sky"), .{ .prefix = "-I" });
+        const out = cmd.addOutputFileArg2(def.name, .{ .prefix = "-o" });
+        cmd.addFileArg(b.path(def.src));
         for (def.deps) |dep| cmd.addFileInput(b.path(dep));
         exe.root_module.addAnonymousImport(b.fmt("{s}_spv", .{def.name}), .{ .root_source_file = out });
     }
 
-    inline for (comptime std.enums.values(GeneratorKind)) |kind| {
+    inline for (std.enums.values(GeneratorKind)) |kind| {
         const kind_name = @tagName(kind);
         const generator = b.addLibrary(.{
             .name = kind_name ++ "_generator",
             .linkage = .dynamic,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/generator_root.zig"),
-                .target = target,
-                .optimize = optimize,
-                .sanitize_thread = sanitize_thread,
-            }),
+            .root_module = createGeneratorModule(b, &deps, target, optimize, sanitize_thread, kind),
             .use_llvm = use_llvm,
         });
-        const generator_options = b.addOptions();
-        generator_options.addOption(GeneratorKind, "generator", kind);
-        generator.root_module.addOptions("generator_select", generator_options);
-        configureModule(&deps, generator.root_module);
+        const bin = generator.getEmittedBin();
         exe.step.dependOn(&b.addInstallFileWithDir(
-            generator.getEmittedBin(),
+            bin,
             .{ .custom = "generators" },
             kind_name ++ ".generator",
         ).step);
-        exe.root_module.addAnonymousImport(kind_name ++ "_generator_bin", .{
-            .root_source_file = generator.getEmittedBin(),
-        });
+        exe.root_module.addAnonymousImport(kind_name ++ "_generator_bin", .{ .root_source_file = bin });
     }
 
     const default_textures = comptime blk: {
         var textures: []const [:0]const u8 = &.{};
         for (@typeInfo(Block).@"enum".field_names) |field_name| {
-            if (!@field(Block, field_name).isVisible()) continue;
+            if (!@field(Block, field_name).isTextured()) continue;
             textures = textures ++ .{@embedFile("packs/default/blocks/" ++ field_name ++ ".png")};
         }
         break :blk textures;
     };
 
-    var textures_options: *std.Build.Step.Options = .create(b);
+    const textures_options: *std.Build.Step.Options = .create(b);
     textures_options.addOption([]const [:0]const u8, "default", default_textures);
     exe.root_module.addOptions("textures", textures_options);
 
-    var materials_options: *std.Build.Step.Options = .create(b);
+    const materials_options: *std.Build.Step.Options = .create(b);
     materials_options.addOption([]const u8, "default", @embedFile("packs/default/blocks/materials.zon"));
     exe.root_module.addOptions("materials", materials_options);
 
-    var build_options: *std.Build.Step.Options = .create(b);
+    // The default pack's voxelized models, written to disk when missing like its textures.
+    const models_options: *std.Build.Step.Options = .create(b);
+    models_options.addOption([]const u8, "rolling_cube", @embedFile("packs/default/models/rolling_cube.glb"));
+    models_options.addOption([]const u8, "player", @embedFile("packs/default/models/player.glb"));
+    exe.root_module.addOptions("models", models_options);
+
+    // The default pack's moon texture, written to disk when missing.
+    const sky_assets_options: *std.Build.Step.Options = .create(b);
+    sky_assets_options.addOption([]const u8, "moon", @embedFile("packs/default/moon.png"));
+    exe.root_module.addOptions("sky_assets", sky_assets_options);
+
+    const build_options: *std.Build.Step.Options = .create(b);
     build_options.addOption(?u32, "test_play", test_play);
     build_options.addOption(?u32, "screenshot_after", screenshot_after);
     build_options.addOption(bool, "sanitize_thread", sanitize_thread);
@@ -134,10 +149,12 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
+    const test_filters = b.option([]const []const u8, "test_filter", "Only run tests whose name contains the given substrings") orelse &.{};
+
     const tests = b.addTest(.{
         .root_module = root_module,
         .use_llvm = use_llvm,
-        .filters = b.option([]const []const u8, "test_filter", "Only run tests whose name contains the given substrings") orelse &.{},
+        .filters = test_filters,
     });
 
     tests.root_module.addCSourceFile(.{
@@ -148,14 +165,54 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addInstallArtifact(tests, .{}).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // Generator tests are only reachable from generator_root.zig, which the exe never imports.
+    inline for (std.enums.values(GeneratorKind)) |kind| {
+        const generator_tests = b.addTest(.{
+            .root_module = createGeneratorModule(b, &deps, target, optimize, sanitize_thread, kind),
+            .use_llvm = use_llvm,
+            .filters = test_filters,
+        });
+        test_step.dependOn(&b.addRunArtifact(generator_tests).step);
+    }
+    // A module's tests are not part of the artifacts that import it.
+    const fastnoise_tests = b.addTest(.{ .root_module = deps.fastnoise, .use_llvm = use_llvm, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(fastnoise_tests).step);
+
+    const bench = b.addTest(.{ .root_module = root_module, .use_llvm = use_llvm, .filters = &.{"benchmark mesh"} });
+    const bench_run = b.addRunArtifact(bench);
+    // Mesher.zig skips its benchmarks unless the environment sets this.
+    bench_run.setEnvironmentVariable("TERRAFINITY_BENCH", "1");
+    b.step("bench", "Run mesher benchmarks").dependOn(&bench_run.step);
 }
 
 /// Each kind builds `<kind>_generator`, installed as `<kind>.generator` and embedded as `<kind>_generator_bin`.
 const GeneratorKind = enum { terrain, planet, voxelgame, sponge, fractal };
 
+/// Root module for one generator: `generator_root.zig` with that kind's `generator_select` options.
+fn createGeneratorModule(
+    b: *std.Build,
+    deps: *const Deps,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    sanitize_thread: bool,
+    kind: GeneratorKind,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/generator_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
+    });
+    const generator_options = b.addOptions();
+    generator_options.addOption(GeneratorKind, "generator", kind);
+    mod.addOptions("generator_select", generator_options);
+    configureModule(deps, mod);
+    return mod;
+}
+
 const Deps = struct {
     rocksdb: *std.Build.Module,
-    obj: *std.Build.Module,
     tracy: *std.Build.Module,
     tracy_options: *std.Build.Module,
     wio: *std.Build.Module,
@@ -164,6 +221,7 @@ const Deps = struct {
     vk: *std.Build.Module,
     zignal: *std.Build.Module,
     zm: *std.Build.Module,
+    zgltf: *std.Build.Module,
     fastnoise: *std.Build.Module,
 };
 
@@ -174,30 +232,27 @@ fn createDependencies(
     sanitize: ThreadSanitizeMode,
     tracy_enabled: bool,
 ) Deps {
-    const dep_rocksdb = b.dependency("rocksdb", .{
+    const rocksdb_mod = b.dependency("rocksdb", .{
         .enable_zstd = true,
         .enable_lz4 = true,
         .target = target,
         .optimize = switch (optimize) {
-            .debug, .safe => std.lang.Optimize.safe,
-            .fast => .fast,
+            .debug, .safe, .fast => std.lang.Optimize.fast,
             .small => .small,
         },
         .sanitize_thread = sanitize == .Full,
-    });
-    const rocksdb_mod = dep_rocksdb.module("bindings");
+    }).module("bindings");
     rocksdb_mod.single_threaded = false;
 
-    const obj_mod = b.dependency("obj", .{
+    const zgltf_mod = b.dependency("zgltf", .{
         .target = target,
         .optimize = optimize,
-    }).module("obj");
+    }).module("zgltf");
 
-    const tracy = b.dependency("tracy", .{
+    const tracy_mod = b.dependency("tracy", .{
         .target = target,
         .optimize = optimize,
-    });
-    const tracy_mod = tracy.module("tracy");
+    }).module("tracy");
     const tracy_defs: tracy_options.Defs = .{
         .TRACY_ENABLE = tracy_enabled,
         .TRACY_ON_DEMAND = true,
@@ -226,11 +281,8 @@ fn createDependencies(
     });
     const dvui_mod = dvui_dep.module("dvui");
 
-    const vulkan_headers = b.dependency("vulkan_headers", .{});
-    const registry = vulkan_headers.path("registry/vk.xml");
-    const vk_gen = b.dependency("vulkan", .{}).artifact("vulkan-zig-generator");
-    const vk_generate_cmd = b.addRunArtifact(vk_gen);
-    vk_generate_cmd.addFileArg(registry);
+    const vk_generate_cmd = b.addRunArtifact(b.dependency("vulkan", .{}).artifact("vulkan-zig-generator"));
+    vk_generate_cmd.addFileArg(b.dependency("vulkan_headers", .{}).path("registry/vk.xml"));
     const vulkan_zig_mod = b.addModule("vk", .{
         .root_source_file = vk_generate_cmd.addOutputFileArg("vk.zig"),
     });
@@ -272,7 +324,7 @@ fn createDependencies(
 
     return .{
         .rocksdb = rocksdb_mod,
-        .obj = obj_mod,
+        .zgltf = zgltf_mod,
         .tracy = tracy_mod,
         .tracy_options = tracy_options_mod,
         .wio = wio_mod,
@@ -287,7 +339,7 @@ fn createDependencies(
 
 fn configureModule(deps: *const Deps, mod: *std.Build.Module) void {
     mod.addImport("rocksdb", deps.rocksdb);
-    mod.addImport("obj", deps.obj);
+    mod.addImport("zgltf", deps.zgltf);
     mod.addImport("tracy", deps.tracy);
     mod.addImport("tracy_options", deps.tracy_options);
     mod.addImport("wio", deps.wio);

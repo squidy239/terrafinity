@@ -1,0 +1,112 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "meshlet.glsl"
+#include "occlusion.glsl"
+
+// One lane per meshlet of a batch: cull tests, then each survivor launches a mesh workgroup. The late phase records visibility.
+
+layout(local_size_x = 32) in;
+
+taskPayloadSharedEXT MeshletPayload payload;
+
+// Low 16 bits: survivor count (each lane's payload slot). High 16 bits: summed faces, claimed together by one atomic.
+shared uint survivors;
+// Occluded meshlets in this workgroup, summed so each workgroup emits one stats atomic, not one per lane.
+shared uint occluded_meshlets;
+
+// A +x face of the min layer sits half a block inside its box, so the camera must be past that plane.
+bool facesCamera(uint direction, vec3 relative, uvec3 low, uvec3 high, float scale) {
+    uint axis = direction >> 1u;
+    if (directionPositive(direction)) return relative[axis] + (float(low[axis]) + 0.5) * scale < 0.0;
+    return relative[axis] + (float(high[axis]) - 0.5) * scale > 0.0;
+}
+
+// Returns the face count when the lane's meshlet draws this phase (0 when culled), recording visibility in the late phase.
+uint testMeshlet(View view, uvec2 batch, uint meshlet) {
+    Instance instance = pc.globals.instances.items[batch.x];
+    WordBuffer words = WordBuffer(instanceWordsAddress(instance));
+    uint header_word = instance.data_word + meshlet * meshlet_header_words;
+
+    bool shadow = (view.flags & view_shadow) != 0u, occlusion = (view.flags & view_occlusion) != 0u;
+    // Dynamic meshlets have no history, and the cull emits them only to the early phase.
+    bool dynamic = (instance.flags & instance_dynamic) != 0u;
+    uint bit = 1u << view.visibility_bit;
+    // The early phase draws only a meshlet visible last frame. A clear bit skips the loads and tests below.
+    if (pc.phase == phase_early && occlusion && !dynamic && (words.words[header_word + 3u] & bit) == 0u) return 0u;
+
+    uint bounds = words.words[header_word + 1u];
+    float scale = instance.origin_scale.w;
+    vec3 relative = instanceRelative(instance, view);
+    uvec3 low, high;
+    boundsRange(bounds, low, high);
+
+    HeaderInfo header = headerInfo(words.words[header_word + 2u]);
+    uint face_count = header.face_count;
+    vec3 box_min = relative + (vec3(low) - 0.5) * scale;
+    vec3 box_max = relative + (vec3(high) + 0.5) * scale;
+    // Shadow views already dropped away-facing directions per instance. Transparent volumes keep every face for OIT.
+    bool visible = boxInFrustum(view, box_min, box_max);
+    if (visible && !shadow && pc.phase != phase_transparent) visible = facesCamera(header.direction, relative, low, high, scale);
+    if (!visible) return 0u;
+
+    // The early phase checked its bit above. With occlusion off it draws every frustum survivor.
+    if (pc.phase == phase_early) return face_count;
+
+    bool occluded = occlusion && hizOccluded(view, box_min, box_max);
+    if (occluded) atomicAdd(occluded_meshlets, 1u);
+    if (pc.phase == phase_transparent) return occluded ? 0u : face_count;
+
+    // A meshlet sits in one batch of a late list, so no other lane writes this bit: a plain load reads it exactly,
+    // and only a change pays for an atomic, which keeps the other views' bits.
+    bool visible_last_frame = (words.words[header_word + 3u] & bit) != 0u;
+    if (visible_last_frame == occluded) {
+        if (occluded) atomicAnd(words.words[header_word + 3u], ~bit);
+        else atomicOr(words.words[header_word + 3u], bit);
+    }
+    bool drawn_early = (batch.y & batch_drawn_early) != 0u && visible_last_frame;
+    return (!occluded && !drawn_early) ? face_count : 0u;
+}
+
+void main() {
+    View view = pc.globals.views[pc.view];
+    uint list_index = view.lists[pc.phase];
+    ListBuffer lists = pc.globals.lists;
+    uint batch_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    bool batch_valid = batch_index < lists.items[list_index].count;
+    uvec2 batch = batch_valid ? pc.globals.batches.items[lists.items[list_index].base + batch_index] : uvec2(0u);
+
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) { survivors = 0u; occluded_meshlets = 0u; payload.instance = batch.x; }
+    barrier();
+
+    uint meshlet_count = ((batch.y >> batch_count_shift) & 31u) + 1u;
+    if (batch_valid && lane < meshlet_count) {
+        uint meshlet = (batch.y & 0xFFFFu) + lane;
+        uint face_count = testMeshlet(view, batch, meshlet);
+        if (face_count != 0u) {
+            uint slot = atomicAdd(survivors, (face_count << 16u) | 1u) & 0xFFFFu;
+            payload.meshlets[slot] = meshlet;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint count = survivors & 0xFFFFu;
+    // EmitMeshTasksEXT is a workgroup collective: stay in uniform control flow after the barriers.
+    if (lane == 0u) {
+        StatsBuffer stats = pc.globals.stats;
+        if (occluded_meshlets > 0u) atomicAdd(stats.stats.occluded_meshlets, occluded_meshlets);
+        if (count > 0u) {
+            uint faces = survivors >> 16u;
+            if ((view.flags & view_shadow) != 0u) {
+                atomicAdd(stats.stats.shadow_meshlets, count);
+                atomicAdd(stats.stats.shadow_faces, faces);
+            } else {
+                atomicAdd(stats.stats.main_meshlets[pc.phase], count);
+                atomicAdd(stats.stats.main_faces[pc.phase], faces);
+            }
+        }
+    }
+    EmitMeshTasksEXT(count, 1u, 1u);
+}

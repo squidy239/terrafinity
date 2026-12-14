@@ -1,0 +1,83 @@
+#version 460 core
+#extension GL_EXT_mesh_shader : require
+
+#include "meshlet.glsl"
+#include "occlusion.glsl"
+
+// One lane per grass meshlet of a grass batch. A meshlet whose blades can show launches, per grass cell, enough
+// grass.mesh workgroups for the most blades any of the workgroup's cells can grow at its level of detail.
+
+layout(local_size_x = 32) in;
+
+taskPayloadSharedEXT GrassPayload payload;
+
+shared uint s_cell_count;
+// Workgroups per cell: the most any surviving meshlet needs.
+shared uint s_cell_groups;
+
+// The level of detail the meshlet's blades draw at, or -1 when none can show. Sets the meshlet's cell count and the
+// workgroups each of its cells needs.
+int testGrassMeshlet(View view, Instance instance, uint meshlet, out uint cell_count, out uint cell_groups) {
+    WordBuffer words = WordBuffer(pc.globals.faces);
+    uint header_word = instance.data_word + meshlet * meshlet_header_words;
+    HeaderInfo header = headerInfo(words.words[header_word + 2u]);
+    cell_count = header.face_count;
+    cell_groups = 0u;
+    // Top cells sort first (Mesher.grass_directions), so a meshlet whose first cell is a side holds only sides.
+    uint data_word = instance.data_word + words.words[header_word];
+    uint first_face = words.words[data_word + (header.palette_count + 1u) / 2u];
+    bool first_is_side = grassEntryDirection(grassCellEntry(data_word, first_face)) != grass_top_direction;
+    if (pc.globals.grass.side_grass == 0u && first_is_side) return -1;
+    uvec3 low, high;
+    boundsRange(words.words[header_word + 1u], low, high);
+
+    // The cells' blocks, `scale` blocks wide on a coarser chunk level, grown to hold every blade out of them.
+    vec3 relative = instanceRelative(instance, view);
+    float scale = instance.origin_scale.w;
+    vec3 box_min, box_max;
+    grassBox(relative + (vec3(low) - 0.5) * scale, relative + (vec3(high) + 0.5) * scale, box_min, box_max);
+    if (!boxInFrustum(view, box_min, box_max)) return -1;
+    float distance = length(clamp(vec3(0.0), box_min, box_max));
+    if (distance >= pc.globals.grass.radius) return -1;
+    // The pyramid exists only when the grass draws in the late pass, after the early pass's depth.
+    if ((view.flags & view_occlusion) != 0u && hizOccluded(view, box_min, box_max)) return -1;
+
+    uint lod = grassLod(distance);
+    int shift = grassShift(lod);
+    // grass.mesh rounds a cell's mean blade count up or down, so one blade past the mean covers every cell.
+    cell_groups = grassCellGroups(shift, uint(grassMeanBlades(shift, scale)) + 1u);
+    return int(lod);
+}
+
+void main() {
+    View view = pc.globals.views[pc.view];
+    ListBuffer lists = pc.globals.lists;
+    uint batch_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    bool batch_valid = batch_index < lists.items[grass_list].count;
+    uvec2 batch = batch_valid ? pc.globals.batches.items[lists.items[grass_list].base + batch_index] : uvec2(0u);
+
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) {
+        s_cell_count = 0u;
+        s_cell_groups = 0u;
+        payload.instance = batch.x;
+    }
+    barrier();
+
+    uint meshlet_count = ((batch.y >> batch_count_shift) & 31u) + 1u;
+    if (batch_valid && lane < meshlet_count) {
+        uint meshlet = (batch.y & 0xFFFFu) + lane;
+        uint cell_count, cell_groups;
+        int lod = testGrassMeshlet(view, pc.globals.instances.items[batch.x], meshlet, cell_count, cell_groups);
+        if (lod >= 0) {
+            atomicMax(s_cell_groups, cell_groups);
+            uint slot = atomicAdd(s_cell_count, cell_count);
+            for (uint cell = 0u; cell < cell_count; cell++) payload.cells[slot + cell] = meshlet | (cell << 16u) | (uint(lod) << 20u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // EmitMeshTasksEXT is a workgroup collective: stay in uniform control flow after the barriers.
+    EmitMeshTasksEXT(s_cell_count, s_cell_groups, 1u);
+}

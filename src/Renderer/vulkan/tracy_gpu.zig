@@ -25,7 +25,8 @@ pub const GpuProfiler = struct {
     vkalloc: *const vk.AllocationCallbacks = undefined,
     queue: tracy.GpuQueue = undefined,
     frames: [VulkanContext.max_frames_in_flight]FrameState = @splat(.{}),
-    enabled: bool = false,
+    /// Zones also emit debug-utils labels, so GPU debuggers such as Nsight show the passes without Tracy.
+    labels: bool = false,
 
     pub fn init(
         dev: DeviceProxy,
@@ -37,6 +38,7 @@ pub const GpuProfiler = struct {
         var self: GpuProfiler = .{
             .dev = dev,
             .vkalloc = vkalloc,
+            .labels = dev.wrapper.dispatch.vkCmdBeginDebugUtilsLabelEXT != null and dev.wrapper.dispatch.vkCmdEndDebugUtilsLabelEXT != null,
         };
         if (!tracy.enabled) return self;
 
@@ -56,7 +58,6 @@ pub const GpuProfiler = struct {
             .type = .vulkan,
             .name = "Vulkan graphics",
         });
-        self.enabled = true;
         return self;
     }
 
@@ -70,11 +71,11 @@ pub const GpuProfiler = struct {
     /// Resolves the previous use of a frame slot and makes its query range available
     /// for the command buffer that will be recorded into that slot.
     pub fn prepareFrame(self: *GpuProfiler, frame_index: u32) void {
-        if (!self.enabled) return;
+        if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
-        if (state.submitted and state.query_count > 0) self.resolveFrame(frame_index, state.query_count);
+        if (state.submitted) self.resolveFrame(frame_index, state.query_count);
 
         state.* = .{};
     }
@@ -82,16 +83,17 @@ pub const GpuProfiler = struct {
     /// Records the reset for a frame slot after its command buffer has begun. Host query
     /// reset is not enabled by the device, so every reused range is reset on the GPU.
     pub fn resetFrame(self: *GpuProfiler, cmd_buffer: vk.CommandBuffer, frame_index: u32) void {
-        if (!self.enabled) return;
+        if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
         self.dev.cmdResetQueryPool(cmd_buffer, self.query_pool, queryOffset(frame_index), queries_per_frame);
     }
 
     /// Commits the query records for a frame only after its graphics submission succeeds.
     pub fn markSubmitted(self: *GpuProfiler, frame_index: u32) void {
-        if (!self.enabled) return;
+        if (self.query_pool == .null_handle) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
-        self.frames[frame_index].submitted = self.frames[frame_index].query_count > 0;
+        const state = &self.frames[frame_index];
+        state.submitted = state.query_count > 0;
     }
 
     pub fn beginZone(
@@ -100,11 +102,14 @@ pub const GpuProfiler = struct {
         frame_index: u32,
         comptime location_options: tracy.SourceLocation.InitOptions,
     ) Zone {
-        if (!self.enabled) return .{};
+        if (self.labels) self.dev.cmdBeginDebugUtilsLabelEXT(cmd_buffer, &.{ .p_label_name = location_options.name.?, .color = @splat(0) });
+        const label_only: Zone = .{ .profiler = self, .cmd_buffer = cmd_buffer };
+        if (self.query_pool == .null_handle) return label_only;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
-        std.debug.assert(state.query_count + 2 <= queries_per_frame);
+        // Past the budget a write would land in the next frame's queries, so drop the zone instead.
+        if (state.query_count + 2 > queries_per_frame) return label_only;
         const query_id = queryOffset(frame_index) + state.query_count;
         state.query_count += 2;
 
@@ -112,17 +117,7 @@ pub const GpuProfiler = struct {
         self.dev.cmdWriteTimestamp2(cmd_buffer, timestamp_stage, self.query_pool, query_id);
         self.queue.beginZone(.{ .loc = location, .query_id = @intCast(query_id) });
 
-        return .{
-            .profiler = self,
-            .cmd_buffer = cmd_buffer,
-            .query_id = query_id + 1,
-            .active = true,
-        };
-    }
-
-    fn endZone(self: *GpuProfiler, cmd_buffer: vk.CommandBuffer, query_id: u32) void {
-        self.dev.cmdWriteTimestamp2(cmd_buffer, timestamp_stage, self.query_pool, query_id);
-        self.queue.endZone(@intCast(query_id));
+        return .{ .profiler = self, .cmd_buffer = cmd_buffer, .kind = .{ .timed = query_id + 1 } };
     }
 
     fn resolveFrame(self: *GpuProfiler, frame_index: u32, query_count: u32) void {
@@ -172,10 +167,7 @@ pub const GpuProfiler = struct {
         }, (&command_buffer)[0..1]);
         defer dev.freeCommandBuffers(command_pool, (&command_buffer)[0..1]);
 
-        try dev.beginCommandBuffer(command_buffer, &.{
-            .flags = .{ .one_time_submit = true },
-            .p_inheritance_info = null,
-        });
+        try dev.beginCommandBuffer(command_buffer, &.{ .flags = .{ .one_time_submit = true } });
         dev.cmdResetQueryPool(command_buffer, query_pool, 0, query_pool_count);
         dev.cmdWriteTimestamp2(command_buffer, .{ .top_of_pipe = true }, query_pool, bootstrap_query);
         try dev.endCommandBuffer(command_buffer);
@@ -184,16 +176,8 @@ pub const GpuProfiler = struct {
         defer dev.destroyFence(fence, vkalloc);
 
         const submit_info: vk.SubmitInfo2 = .{
-            .flags = .{},
-            .wait_semaphore_info_count = 0,
-            .p_wait_semaphore_infos = null,
             .command_buffer_info_count = 1,
-            .p_command_buffer_infos = (&vk.CommandBufferSubmitInfo{
-                .command_buffer = command_buffer,
-                .device_mask = 0,
-            })[0..1],
-            .signal_semaphore_info_count = 0,
-            .p_signal_semaphore_infos = null,
+            .p_command_buffer_infos = (&vk.CommandBufferSubmitInfo{ .command_buffer = command_buffer, .device_mask = 0 })[0..1],
         };
         try dev.queueSubmit2(queue, (&submit_info)[0..1], fence);
         _ = try dev.waitForFences((&fence)[0..1], .true, std.math.maxInt(u64));
@@ -213,14 +197,24 @@ pub const GpuProfiler = struct {
     }
 
     pub const Zone = struct {
-        profiler: ?*GpuProfiler = null,
-        cmd_buffer: ?vk.CommandBuffer = null,
-        query_id: u32 = 0,
-        active: bool = false,
+        profiler: *GpuProfiler,
+        cmd_buffer: vk.CommandBuffer,
+        // `.label_only` closes just the debug-utils label. `.timed` also closes the timestamp pair.
+        kind: union(enum) { label_only, timed: u32 } = .label_only,
 
         pub fn end(self: @This()) void {
-            if (!self.active) return;
-            self.profiler.?.endZone(self.cmd_buffer.?, self.query_id);
+            switch (self.kind) {
+                .label_only => {},
+                .timed => |query_id| {
+                    self.profiler.dev.cmdWriteTimestamp2(self.cmd_buffer, timestamp_stage, self.profiler.query_pool, query_id);
+                    self.profiler.queue.endZone(@intCast(query_id));
+                },
+            }
+            if (self.profiler.labels) self.profiler.dev.cmdEndDebugUtilsLabelEXT(self.cmd_buffer);
         }
     };
 };
+
+test {
+    std.testing.refAllDecls(@This());
+}

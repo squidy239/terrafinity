@@ -4,24 +4,23 @@ const tracy = @import("tracy");
 const vk = @import("vulkan");
 
 const DeviceProxy = vk.DeviceProxy;
-const Frustum = @import("Frustum.zig").Frustum;
 const VulkanContext = @import("../../VulkanContext.zig").VulkanContext;
 
 const near_plane: f32 = 0.01;
 
 pub const fullscreen_triangle_vertices: u32 = 3;
 
-/// View-projection and frustum of an origin-eye camera looking along the unit vector `front`.
-pub fn computeViewProjection(front: @Vector(3, f32), aspect: f32, fov_radians: f32) struct { projview: @Vector(16, f32), frustum: Frustum } {
-    const up_vec: zm.vec.Vec3f = .{ .data = .{ 0, 1, 0 } };
+/// View-projection of an origin-eye camera looking along the unit vector `front`.
+/// `front` must not be vertical: the camera's right axis is front × world up, which the sky shares.
+pub fn computeViewProjection(front: @Vector(3, f32), aspect: f32, fov_radians: f32) @Vector(16, f32) {
+    std.debug.assert(front[0] != 0 or front[2] != 0);
     const view = zm.matrix.Mat4f.lookAtRH(
-        .{ .data = @Vector(3, f32){ 0, 0, 0 } },
+        .{ .data = @splat(0) },
         .{ .data = front },
-        up_vec,
+        .{ .data = .{ 0, 1, 0 } },
     );
     const projection = makeInfReversedZProjRh(fov_radians, aspect, near_plane);
-    const projview: @Vector(16, f32) = @bitCast(projection.multiply(view).data);
-    return .{ .projview = projview, .frustum = Frustum.extractFrustumPlanes(projview) };
+    return @bitCast(projection.multiply(view).data);
 }
 
 fn makeInfReversedZProjRh(fov_y_radians: f32, aspect_w_by_h: f32, z_near: f32) zm.Mat4f {
@@ -43,16 +42,16 @@ pub const RenderTarget = struct {
 };
 
 pub fn destroyIfValid(dev: DeviceProxy, handle: anytype, vkalloc: *const vk.AllocationCallbacks) void {
-    const T = @TypeOf(handle.*);
     if (handle.* == .null_handle) return;
-    switch (T) {
+    switch (@TypeOf(handle.*)) {
         vk.ImageView => dev.destroyImageView(handle.*, vkalloc),
         vk.Pipeline => dev.destroyPipeline(handle.*, vkalloc),
         vk.PipelineLayout => dev.destroyPipelineLayout(handle.*, vkalloc),
         vk.DescriptorSetLayout => dev.destroyDescriptorSetLayout(handle.*, vkalloc),
         vk.DescriptorPool => dev.destroyDescriptorPool(handle.*, vkalloc),
         vk.Sampler => dev.destroySampler(handle.*, vkalloc),
-        else => @compileError("destroyIfValid: unsupported type " ++ @typeName(T)),
+        vk.QueryPool => dev.destroyQueryPool(handle.*, vkalloc),
+        else => @compileError("destroyIfValid: unsupported type " ++ @typeName(@TypeOf(handle.*))),
     }
     handle.* = .null_handle;
 }
@@ -73,18 +72,53 @@ pub fn destroyRenderTarget(vk_ctx: *const VulkanContext, rt: *RenderTarget) void
     destroyImageWithMemory(vk_ctx, &rt.image, &rt.memory);
 }
 
+/// The scene's color and depth targets, recreated with the swapchain. Every scene pass draws into them.
+pub const SceneTargets = struct {
+    color: RenderTarget = .{},
+    depth: RenderTarget = .{},
+    /// The depth aspect alone, which the transparent pass and Hi-Z sample.
+    depth_sampled_view: vk.ImageView = .null_handle,
+    depth_format: vk.Format = .undefined,
+    /// Multisampled targets drawn into and resolved to `color` and `depth`, or null while MSAA is off.
+    msaa: ?Msaa = null,
+
+    /// The multisampled scene targets.
+    pub const Msaa = struct {
+        color: RenderTarget,
+        depth: RenderTarget,
+        depth_resolve_mode: vk.ResolveModeFlags,
+    };
+
+    /// The image aspect flags that match `depth_format`.
+    pub fn depthAspectMask(self: *const SceneTargets) vk.ImageAspectFlags {
+        // Every candidate format except d32_sfloat carries stencil.
+        return .{ .depth = true, .stencil = self.depth_format != .d32_sfloat };
+    }
+
+    /// Destroys every target and clears the MSAA state.
+    pub fn destroy(self: *SceneTargets, vk_ctx: *const VulkanContext) void {
+        destroyRenderTarget(vk_ctx, &self.color);
+        destroyRenderTarget(vk_ctx, &self.depth);
+        destroyIfValid(vk_ctx.dev, &self.depth_sampled_view, &vk_ctx.vkalloc);
+        if (self.msaa) |*msaa| {
+            destroyRenderTarget(vk_ctx, &msaa.color);
+            destroyRenderTarget(vk_ctx, &msaa.depth);
+        }
+        self.msaa = null;
+    }
+};
+
 /// Allocates device-local memory for `create_info`, creates the image, and binds them.
-/// Shared by render targets, textures, and layered (shadow array, depth pyramid) images.
 pub fn allocateImageWithMemory(vk_ctx: *const VulkanContext, create_info: *const vk.ImageCreateInfo) !struct { vk.Image, vk.DeviceMemory } {
     const dev = vk_ctx.dev;
     const vkalloc = &vk_ctx.vkalloc;
-    var mem_reqs2: vk.MemoryRequirements2 = .{ .memory_requirements = undefined };
-    dev.getDeviceImageMemoryRequirements(&.{ .p_create_info = create_info, .plane_aspect = .{} }, &mem_reqs2);
-    const mem_reqs = mem_reqs2.memory_requirements;
+    var image_requirements: vk.MemoryRequirements2 = .{ .memory_requirements = undefined };
+    dev.getDeviceImageMemoryRequirements(&.{ .p_create_info = create_info, .plane_aspect = .{} }, &image_requirements);
+    const memory_requirements = image_requirements.memory_requirements;
 
     const alloc_info: vk.MemoryAllocateInfo = .{
-        .allocation_size = mem_reqs.size,
-        .memory_type_index = try findMemoryType(vk_ctx.mem_props, mem_reqs.memory_type_bits, .{ .device_local = true }),
+        .allocation_size = memory_requirements.size,
+        .memory_type_index = try findMemoryType(vk_ctx.mem_props, memory_requirements.memory_type_bits, .{ .device_local = true }),
     };
     const memory = try dev.allocateMemory(&alloc_info, vkalloc);
     errdefer dev.freeMemory(memory, vkalloc);
@@ -94,26 +128,31 @@ pub fn allocateImageWithMemory(vk_ctx: *const VulkanContext, create_info: *const
     return .{ image, memory };
 }
 
+inline fn subresourceRange(aspect: vk.ImageAspectFlags) vk.ImageSubresourceRange {
+    return .{
+        .aspect_mask = aspect,
+        .base_mip_level = 0,
+        .level_count = 1,
+        .base_array_layer = 0,
+        .layer_count = 1,
+    };
+}
+
 pub fn imageViewCreateInfo(image: vk.Image, format: vk.Format, aspect: vk.ImageAspectFlags) vk.ImageViewCreateInfo {
     return .{
         .image = image,
         .view_type = .@"2d",
         .format = format,
         .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
-        .subresource_range = .{
-            .aspect_mask = aspect,
-            .base_mip_level = 0,
-            .level_count = 1,
-            .base_array_layer = 0,
-            .layer_count = 1,
-        },
+        .subresource_range = subresourceRange(aspect),
     };
 }
 
+/// Converts a sample count to its `vk.SampleCountFlags` bit. An invalid count falls back to one sample.
 pub fn sampleCountToFlags(count: u32) vk.SampleCountFlags {
     // SampleCountFlags packs sample count N at bit log2(N).
-    if (count >= 1 and count <= 64 and std.math.isPowerOfTwo(count)) return @bitCast(count);
-    return .{ .@"1" = true };
+    if (count == 0 or count > 64 or !std.math.isPowerOfTwo(count)) return .{ .@"1" = true };
+    return @bitCast(count);
 }
 
 pub fn createImageWithMemory(vk_ctx: *const VulkanContext, extent: vk.Extent2D, format: vk.Format, usage: vk.ImageUsageFlags, aspect: vk.ImageAspectFlags, samples: vk.SampleCountFlags) !RenderTarget {
@@ -136,12 +175,12 @@ pub fn createImageWithMemory(vk_ctx: *const VulkanContext, extent: vk.Extent2D, 
     return target;
 }
 
-/// Represents a single VkBuffer allocation and its associated resources.
-/// raw_alloc is the full CPU-side backing allocation, used for range checks and cleanup.
+/// One VkBuffer allocation. raw_alloc is the full CPU allocation and `len` the usable range from the aligned base.
 const GpuBlock = struct {
     memory: vk.DeviceMemory,
     buffer: vk.Buffer,
     raw_alloc: []u8,
+    len: usize,
 };
 
 pub const MemoryPool = enum {
@@ -149,41 +188,17 @@ pub const MemoryPool = enum {
     cpu_to_gpu,
 };
 
-/// A direct backing allocator that creates one VkBuffer per allocation and
-/// destroys it on free. No sub-allocation, no free list — each allocation
-/// maps 1:1 to a VkBuffer and its backing VkDeviceMemory.
+/// A direct backing allocator: one VkBuffer per allocation, destroyed on free, no reuse.
 pub const VulkanBackingAllocator = struct {
-    dev: vk.DeviceProxy,
-    mem_props: vk.PhysicalDeviceMemoryProperties,
+    vk_ctx: *const VulkanContext,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
-
-    graphics_queue_family: u32,
-    transfer_queue_family: u32,
-
-    vkalloc: vk.AllocationCallbacks,
 
     blocks: std.enums.EnumArray(MemoryPool, std.AutoHashMapUnmanaged(usize, GpuBlock)) = .initFill(.empty),
     meta_allocator: std.mem.Allocator,
 
-    pub fn init(
-        dev: vk.DeviceProxy,
-        mem_props: vk.PhysicalDeviceMemoryProperties,
-        io: std.Io,
-        hashmap_allocator: std.mem.Allocator,
-        graphics_queue_family: u32,
-        transfer_queue_family: u32,
-        vkalloc: vk.AllocationCallbacks,
-    ) VulkanBackingAllocator {
-        return .{
-            .dev = dev,
-            .mem_props = mem_props,
-            .io = io,
-            .meta_allocator = hashmap_allocator,
-            .graphics_queue_family = graphics_queue_family,
-            .transfer_queue_family = transfer_queue_family,
-            .vkalloc = vkalloc,
-        };
+    pub fn init(vk_ctx: *const VulkanContext, io: std.Io, hashmap_allocator: std.mem.Allocator) VulkanBackingAllocator {
+        return .{ .vk_ctx = vk_ctx, .io = io, .meta_allocator = hashmap_allocator };
     }
 
     pub fn deinit(self: *VulkanBackingAllocator) void {
@@ -199,29 +214,25 @@ pub const VulkanBackingAllocator = struct {
         return .{
             .ptr = self,
             .vtable = switch (pool) {
-                .gpu_only => &gpu_only_vtable,
-                .cpu_to_gpu => &cpu_to_gpu_vtable,
+                inline else => |comptime_pool| poolVTable(comptime_pool),
             },
         };
     }
 
-    /// Returns the buffer and byte offset for a pointer into a block. The caller must own
-    /// the pointer. Serializes against allocBlock/freeBlock, which can reallocate the block
-    /// map mid-iteration.
+    /// Returns the buffer and byte offset for a pointer into a block. It serializes against allocBlock/freeBlock.
     pub fn getBufferAndOffset(self: *VulkanBackingAllocator, pool: MemoryPool, ptr: *anyopaque) struct { buffer: vk.Buffer, offset: vk.DeviceSize } {
         const addr = @intFromPtr(ptr);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var it = self.blocks.getPtr(pool).valueIterator();
-        while (it.next()) |block| {
-            const start = @intFromPtr(block.raw_alloc.ptr);
-            if (addr < start or addr >= start + block.raw_alloc.len) continue;
-            // gpu_only blocks have no real CPU mapping. Their alignment padding is a
-            // sentinel artifact of the dummy allocation, so the data always sits at
-            // buffer offset 0. cpu_to_gpu blocks share the mapping with the buffer,
-            // so the pointer delta is the true offset.
-            const offset: vk.DeviceSize = if (pool == .gpu_only) 0 else @intCast(addr - start);
-            return .{ .buffer = block.buffer, .offset = offset };
+        var it = self.blocks.getPtr(pool).iterator();
+        while (it.next()) |entry| {
+            const block = entry.value_ptr;
+            // Containment is the usable range from the aligned base, not raw_alloc whose padding would underflow.
+            const aligned_base = entry.key_ptr.*;
+            if (addr < aligned_base or addr >= aligned_base + block.len) continue;
+            // gpu_only's aligned base is the device base. cpu_to_gpu's byte 0 is the raw (unaligned) base.
+            const base = if (pool == .gpu_only) aligned_base else @intFromPtr(block.raw_alloc.ptr);
+            return .{ .buffer = block.buffer, .offset = @intCast(addr - base) };
         }
         std.debug.panic("Pointer 0x{x} is not part of any VulkanBackingAllocator block", .{addr});
     }
@@ -230,18 +241,20 @@ pub const VulkanBackingAllocator = struct {
         const zone = tracy.Zone.begin(.{ .src = @src(), .name = "VulkanBackingAllocator.allocBlock" });
         defer zone.end();
 
-        const alignment_bytes = alignment.toByteUnits();
-        const alloc_len = if (alignment_bytes > 1) len + alignment_bytes -| 1 else len;
-
+        // The padding lets the aligned base fit inside the block.
+        const alloc_len = len + alignment.toByteUnits() - 1;
+        const dev = self.vk_ctx.dev;
         const buffer, const memory, const mem_size = try self.createBufferWithMemory(pool, alloc_len);
-        errdefer self.dev.freeMemory(memory, &self.vkalloc);
-        errdefer self.dev.destroyBuffer(buffer, &self.vkalloc);
+        errdefer dev.freeMemory(memory, &self.vk_ctx.vkalloc);
+        errdefer dev.destroyBuffer(buffer, &self.vk_ctx.vkalloc);
 
         const raw_cpu: []u8 = if (pool == .cpu_to_gpu)
-            (@as([*]u8, @ptrCast(try self.dev.mapMemory(memory, 0, mem_size, .{}))))[0..mem_size]
+            (@as([*]u8, @ptrCast(try dev.mapMemory(memory, 0, mem_size, .{}))))[0..mem_size]
         else
-            try self.meta_allocator.alloc(u8, mem_size);
-        errdefer if (pool == .cpu_to_gpu) self.dev.unmapMemory(memory) else self.meta_allocator.free(raw_cpu);
+            // A gpu_only block's CPU range only supplies unique addresses. `rawAlloc` skips the safety fill, so its
+            // untouched pages stay uncommitted.
+            (self.meta_allocator.rawAlloc(mem_size, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..mem_size];
+        errdefer if (pool == .cpu_to_gpu) dev.unmapMemory(memory) else self.meta_allocator.rawFree(raw_cpu, .@"1", @returnAddress());
 
         const raw_addr = @intFromPtr(raw_cpu.ptr);
         const aligned_addr = alignment.forward(raw_addr);
@@ -253,14 +266,17 @@ pub const VulkanBackingAllocator = struct {
             .memory = memory,
             .buffer = buffer,
             .raw_alloc = raw_cpu,
+            .len = len,
         });
 
         return result;
     }
 
     fn createBufferWithMemory(self: *VulkanBackingAllocator, pool: MemoryPool, len: usize) !struct { vk.Buffer, vk.DeviceMemory, usize } {
-        const queue_family_indices: [2]u32 = .{ self.graphics_queue_family, self.transfer_queue_family };
-        const is_concurrent = self.graphics_queue_family != self.transfer_queue_family;
+        const dev = self.vk_ctx.dev;
+        const vkalloc = &self.vk_ctx.vkalloc;
+        const queue_family_indices: [2]u32 = .{ self.vk_ctx.queue_family_index, self.vk_ctx.transfer_queue_family_index };
+        const is_concurrent = queue_family_indices[0] != queue_family_indices[1];
 
         const buffer_info: vk.BufferCreateInfo = .{
             .size = len,
@@ -269,36 +285,36 @@ pub const VulkanBackingAllocator = struct {
                 .transfer_dst = true,
                 .shader_device_address = true,
                 .storage_buffer = true,
+                .uniform_buffer = true,
                 .indirect_buffer = true,
-                .vertex_buffer = true,
             },
             .sharing_mode = if (is_concurrent) .concurrent else .exclusive,
             .queue_family_index_count = if (is_concurrent) 2 else 0,
-            .p_queue_family_indices = if (is_concurrent) queue_family_indices[0..2].ptr else null,
+            .p_queue_family_indices = if (is_concurrent) &queue_family_indices else null,
         };
 
-        const buffer = try self.dev.createBuffer(&buffer_info, &self.vkalloc);
-        errdefer self.dev.destroyBuffer(buffer, &self.vkalloc);
+        const buffer = try dev.createBuffer(&buffer_info, vkalloc);
+        errdefer dev.destroyBuffer(buffer, vkalloc);
 
-        var mem_requirements: vk.MemoryRequirements2 = .{ .memory_requirements = undefined };
-        self.dev.getDeviceBufferMemoryRequirements(&.{ .p_create_info = &buffer_info }, &mem_requirements);
-        const mem_reqs = mem_requirements.memory_requirements;
+        var requirements: vk.MemoryRequirements2 = .{ .memory_requirements = undefined };
+        dev.getDeviceBufferMemoryRequirements(&.{ .p_create_info = &buffer_info }, &requirements);
+        const memory_requirements = requirements.memory_requirements;
 
         const required_flags = switch (pool) {
             .gpu_only => vk.MemoryPropertyFlags{ .device_local = true },
             .cpu_to_gpu => vk.MemoryPropertyFlags{ .host_visible = true, .host_coherent = true },
         };
-        const mem_type = try findMemoryType(self.mem_props, mem_reqs.memory_type_bits, required_flags);
+        const memory_type = try findMemoryType(self.vk_ctx.mem_props, memory_requirements.memory_type_bits, required_flags);
 
-        const memory = try self.dev.allocateMemory(&.{
-            .allocation_size = mem_reqs.size,
-            .memory_type_index = mem_type,
+        const memory = try dev.allocateMemory(&.{
+            .allocation_size = memory_requirements.size,
+            .memory_type_index = memory_type,
             .p_next = @ptrCast(&vk.MemoryAllocateFlagsInfo{ .flags = .{ .device_address = true }, .device_mask = 0 }),
-        }, &self.vkalloc);
-        errdefer self.dev.freeMemory(memory, &self.vkalloc);
-        try self.dev.bindBufferMemory(buffer, memory, 0);
+        }, vkalloc);
+        errdefer dev.freeMemory(memory, vkalloc);
+        try dev.bindBufferMemory(buffer, memory, 0);
 
-        return .{ buffer, memory, mem_reqs.size };
+        return .{ buffer, memory, memory_requirements.size };
     }
 
     fn freeBlock(self: *VulkanBackingAllocator, pool: MemoryPool, buf: []u8) void {
@@ -306,17 +322,14 @@ pub const VulkanBackingAllocator = struct {
         defer zone.end();
 
         self.mutex.lockUncancelable(self.io);
-        const fetch_result = self.blocks.getPtr(pool).fetchRemove(@intFromPtr(buf.ptr)) orelse {
-            self.mutex.unlock(self.io);
-            std.debug.panic("VulkanBackingAllocator.freeBlock: Double-free or invalid pointer free detected on: {*}", .{buf.ptr});
-        };
+        const removed = self.blocks.getPtr(pool).fetchRemove(@intFromPtr(buf.ptr));
         self.mutex.unlock(self.io);
-
-        const block = fetch_result.value;
-        self.dev.destroyBuffer(block.buffer, &self.vkalloc);
-        if (pool == .cpu_to_gpu) self.dev.unmapMemory(block.memory);
-        self.dev.freeMemory(block.memory, &self.vkalloc);
-        if (pool == .gpu_only) self.meta_allocator.free(block.raw_alloc);
+        const block = (removed orelse std.debug.panic("VulkanBackingAllocator.freeBlock: Double-free or invalid pointer free detected on: {*}", .{buf.ptr})).value;
+        const dev = self.vk_ctx.dev;
+        dev.destroyBuffer(block.buffer, &self.vk_ctx.vkalloc);
+        if (pool == .cpu_to_gpu) dev.unmapMemory(block.memory);
+        dev.freeMemory(block.memory, &self.vk_ctx.vkalloc);
+        if (pool == .gpu_only) self.meta_allocator.rawFree(block.raw_alloc, .@"1", @returnAddress());
     }
 };
 
@@ -331,60 +344,33 @@ pub fn findMemoryType(mem_props: vk.PhysicalDeviceMemoryProperties, type_filter:
     return error.MemoryTypeNotFound;
 }
 
-fn allocPool(ctx: *anyopaque, pool: MemoryPool, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
-    const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
-    const slice = self.allocBlock(pool, len, alignment) catch |err| {
-        std.log.err("VulkanBackingAllocator: alloc({s}) of size {d} failed: {any}", .{ @tagName(pool), len, err });
-        return null;
-    };
-    return slice.ptr;
+/// The allocator vtable of one pool. Blocks never resize or remap.
+fn poolVTable(comptime pool: MemoryPool) *const std.mem.Allocator.VTable {
+    return &struct {
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        };
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
+            const slice = self.allocBlock(pool, len, alignment) catch |err| {
+                std.log.err("VulkanBackingAllocator: alloc({s}) of size {d} failed: {any}", .{ @tagName(pool), len, err });
+                return null;
+            };
+            return slice.ptr;
+        }
+
+        fn free(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
+            const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
+            self.freeBlock(pool, buf);
+        }
+    }.vtable;
 }
 
-fn freePool(ctx: *anyopaque, pool: MemoryPool, buf: []u8) void {
-    const self: *VulkanBackingAllocator = @ptrCast(@alignCast(ctx));
-    self.freeBlock(pool, buf);
-}
-
-fn allocGpuOnly(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    return allocPool(ctx, .gpu_only, len, alignment);
-}
-
-fn allocCpuToGpu(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-    return allocPool(ctx, .cpu_to_gpu, len, alignment);
-}
-
-fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
-    return false;
-}
-
-fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-    return null;
-}
-
-fn freeGpuOnly(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
-    freePool(ctx, .gpu_only, buf);
-}
-
-fn freeCpuToGpu(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
-    freePool(ctx, .cpu_to_gpu, buf);
-}
-
-const gpu_only_vtable = std.mem.Allocator.VTable{
-    .alloc = allocGpuOnly,
-    .resize = resize,
-    .remap = remap,
-    .free = freeGpuOnly,
-};
-
-const cpu_to_gpu_vtable = std.mem.Allocator.VTable{
-    .alloc = allocCpuToGpu,
-    .resize = resize,
-    .remap = remap,
-    .free = freeCpuToGpu,
-};
-
-/// Image barrier over an explicit subresource range (any layers/mips), shared by the
-/// single-layer `makeImageBarrier2` and the layered shadow-array barriers.
+/// Image barrier over an explicit subresource range, shared by the single-layer and layered barriers.
 pub fn imageBarrier2Range(
     image: vk.Image,
     range: vk.ImageSubresourceRange,
@@ -421,13 +407,7 @@ pub fn makeImageBarrier2(
 ) vk.ImageMemoryBarrier2 {
     return imageBarrier2Range(
         image,
-        .{
-            .aspect_mask = aspect,
-            .base_mip_level = 0,
-            .level_count = 1,
-            .base_array_layer = 0,
-            .layer_count = 1,
-        },
+        subresourceRange(aspect),
         old_layout,
         new_layout,
         src_stage,
@@ -459,12 +439,22 @@ pub fn makeBufferBarrier2(
     };
 }
 
-/// The barrier slice must outlive the cmdPipelineBarrier2 call below. Recording consumes
-/// the slice synchronously, so do not extract the DependencyInfo and defer the call.
+/// A global memory barrier: every resource the stages touch.
+pub fn memoryBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, src_stage: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst_stage: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) void {
+    const barrier: vk.MemoryBarrier2 = .{ .src_stage_mask = src_stage, .src_access_mask = src_access, .dst_stage_mask = dst_stage, .dst_access_mask = dst_access };
+    pipelineBarrier(cmd, dev, vk.MemoryBarrier2, (&barrier)[0..1]);
+}
+
+pub fn imageBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, barrier: vk.ImageMemoryBarrier2) void {
+    pipelineBarrier(cmd, dev, vk.ImageMemoryBarrier2, (&barrier)[0..1]);
+}
+
+/// The barrier slice must outlive the cmdPipelineBarrier2 call: recording consumes it synchronously.
 pub fn pipelineBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, comptime barrier_type: type, barriers: []const barrier_type) void {
     const info: vk.DependencyInfo = switch (barrier_type) {
         vk.ImageMemoryBarrier2 => .{ .image_memory_barrier_count = @intCast(barriers.len), .p_image_memory_barriers = barriers.ptr },
         vk.BufferMemoryBarrier2 => .{ .buffer_memory_barrier_count = @intCast(barriers.len), .p_buffer_memory_barriers = barriers.ptr },
+        vk.MemoryBarrier2 => .{ .memory_barrier_count = @intCast(barriers.len), .p_memory_barriers = barriers.ptr },
         else => @compileError("pipelineBarrier: unsupported type " ++ @typeName(barrier_type)),
     };
     dev.cmdPipelineBarrier2(cmd, &info);
@@ -519,20 +509,14 @@ pub fn renderingAttachmentColor(view: vk.ImageView, load_op: vk.AttachmentLoadOp
 }
 
 pub fn renderingAttachmentColorResolve(msaa_view: vk.ImageView, resolve_view: vk.ImageView, load_op: vk.AttachmentLoadOp, clear_color: [4]f32) vk.RenderingAttachmentInfo {
-    return .{
-        .image_view = msaa_view,
-        .image_layout = .color_attachment_optimal,
-        .resolve_mode = .{ .average = true },
-        .resolve_image_view = resolve_view,
-        .resolve_image_layout = .color_attachment_optimal,
-        .load_op = load_op,
-        .store_op = .store,
-        .clear_value = .{ .color = .{ .float_32 = clear_color } },
-    };
+    var attachment = renderingAttachmentColor(msaa_view, load_op, clear_color);
+    attachment.resolve_mode = .{ .average = true };
+    attachment.resolve_image_view = resolve_view;
+    attachment.resolve_image_layout = .color_attachment_optimal;
+    return attachment;
 }
 
-/// Depth attachment builder. `clear_depth` applies when `load_op` is `.clear`.
-/// The shadow pass clears to far = 1.0 in standard depth. The main passes use 0.0.
+/// Depth attachment builder. `clear_depth` applies when `load_op` is `.clear` (shadow clears to 1.0).
 pub fn renderingAttachmentDepth(view: vk.ImageView, layout: vk.ImageLayout, load_op: vk.AttachmentLoadOp, clear_depth: f32) vk.RenderingAttachmentInfo {
     return .{
         .image_view = view,
@@ -546,16 +530,11 @@ pub fn renderingAttachmentDepth(view: vk.ImageView, layout: vk.ImageLayout, load
 }
 
 pub fn renderingAttachmentDepthResolve(msaa_view: vk.ImageView, resolve_view: vk.ImageView, layout: vk.ImageLayout, load_op: vk.AttachmentLoadOp, clear_depth: f32, resolve_mode: vk.ResolveModeFlags) vk.RenderingAttachmentInfo {
-    return .{
-        .image_view = msaa_view,
-        .image_layout = layout,
-        .resolve_mode = resolve_mode,
-        .resolve_image_view = resolve_view,
-        .resolve_image_layout = .depth_stencil_attachment_optimal,
-        .load_op = load_op,
-        .store_op = .store,
-        .clear_value = .{ .depth_stencil = .{ .depth = clear_depth, .stencil = 0 } },
-    };
+    var attachment = renderingAttachmentDepth(msaa_view, layout, load_op, clear_depth);
+    attachment.resolve_mode = resolve_mode;
+    attachment.resolve_image_view = resolve_view;
+    attachment.resolve_image_layout = .depth_stencil_attachment_optimal;
+    return attachment;
 }
 
 pub fn renderingInfo(
@@ -563,8 +542,17 @@ pub fn renderingInfo(
     color_attachments: []const vk.RenderingAttachmentInfo,
     depth_attachment: ?*const vk.RenderingAttachmentInfo,
 ) vk.RenderingInfo {
+    return renderingInfoArea(.{ .offset = .{ .x = 0, .y = 0 }, .extent = extent }, color_attachments, depth_attachment);
+}
+
+/// Like `renderingInfo`, limited to `area` of the attachments.
+pub fn renderingInfoArea(
+    area: vk.Rect2D,
+    color_attachments: []const vk.RenderingAttachmentInfo,
+    depth_attachment: ?*const vk.RenderingAttachmentInfo,
+) vk.RenderingInfo {
     return .{
-        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = extent },
+        .render_area = area,
         .layer_count = 1,
         .view_mask = 0,
         .color_attachment_count = @intCast(color_attachments.len),
@@ -573,35 +561,34 @@ pub fn renderingInfo(
     };
 }
 
-pub const DepthDynamicState = struct {
+const DepthDynamicState = struct {
     compare_op: vk.CompareOp,
     write: bool,
 };
 
-/// Sets every state `buildGraphicsPipeline` leaves dynamic: viewport and scissor over
-/// `extent`, the cull mode, and, for pipelines with a depth attachment, `depth`.
+/// Sets the states `buildGraphicsPipeline` leaves dynamic: viewport/scissor, cull mode, and depth.
 pub fn setDynamicState(dev: DeviceProxy, cmd: vk.CommandBuffer, extent: vk.Extent2D, cull_mode: vk.CullModeFlags, depth: ?DepthDynamicState) void {
+    setDynamicStateArea(dev, cmd, .{ .offset = .{ .x = 0, .y = 0 }, .extent = extent }, cull_mode, depth);
+}
+
+/// Like `setDynamicState`, with the viewport and scissor covering only `area`.
+pub fn setDynamicStateArea(dev: DeviceProxy, cmd: vk.CommandBuffer, area: vk.Rect2D, cull_mode: vk.CullModeFlags, depth: ?DepthDynamicState) void {
     dev.cmdSetViewport(cmd, 0, (&vk.Viewport{
-        .x = 0.0,
-        .y = 0.0,
-        .width = @floatFromInt(extent.width),
-        .height = @floatFromInt(extent.height),
+        .x = @floatFromInt(area.offset.x),
+        .y = @floatFromInt(area.offset.y),
+        .width = @floatFromInt(area.extent.width),
+        .height = @floatFromInt(area.extent.height),
         .min_depth = 0.0,
         .max_depth = 1.0,
     })[0..1]);
-    dev.cmdSetScissor(cmd, 0, (&vk.Rect2D{
-        .offset = .{ .x = 0, .y = 0 },
-        .extent = extent,
-    })[0..1]);
+    dev.cmdSetScissor(cmd, 0, (&area)[0..1]);
     dev.cmdSetCullMode(cmd, cull_mode);
     const depth_state = depth orelse return;
     dev.cmdSetDepthCompareOp(cmd, depth_state.compare_op);
     dev.cmdSetDepthWriteEnable(cmd, vk.Bool32.fromBool(depth_state.write));
 }
 
-/// GPU-immediate helper: allocate a one-shot command buffer from a shared transient pool,
-/// record, submit on the graphics queue, and wait on a reusable fence. Used for one-off
-/// uploads and buffer copies that must complete synchronously.
+/// GPU-immediate helper: a one-shot command buffer, submitted on the graphics queue, waited on a fence.
 pub const SingleTime = struct {
     vk_ctx: *VulkanContext,
     /// Guards `vk_ctx.upload_command_pool`, which needs external synchronization. Leaf lock.
@@ -656,9 +643,9 @@ pub const SingleTime = struct {
         _ = try dev.waitForFences((&self.fence)[0..1], .true, std.math.maxInt(u64));
     }
 
-    pub fn end(self: *SingleTime, io: std.Io, cmd: vk.CommandBuffer) !void {
-        self.vk_ctx.queue_mutex.lockUncancelable(io);
-        defer self.vk_ctx.queue_mutex.unlock(io);
+    pub fn end(self: *SingleTime, cmd: vk.CommandBuffer) !void {
+        self.vk_ctx.queue_mutex.lockUncancelable(self.io);
+        defer self.vk_ctx.queue_mutex.unlock(self.io);
         try self.endLocked(cmd);
     }
 };
@@ -678,9 +665,8 @@ pub fn createShaderModule(vk_ctx: *const VulkanContext, spv: []const u32) !vk.Sh
     }, &vk_ctx.vkalloc);
 }
 
-/// Sampler options that vary between call sites. `createSampler` fixes the other fields
-/// for the common case: clamped sampling of an image in a fragment shader.
-pub const SamplerOptions = struct {
+/// Sampler options that vary between call sites. `createSampler` fixes the rest for clamped image sampling.
+const SamplerOptions = struct {
     mag_filter: vk.Filter = .linear,
     min_filter: vk.Filter = .linear,
     mipmap_mode: vk.SamplerMipmapMode = .linear,
@@ -725,19 +711,18 @@ pub const opaque_blend_attachment: vk.PipelineColorBlendAttachmentState = .{
     .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
 };
 
-pub const DepthBias = struct {
+const DepthBias = struct {
     constant: f32 = 0,
     slope: f32 = 0,
     clamp: f32 = 0,
 };
 
-/// Graphics pipeline state that varies between passes. Cull mode, viewport, and scissor
-/// are always dynamic. Depth compare and write become dynamic too when `depth_format` is
-/// not `.undefined`. Record sites set them with `setDynamicState`.
-pub const GraphicsPipelineDesc = struct {
-    vert_module: vk.ShaderModule,
+/// Graphics pipeline state that varies between passes. Cull, viewport, and scissor are always dynamic.
+const GraphicsPipelineDesc = struct {
+    geometry: Geometry,
     /// Null builds a depth-only pipeline. Pair it with empty `color_formats`.
     frag_module: ?vk.ShaderModule = null,
+    frag_specialization: ?*const vk.SpecializationInfo = null,
     color_formats: []const vk.Format = &.{},
     /// One entry per `color_formats` entry.
     blend_attachments: []const vk.PipelineColorBlendAttachmentState = &.{},
@@ -745,20 +730,29 @@ pub const GraphicsPipelineDesc = struct {
     depth_format: vk.Format = .undefined,
     depth_test: bool = false,
     layout: vk.PipelineLayout,
-    vertex_input: vk.PipelineVertexInputStateCreateInfo = .{},
-    topology: vk.PrimitiveTopology = .triangle_list,
     samples: vk.SampleCountFlags = .{ .@"1" = true },
     depth_bias: ?DepthBias = null,
     depth_clamp: bool = false,
 };
 
+/// The stages that produce primitives: a vertex shader, or a task and mesh shader pair.
+pub const Geometry = union(enum) {
+    vertex: vk.ShaderModule,
+    mesh: struct {
+        task_module: vk.ShaderModule,
+        mesh_module: vk.ShaderModule,
+        mesh_specialization: ?*const vk.SpecializationInfo = null,
+    },
+};
+
 pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelineDesc) !vk.Pipeline {
     const zone = tracy.Zone.begin(.{ .src = @src(), .name = "createGraphicsPipeline" });
     defer zone.end();
-    const piasci: vk.PipelineInputAssemblyStateCreateInfo = .{ .topology = desc.topology, .primitive_restart_enable = .false };
-    const pvsci: vk.PipelineViewportStateCreateInfo = .{ .viewport_count = 1, .scissor_count = 1 };
+    const input_assembly: vk.PipelineInputAssemblyStateCreateInfo = .{ .topology = .triangle_list, .primitive_restart_enable = .false };
+    const vertex_input: vk.PipelineVertexInputStateCreateInfo = .{};
+    const viewport_state: vk.PipelineViewportStateCreateInfo = .{ .viewport_count = 1, .scissor_count = 1 };
     const bias = desc.depth_bias orelse DepthBias{};
-    const prsci: vk.PipelineRasterizationStateCreateInfo = .{
+    const rasterization_state: vk.PipelineRasterizationStateCreateInfo = .{
         .depth_clamp_enable = vk.Bool32.fromBool(desc.depth_clamp),
         .rasterizer_discard_enable = .false,
         .polygon_mode = .fill,
@@ -770,26 +764,36 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .depth_bias_slope_factor = bias.slope,
         .line_width = 1,
     };
-    const pmsci: vk.PipelineMultisampleStateCreateInfo = .{
+    const multisample_state: vk.PipelineMultisampleStateCreateInfo = .{
         .rasterization_samples = desc.samples,
         .sample_shading_enable = .false,
         .min_sample_shading = 1,
         .alpha_to_coverage_enable = .false,
         .alpha_to_one_enable = .false,
     };
-    // Compare op and write enable are placeholders: the pipeline makes both dynamic.
-    const pdssci: vk.PipelineDepthStencilStateCreateInfo = .{
+    const depth_format = desc.depth_format;
+    // Compare op and write are placeholders (both dynamic). Stencil stays disabled but Vulkan still reads it, so hand a no-op.
+    const no_stencil: vk.StencilOpState = .{
+        .fail_op = .keep,
+        .pass_op = .keep,
+        .depth_fail_op = .keep,
+        .compare_op = .always,
+        .compare_mask = 0,
+        .write_mask = 0,
+        .reference = 0,
+    };
+    const depth_stencil_state: vk.PipelineDepthStencilStateCreateInfo = .{
         .depth_test_enable = vk.Bool32.fromBool(desc.depth_test),
         .depth_write_enable = .false,
         .depth_compare_op = .always,
         .depth_bounds_test_enable = .false,
         .stencil_test_enable = .false,
-        .front = undefined,
-        .back = undefined,
+        .front = no_stencil,
+        .back = no_stencil,
         .min_depth_bounds = 0.0,
         .max_depth_bounds = 1.0,
     };
-    const pcbsci: vk.PipelineColorBlendStateCreateInfo = .{
+    const color_blend_state: vk.PipelineColorBlendStateCreateInfo = .{
         .logic_op_enable = .false,
         .logic_op = .copy,
         .attachment_count = @intCast(desc.blend_attachments.len),
@@ -797,29 +801,42 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .blend_constants = .{ 0, 0, 0, 0 },
     };
 
-    const has_depth = desc.depth_format != .undefined;
-    // The pipeline makes these states dynamic. The caller sets them with `setDynamicState`.
-    // Vulkan reads only the first dynamic_state_count entries.
+    const has_depth = depth_format != .undefined;
+    // The caller sets these dynamic states via `setDynamicState`. Vulkan reads only the first count.
     const dyn_states: [5]vk.DynamicState = .{ .viewport, .scissor, .cull_mode, .depth_compare_op, .depth_write_enable };
     const dyn: vk.PipelineDynamicStateCreateInfo = .{
         .dynamic_state_count = if (has_depth) 5 else 3,
-        .p_dynamic_states = dyn_states[0..].ptr,
+        .p_dynamic_states = &dyn_states,
     };
 
-    // A depth-only pipeline submits just the first (vertex) stage.
-    const stage_count: u32 = if (desc.frag_module != null) 2 else 1;
-    const pssci: [2]vk.PipelineShaderStageCreateInfo = .{
-        shaderStageCreateInfo(.{ .vertex = true }, desc.vert_module),
-        shaderStageCreateInfo(.{ .fragment = true }, desc.frag_module orelse .null_handle),
-    };
+    // A depth-only pipeline submits just the geometry stages.
+    var shader_stages: [3]vk.PipelineShaderStageCreateInfo = undefined;
+    var stage_count: u32 = 0;
+    switch (desc.geometry) {
+        .vertex => |module| {
+            shader_stages[0] = shaderStageCreateInfo(.{ .vertex = true }, module);
+            stage_count = 1;
+        },
+        .mesh => |mesh| {
+            shader_stages[0] = shaderStageCreateInfo(.{ .task_ext = true }, mesh.task_module);
+            shader_stages[1] = shaderStageCreateInfo(.{ .mesh_ext = true }, mesh.mesh_module);
+            shader_stages[1].p_specialization_info = mesh.mesh_specialization;
+            stage_count = 2;
+        },
+    }
+    if (desc.frag_module) |module| {
+        shader_stages[stage_count] = shaderStageCreateInfo(.{ .fragment = true }, module);
+        shader_stages[stage_count].p_specialization_info = desc.frag_specialization;
+        stage_count += 1;
+    }
+    const uses_vertex_input = desc.geometry == .vertex;
 
     var pipeline_feedback: vk.PipelineCreationFeedback = .{ .flags = .{}, .duration = 0 };
-    var stage_feedbacks: [2]vk.PipelineCreationFeedback = @splat(.{ .flags = .{}, .duration = 0 });
+    var stage_feedbacks: [3]vk.PipelineCreationFeedback = @splat(.{ .flags = .{}, .duration = 0 });
     var feedback_info: vk.PipelineCreationFeedbackCreateInfo = .{ .p_pipeline_creation_feedback = &pipeline_feedback, .pipeline_stage_creation_feedback_count = stage_count, .p_pipeline_stage_creation_feedbacks = &stage_feedbacks };
 
-    const depth_format = desc.depth_format;
     const stencil_format: vk.Format = if (depth_format == .d32_sfloat_s8_uint or depth_format == .d24_unorm_s8_uint) depth_format else .undefined;
-    const rendering_info: vk.PipelineRenderingCreateInfo = .{
+    const rendering_create_info: vk.PipelineRenderingCreateInfo = .{
         .p_next = if (vk_ctx.pipeline_creation_feedback) @ptrCast(&feedback_info) else null,
         .view_mask = 0,
         .color_attachment_count = @intCast(desc.color_formats.len),
@@ -827,29 +844,29 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .depth_attachment_format = depth_format,
         .stencil_attachment_format = stencil_format,
     };
-    const gpci: vk.GraphicsPipelineCreateInfo = .{
-        .p_next = @ptrCast(&rendering_info),
+    const pipeline_info: vk.GraphicsPipelineCreateInfo = .{
+        .p_next = @ptrCast(&rendering_create_info),
         .stage_count = stage_count,
-        .p_stages = &pssci,
-        .p_vertex_input_state = &desc.vertex_input,
-        .p_input_assembly_state = &piasci,
-        .p_viewport_state = &pvsci,
-        .p_rasterization_state = &prsci,
-        .p_multisample_state = &pmsci,
-        .p_depth_stencil_state = if (has_depth) &pdssci else null,
-        .p_color_blend_state = if (desc.blend_attachments.len > 0) &pcbsci else null,
+        .p_stages = &shader_stages,
+        .p_vertex_input_state = if (uses_vertex_input) &vertex_input else null,
+        .p_input_assembly_state = if (uses_vertex_input) &input_assembly else null,
+        .p_viewport_state = &viewport_state,
+        .p_rasterization_state = &rasterization_state,
+        .p_multisample_state = &multisample_state,
+        .p_depth_stencil_state = if (has_depth) &depth_stencil_state else null,
+        .p_color_blend_state = if (desc.blend_attachments.len > 0) &color_blend_state else null,
         .p_dynamic_state = &dyn,
         .layout = desc.layout,
         .subpass = 0,
         .base_pipeline_index = -1,
     };
     var pipeline: vk.Pipeline = undefined;
-    const result = try vk_ctx.dev.createGraphicsPipelines(.null_handle, (&gpci)[0..1], &vk_ctx.vkalloc, (&pipeline)[0..1]);
+    const result = try vk_ctx.dev.createGraphicsPipelines(.null_handle, (&pipeline_info)[0..1], &vk_ctx.vkalloc, (&pipeline)[0..1]);
     if (result != .success) return error.PipelineCreationFailed;
 
     if (vk_ctx.pipeline_creation_feedback and pipeline_feedback.flags.valid) {
         std.log.debug("Vulkan: Pipeline compilation took {d:.3} ms (cached: {})", .{
-            @as(f64, @floatFromInt(pipeline_feedback.duration)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pipeline_feedback.duration)) / std.time.ns_per_ms,
             pipeline_feedback.flags.application_pipeline_cache_hit,
         });
     }
@@ -861,31 +878,22 @@ pub fn createDescriptorSetLayout(dev: DeviceProxy, vkalloc: *const vk.Allocation
     return dev.createDescriptorSetLayout(&.{ .flags = flags, .binding_count = @intCast(bindings.len), .p_bindings = bindings.ptr }, vkalloc);
 }
 
-/// Destroys a per-frame descriptor pool and frees its descriptor-set array.
-pub fn destroyFrameDescriptorResources(dev: DeviceProxy, allocator: std.mem.Allocator, vkalloc: *const vk.AllocationCallbacks, pool: *vk.DescriptorPool, sets: *[]vk.DescriptorSet) void {
-    destroyIfValid(dev, pool, vkalloc);
-    if (sets.*.len > 0) {
-        allocator.free(sets.*);
-        sets.* = &.{};
+test "computeViewProjection right axis follows yaw at any pitch" {
+    const yaws: [4]f32 = .{ 0, 37, 145, 290 };
+    const pitches: [5]f32 = .{ -89.9, -60, 0, 89, 89.9 };
+    for (yaws) |yaw_degrees| {
+        const yaw = std.math.degreesToRadians(yaw_degrees);
+        for (pitches) |pitch_degrees| {
+            const pitch = std.math.degreesToRadians(pitch_degrees);
+            const front: @Vector(3, f32) = .{ @sin(yaw) * @cos(pitch), @sin(pitch), @cos(yaw) * @cos(pitch) };
+            const projview = computeViewProjection(front, 1.6, std.math.degreesToRadians(90.0));
+            // Row 0 is the right axis scaled by the projection: it must not roll as the view nears vertical.
+            const right: @Vector(3, f32) = .{ projview[0], projview[1], projview[2] };
+            const unit_right = right / @as(@Vector(3, f32), @splat(@sqrt(@reduce(.Add, right * right))));
+            const expected: @Vector(3, f32) = .{ -@cos(yaw), 0, @sin(yaw) };
+            for (@as([3]f32, expected), @as([3]f32, unit_right)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+        }
     }
-}
-
-pub fn createFrameDescriptorPool(dev: DeviceProxy, allocator: std.mem.Allocator, vkalloc: *const vk.AllocationCallbacks, pool: *vk.DescriptorPool, layout: vk.DescriptorSetLayout, sets: *[]vk.DescriptorSet, pool_sizes: []const vk.DescriptorPoolSize) !void {
-    const num_frames = VulkanContext.max_frames_in_flight;
-    pool.* = try dev.createDescriptorPool(&.{ .max_sets = @intCast(num_frames), .pool_size_count = @intCast(pool_sizes.len), .p_pool_sizes = pool_sizes.ptr }, vkalloc);
-    errdefer if (pool.* != .null_handle) {
-        dev.destroyDescriptorPool(pool.*, vkalloc);
-        pool.* = .null_handle;
-    };
-
-    sets.* = try allocator.alloc(vk.DescriptorSet, num_frames);
-    errdefer {
-        allocator.free(sets.*);
-        sets.* = &.{};
-    }
-
-    const layouts: [VulkanContext.max_frames_in_flight]vk.DescriptorSetLayout = @splat(layout);
-    try dev.allocateDescriptorSets(&.{ .descriptor_pool = pool.*, .descriptor_set_count = @intCast(num_frames), .p_set_layouts = &layouts }, sets.*.ptr);
 }
 
 test "VulkanBackingAllocator alloc and free both pools" {
@@ -903,7 +911,7 @@ test "VulkanBackingAllocator alloc and free both pools" {
     const vk_ctx = try VulkanContext.init(std.testing.allocator, &window);
     defer vk_ctx.deinit(std.testing.io);
 
-    var backing = VulkanBackingAllocator.init(vk_ctx.dev, vk_ctx.mem_props, std.testing.io, std.testing.allocator, vk_ctx.queue_family_index, vk_ctx.transfer_queue_family_index, vk_ctx.vkalloc);
+    var backing = VulkanBackingAllocator.init(vk_ctx, std.testing.io, std.testing.allocator);
     defer backing.deinit();
 
     const gpu_alloc = backing.allocator(.gpu_only);

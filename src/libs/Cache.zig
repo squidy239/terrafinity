@@ -18,6 +18,7 @@ pub fn Cache(
         shards: [fragments]Shard,
         shard_locks: [fragments]std.Io.Mutex,
 
+        /// Allocates `fragments` empty shards, each with `value_count_max / fragments` slots.
         pub fn init(allocator: std.mem.Allocator, value_count_max: u64) !Self {
             var self: Self = .{
                 .shards = undefined,

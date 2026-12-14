@@ -25,28 +25,29 @@ pub const FractalTerrainGenerator = struct {
     };
 
     pub fn genChunk(self: *FractalTerrainGenerator, _: std.Io, blocks: *Chunk.Encoding, chunk_pos: ChunkPos, grid_buffer: *align(Chunk.Encoding.GridAlignment) [ChunkSize][ChunkSize][ChunkSize]Block) void {
-        const gen = tracy.Zone.begin(.{ .src = @src() });
-        defer gen.end();
+        const zone = tracy.Zone.begin(.{ .src = @src() });
+        defer zone.end();
 
-        const block_scale: i64 = @intFromFloat(ChunkPos.toScale(chunk_pos.level));
-        const chunk_span: i64 = ChunkSize * block_scale;
-        const chunk_min_y: i64 = @as(i64, chunk_pos.position[1]) * chunk_span;
+        const level = chunk_pos.level;
+        const block_scale: i64 = if (level >= 0) @as(i64, 1) << @intCast(level) else 1;
+        const chunk_voxel_pos = @as(@Vector(3, i64), chunk_pos.position) * @as(@Vector(3, i64), @splat(ChunkSize));
+        const chunk_min_y = blockCoord(chunk_voxel_pos, level)[1];
+        const chunk_end_y = blockCoord(chunk_voxel_pos + @as(@Vector(3, i64), @splat(ChunkSize)), level)[1];
 
         // Chunks above the ceiling are open sky.
         if (chunk_min_y > self.params.terrainmax) return blocks.mergeUniform(.air);
         // Chunks below the floor are solid rock.
-        if (chunk_min_y + chunk_span < self.params.terrainmin) return blocks.mergeUniform(.stone);
+        if (chunk_end_y < self.params.terrainmin) return blocks.mergeUniform(.stone);
 
         var block_grid: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
         const gen_terra = tracy.Zone.begin(.{ .src = @src(), .name = "Gen3DSierpinskiBlocks" });
 
-        const chunk_block_pos = @as(@Vector(3, i64), chunk_pos.position) * @as(@Vector(3, i64), @splat(ChunkSize));
         const cell_size = self.cellSize();
         for (&block_grid, 0..) |*plane, x| {
             for (plane, 0..) |*row, y| {
                 for (row, 0..) |*block, z| {
                     const local: @Vector(3, i64) = .{ @intCast(x), @intCast(y), @intCast(z) };
-                    block.* = self.blockAt((chunk_block_pos + local) * @as(@Vector(3, i64), @splat(block_scale)), block_scale, cell_size);
+                    block.* = self.blockAt(blockCoord(chunk_voxel_pos + local, level), block_scale, cell_size);
                 }
             }
         }
@@ -55,30 +56,38 @@ pub const FractalTerrainGenerator = struct {
         if (Chunk.getUniform(&block_grid)) |block| blocks.mergeUniform(block) else blocks.mergeGrid(&block_grid, grid_buffer);
     }
 
+    /// Level-0 block containing voxel `voxel` of `level`. Finer levels floor to the block
+    /// they subdivide, so their detail chunks stay as fine as the fractal itself.
+    inline fn blockCoord(voxel: @Vector(3, i64), level: i32) @Vector(3, i64) {
+        if (level >= 0) return voxel * @as(@Vector(3, i64), @splat(@as(i64, 1) << @intCast(level)));
+        return voxel >> @splat(@intCast(-level));
+    }
+
     fn blockAt(self: *const FractalTerrainGenerator, pos: @Vector(3, i64), block_scale: i64, cell_size: i64) Block {
         const y = pos[1];
         if (y > self.params.terrainmax) return .air;
         if (y < self.params.terrainmin) return .stone;
         // Gaps at or below sea level hold water.
-        if (!isSolid(pos, cell_size)) return if (y <= self.params.SeaLevel) .water else .air;
+        if (!isSolid(pos, cell_size)) return .sea(y, self.params.SeaLevel);
         if (y < self.params.SeaLevel) return .stone;
         return if (isSolid(pos + @Vector(3, i64){ 0, block_scale, 0 }, cell_size)) .dirt else .grass;
     }
 
+    /// Blocks per fractal cell at level 0. A scale below one clamps to one.
     fn cellSize(self: *const FractalTerrainGenerator) i64 {
         return @max(1, @as(i64, @intFromFloat(self.params.terrain_scale)));
     }
 
-    /// Topmost solid voxel of the column at `x, z`, or null when the whole
-    /// `[terrainmin, terrainmax]` band is open. Reuses the generator's own
+    /// Reports whether any voxel of the column at `x, z` inside the
+    /// `[terrainmin, terrainmax]` band is solid. Reuses the generator's own
     /// solidity test so spawn agrees with generated blocks.
-    fn columnTopSolid(self: *const FractalTerrainGenerator, x: i64, z: i64) ?i64 {
+    fn columnHasSolid(self: *const FractalTerrainGenerator, x: i64, z: i64) bool {
         const cell_size = self.cellSize();
         var y: i64 = self.params.terrainmax;
         while (y >= self.params.terrainmin) : (y -= 1) {
-            if (isSolid(.{ x, y, z }, cell_size)) return y;
+            if (isSolid(.{ x, y, z }, cell_size)) return true;
         }
-        return null;
+        return false;
     }
 
     /// Tests one point against the Sierpinski tetrahedron with bitwise logic.
@@ -179,7 +188,7 @@ pub fn generator_propose_spawn(instance: *anyopaque, center: *const [3]f64, radi
         const sample = generator_api.spawnSample(self.generator.seed, .{ center[0], center[2] }, radius, nonce, @intCast(i));
         const x: i64 = @intFromFloat(@round(sample[0]));
         const z: i64 = @intFromFloat(@round(sample[1]));
-        if (self.generator.columnTopSolid(x, z) != null) {
+        if (self.generator.columnHasSolid(x, z)) {
             return .{ .pos = .{ sample[0], y_hint, sample[1] }, .found = true };
         }
     }
@@ -206,4 +215,26 @@ comptime {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "Fractal sub-block chunks subdivide the level-0 blocks" {
+    var gen: FractalTerrainGenerator = .{ .params = .default, .seed = 0 };
+    var coarse_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
+    var coarse: Chunk.Encoding = .{ .uniform = .air };
+    gen.genChunk(std.testing.io, &coarse, .{ .level = 0, .position = @splat(0) }, &coarse_buffer);
+    coarse.toGrid(&coarse_buffer);
+
+    for ([_]u6{ 1, 2 }) |shift| {
+        var fine_buffer: [ChunkSize][ChunkSize][ChunkSize]Block align(Chunk.Encoding.GridAlignment) = undefined;
+        var fine: Chunk.Encoding = .{ .uniform = .air };
+        gen.genChunk(std.testing.io, &fine, .{ .level = -@as(i32, shift), .position = @splat(0) }, &fine_buffer);
+        try std.testing.expect(fine == .grid);
+        for (fine.grid, 0..) |plane, x| {
+            for (plane, 0..) |row, y| {
+                for (row, 0..) |block, z| {
+                    try std.testing.expectEqual(coarse_buffer[x >> shift][y >> shift][z >> shift], block);
+                }
+            }
+        }
+    }
 }
