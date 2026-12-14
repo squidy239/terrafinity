@@ -194,7 +194,7 @@ fn recreateSwapchainResourcesLocked(self: *VulkanRenderer, io: std.Io) !void {
     const old_swapchain = self.vk_ctx.swapchain;
     try self.vk_ctx.createSwapchainLocked(io, options.present_mode);
 
-    if (self.vk_ctx.swapchain == old_swapchain and self.targets.color.image != .null_handle) return;
+    if (self.vk_ctx.swapchain == old_swapchain and self.targets.color.image != .null) return;
     // createSwapchainLocked cleared the request, so a failure below must restore it, or the
     // next frame draws into destroyed targets instead of retrying.
     errdefer self.vk_ctx.swapchain_needs_recreate = true;

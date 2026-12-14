@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const zm = @import("zm");
+const zgm = @import("zgm");
 
 const World = @import("../world/World.zig");
 const Chunk = @import("../world/Chunk.zig");
@@ -105,7 +105,7 @@ pub const Mover = struct {
         }
     };
 
-    bounding_box: zm.AABB(3, f64),
+    bounding_box: zgm.AABB3,
     /// Rise the body climbs automatically when a horizontal move hits a wall.
     step_height: f64 = 1.0,
     /// Rate the body climbs a step, so the rise reads as motion, not a teleport.
@@ -114,7 +114,7 @@ pub const Mover = struct {
     climb_target_y: ?f64 = null,
 
     /// Body box centered on the position, sized in blocks. Width spans X and Z, height spans Y.
-    pub fn boxFor(width: f64, height: f64) zm.AABB(3, f64) {
+    pub fn boxFor(width: f64, height: f64) zgm.AABB3 {
         const half_width = width / 2;
         const half_height = height / 2;
         return .init(

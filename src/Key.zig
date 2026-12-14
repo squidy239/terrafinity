@@ -3,22 +3,51 @@ const wio = @import("wio");
 
 const utils = @import("libs/utils.zig");
 
+/// A keyboard key or mouse button a binding can use. Mouse buttons take the first values, then each key's value plus `key_offset`.
+pub const Button = blk: {
+    const mouse_names = @typeInfo(wio.MouseButton).@"enum".field_names;
+    const key_names = @typeInfo(wio.Key).@"enum".field_names;
+    const key_values = @typeInfo(wio.Key).@"enum".field_values;
+    var names: [mouse_names.len + key_names.len][]const u8 = undefined;
+    var values: [names.len]u16 = undefined;
+    for (mouse_names, 0..) |name, index| {
+        names[index] = "mouse_" ++ name;
+        values[index] = index;
+    }
+    for (key_names, key_values, mouse_names.len..) |name, value, index| {
+        names[index] = name;
+        values[index] = key_offset + value;
+    }
+    break :blk @Enum(u16, .exhaustive, &names, &values);
+};
+
+const key_offset = @typeInfo(wio.MouseButton).@"enum".field_names.len;
+
+pub fn buttonFromMouse(mouse: wio.MouseButton) Button {
+    return @fromBackingInt(@intCast(@backingInt(mouse)));
+}
+
+/// Null for a key code wio reports without a name.
+pub fn buttonFromKey(key: wio.Key) ?Button {
+    return std.enums.fromInt(Button, key_offset + @as(u16, @backingInt(key)));
+}
+
 /// Up to two buttons that trigger one action.
 pub const Binding = struct {
-    primary: ?wio.Button = null,
-    alternate: ?wio.Button = null,
+    primary: ?Button = null,
+    alternate: ?Button = null,
 
     pub const Which = enum { primary, alternate };
 
     /// Returns a pointer to the button in slot `which`, so the settings editor can change it.
-    pub fn slot(binding: *Binding, which: Which) *?wio.Button {
+    pub fn slot(binding: *Binding, which: Which) *?Button {
         return switch (which) {
             .primary => &binding.primary,
             .alternate => &binding.alternate,
         };
     }
 
-    pub fn buttons(binding: Binding) [2]?wio.Button {
+    pub fn buttons(binding: Binding) [2]?Button {
         return .{ binding.primary, binding.alternate };
     }
 
@@ -108,7 +137,7 @@ pub const Keymap = struct {
 pub const Action = std.meta.FieldEnum(Keymap);
 
 pub const ActionSet = std.enums.EnumSet(Action);
-pub const ButtonSet = std.enums.EnumSet(wio.Button);
+pub const ButtonSet = std.enums.EnumSet(Button);
 
 pub const Slot = struct { action: Action, which: Binding.Which };
 
@@ -141,12 +170,12 @@ pub const Buttons = struct {
     /// Buttons pressed since the last `takeActions`, so a press released within one event batch still counts.
     pressed: ButtonSet = .empty,
 
-    pub fn press(self: *Buttons, button: wio.Button) void {
+    pub fn press(self: *Buttons, button: Button) void {
         self.held.insert(button);
         self.pressed.insert(button);
     }
 
-    pub fn release(self: *Buttons, button: wio.Button) void {
+    pub fn release(self: *Buttons, button: Button) void {
         self.held.remove(button);
     }
 

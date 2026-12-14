@@ -86,23 +86,23 @@ const frame_set: u32 = 1;
 
 const Pipelines = struct {
     /// One layout for every chunk pipeline, compute included, so bound state carries over.
-    layout: vk.PipelineLayout = .null_handle,
-    frame_set_layout: vk.DescriptorSetLayout = .null_handle,
-    instance_cull: vk.Pipeline = .null_handle,
-    list_finalize: vk.Pipeline = .null_handle,
-    voxelize: vk.Pipeline = .null_handle,
+    layout: vk.PipelineLayout = .null,
+    frame_set_layout: vk.DescriptorSetLayout = .null,
+    instance_cull: vk.Pipeline = .null,
+    list_finalize: vk.Pipeline = .null,
+    voxelize: vk.Pipeline = .null,
     /// Fills the grass wind grid each frame.
-    grass_wind: vk.Pipeline = .null_handle,
+    grass_wind: vk.Pipeline = .null,
     /// Builds the voxel clouds' heightfield lattice each frame.
-    clouds_build: vk.Pipeline = .null_handle,
-    @"opaque": vk.Pipeline = .null_handle,
-    transparent: vk.Pipeline = .null_handle,
+    clouds_build: vk.Pipeline = .null,
+    @"opaque": vk.Pipeline = .null,
+    transparent: vk.Pipeline = .null,
     /// Draws the voxel clouds' volumes in the transparent pass.
-    clouds: vk.Pipeline = .null_handle,
+    clouds: vk.Pipeline = .null,
     /// Draws the grass list's voxel blades in the final opaque pass.
-    grass: vk.Pipeline = .null_handle,
+    grass: vk.Pipeline = .null,
     /// Composes the opaque scene, the OIT targets, and the camera's medium into the swapchain image.
-    composite: vk.Pipeline = .null_handle,
+    composite: vk.Pipeline = .null,
     /// The depth-only shadow pipeline, tagged with the ShadowRenderer.pipeline_version that built it.
     shadow: ?struct {
         pipeline: vk.Pipeline,
@@ -382,11 +382,11 @@ fn createComputePipeline(self: *ChunkRenderer, spv: []const u32) !vk.Pipeline {
         .flags = .{},
         .stage = core.shaderStageCreateInfo(.{ .compute = true }, module),
         .layout = self.pipelines.layout,
-        .base_pipeline_handle = .null_handle,
+        .base_pipeline_handle = .null,
         .base_pipeline_index = -1,
     };
     var pipeline: vk.Pipeline = undefined;
-    const res = try self.dev.createComputePipelines(.null_handle, (&info)[0..1], &self.vk_ctx.vkalloc, (&pipeline)[0..1]);
+    const res = try self.dev.createComputePipelines(.null, (&info)[0..1], &self.vk_ctx.vkalloc, (&pipeline)[0..1]);
     if (res != .success) return error.PipelineCreationFailed;
     return pipeline;
 }
@@ -437,14 +437,14 @@ fn pushFrameSet(self: *ChunkRenderer, ctx: *const PassContext, bind_point: vk.Pi
         for (&oit_infos, views) |*info, view| info.* = .{ .image_layout = .shader_read_only_optimal, .image_view = view, .sampler = sampler };
     }
     const writes: [frame_set_bindings]vk.WriteDescriptorSet = .{
-        core.imageWriteDescriptorSet(.null_handle, 0, &depth_info),
-        core.imageWriteDescriptorSet(.null_handle, 1, &shadow_info),
-        core.bufferWriteDescriptorSet(.null_handle, 2, .uniform_buffer, &params_info),
-        core.imageWriteDescriptorSet(.null_handle, 3, &pyramid_info),
-        core.imageWriteDescriptorSet(.null_handle, 4, &color_info),
-        core.imageWriteDescriptorSet(.null_handle, 5, &oit_infos[0]),
-        core.imageWriteDescriptorSet(.null_handle, 6, &oit_infos[1]),
-        core.imageWriteDescriptorSet(.null_handle, 7, &oit_infos[2]),
+        core.imageWriteDescriptorSet(.null, 0, &depth_info),
+        core.imageWriteDescriptorSet(.null, 1, &shadow_info),
+        core.bufferWriteDescriptorSet(.null, 2, .uniform_buffer, &params_info),
+        core.imageWriteDescriptorSet(.null, 3, &pyramid_info),
+        core.imageWriteDescriptorSet(.null, 4, &color_info),
+        core.imageWriteDescriptorSet(.null, 5, &oit_infos[0]),
+        core.imageWriteDescriptorSet(.null, 6, &oit_infos[1]),
+        core.imageWriteDescriptorSet(.null, 7, &oit_infos[2]),
     };
     self.dev.cmdPushDescriptorSetKHR(ctx.cmd_buffer, bind_point, self.pipelines.layout, frame_set, &writes);
 }
@@ -685,7 +685,7 @@ fn createCloudPipeline(self: *ChunkRenderer, transparent_frag: vk.ShaderModule, 
 fn ensureShadowPipeline(self: *ChunkRenderer) bool {
     const shadow = self.shadow;
     if (self.pipelines.shadow) |built| if (built.version == shadow.pipeline_version) return true;
-    if (shadow.image == .null_handle) return false;
+    if (shadow.image == .null) return false;
     self.buildShadowPipeline() catch |err| {
         std.log.err("ChunkRenderer: shadow pipeline creation failed: {any}", .{err});
         return false;

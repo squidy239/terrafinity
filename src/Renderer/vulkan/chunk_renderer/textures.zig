@@ -70,13 +70,13 @@ fn mipExtent(size: u32, mip: u32) u32 {
 /// Owns the pack's block textures and the bindless set that exposes them.
 pub const TextureManager = struct {
     services: Services,
-    sampler: vk.Sampler = .null_handle,
+    sampler: vk.Sampler = .null,
     /// A block without a pack texture keeps the empty `Texture` and samples `default_texture`.
     textures: std.enums.EnumArray(Block, Texture) = .initFill(.{}),
     default_texture: Texture = .{},
-    descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-    descriptor_pool: vk.DescriptorPool = .null_handle,
-    descriptor_set: vk.DescriptorSet = .null_handle,
+    descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    descriptor_pool: vk.DescriptorPool = .null,
+    descriptor_set: vk.DescriptorSet = .null,
 
     /// Initializes `self` and loads the pack's textures. On error `self` holds nothing to free.
     pub fn load(self: *TextureManager, io: std.Io, allocator: std.mem.Allocator, services: Services, selected_pack: []const u8) !void {
@@ -219,7 +219,7 @@ pub const TextureManager = struct {
 
         var image_infos: [num_textures]vk.DescriptorImageInfo = undefined;
         for (&image_infos, self.textures.values) |*info, texture| {
-            info.* = .{ .sampler = self.sampler, .image_view = (if (texture.view == .null_handle) self.default_texture else texture).view, .image_layout = .shader_read_only_optimal };
+            info.* = .{ .sampler = self.sampler, .image_view = (if (texture.view == .null) self.default_texture else texture).view, .image_layout = .shader_read_only_optimal };
         }
 
         dev.updateDescriptorSets(&.{vk.WriteDescriptorSet{

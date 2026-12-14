@@ -28,11 +28,11 @@ pub const DepthPyramid = @This();
 
 /// One pyramid image: mip 0 is half its source, so the first reduce is also the copy.
 pub const Mips = struct {
-    image: vk.Image = .null_handle,
-    memory: vk.DeviceMemory = .null_handle,
-    full_view: vk.ImageView = .null_handle,
+    image: vk.Image = .null,
+    memory: vk.DeviceMemory = .null,
+    full_view: vk.ImageView = .null,
     /// One view per mip. A u32 extent has at most 32 levels.
-    mip_view_buffer: [32]vk.ImageView = @splat(.null_handle),
+    mip_view_buffer: [32]vk.ImageView = @splat(.null),
     /// The exact depth extent every build reduces into mip 0.
     source_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
     reduce: Reduce = .min,
@@ -72,10 +72,10 @@ vk_ctx: *VulkanContext,
 dev: DeviceProxy,
 single_time: *core.SingleTime,
 
-sampler: vk.Sampler = .null_handle,
-build_set_layout: vk.DescriptorSetLayout = .null_handle,
-build_pipeline_layout: vk.PipelineLayout = .null_handle,
-build_pipeline: vk.Pipeline = .null_handle,
+sampler: vk.Sampler = .null,
+build_set_layout: vk.DescriptorSetLayout = .null,
+build_pipeline_layout: vk.PipelineLayout = .null,
+build_pipeline: vk.Pipeline = .null,
 
 /// The main view's pyramid, sized for the depth buffer.
 main: Mips = .{},
@@ -114,10 +114,10 @@ pub fn init(vk_ctx: *VulkanContext, single_time: *core.SingleTime) !DepthPyramid
         .flags = .{},
         .stage = core.shaderStageCreateInfo(.{ .compute = true }, comp_module),
         .layout = self.build_pipeline_layout,
-        .base_pipeline_handle = .null_handle,
+        .base_pipeline_handle = .null,
         .base_pipeline_index = -1,
     };
-    const result = try self.dev.createComputePipelines(.null_handle, (&pipeline_info)[0..1], &vk_ctx.vkalloc, (&self.build_pipeline)[0..1]);
+    const result = try self.dev.createComputePipelines(.null, (&pipeline_info)[0..1], &vk_ctx.vkalloc, (&self.build_pipeline)[0..1]);
     if (result != .success) return error.PipelineCreationFailed;
 
     return self;
@@ -241,10 +241,10 @@ fn fullRange(mips: Mips) vk.ImageSubresourceRange {
 
 fn pushBuildSet(self: *DepthPyramid, cmd: vk.CommandBuffer, src_view: vk.ImageView, src_layout: vk.ImageLayout, dst_view: vk.ImageView) void {
     const src_info: vk.DescriptorImageInfo = .{ .sampler = self.sampler, .image_view = src_view, .image_layout = src_layout };
-    const dst_info: vk.DescriptorImageInfo = .{ .sampler = .null_handle, .image_view = dst_view, .image_layout = .general };
+    const dst_info: vk.DescriptorImageInfo = .{ .sampler = .null, .image_view = dst_view, .image_layout = .general };
     const writes: [2]vk.WriteDescriptorSet = .{
-        core.imageWriteDescriptorSet(.null_handle, 0, &src_info),
-        core.storageImageWriteDescriptorSet(.null_handle, 1, &dst_info),
+        core.imageWriteDescriptorSet(.null, 0, &src_info),
+        core.storageImageWriteDescriptorSet(.null, 1, &dst_info),
     };
     self.dev.cmdPushDescriptorSetKHR(cmd, .compute, self.build_pipeline_layout, 0, &writes);
 }

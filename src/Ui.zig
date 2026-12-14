@@ -850,7 +850,7 @@ fn drawTerrainDeveloperSettings(self: *Ui, io: std.Io, allocator: std.mem.Alloca
     );
     defer window.deinit();
 
-    window.dragAreaSet(dvui.windowHeader("Terrain Developer Settings", "", &open));
+    window.dragAreaSet(dvui.windowHeader(.{ .title = "Terrain Developer Settings", .open_flag = &open }));
     if (!open) {
         self.menu_state.terrain_developer_settings = false;
         return;
@@ -917,7 +917,7 @@ fn terrainDeleteWarning() void {
 
 /// Binds `button` to the slot waiting for a press, or cancels the wait on Escape.
 /// Returns true when the editor uses the press.
-pub fn captureButton(self: *Ui, io: std.Io, button: wio.Button) bool {
+pub fn captureButton(self: *Ui, io: std.Io, button: Key.Button) bool {
     const capture = self.keyCapture() orelse return false;
     const slot = capture.* orelse return false;
     capture.* = null;
@@ -936,7 +936,7 @@ fn saveKeymap(self: *Ui, io: std.Io) void {
     self.keymap.save(io, self.keymap_path) catch |err| std.log.err("saving keymap failed: {any}", .{err});
 }
 
-const ButtonUses = std.enums.EnumArray(wio.Button, u8);
+const ButtonUses = std.enums.EnumArray(Key.Button, u8);
 
 /// Counts the slots each button fills, so the editor can mark buttons that trigger several actions.
 fn buttonUses(keymap: *const Key.Keymap) ButtonUses {
@@ -1004,7 +1004,7 @@ fn bindingRow(self: *Ui, action: Key.Action, uses: *const ButtonUses) bool {
 }
 
 /// Draws a slot button that waits for a press when clicked, plus its clear button. Returns true when the user clears the slot.
-fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?wio.Button, uses: *const ButtonUses, id: usize) bool {
+fn bindingSlot(self: *Ui, slot: Key.Slot, button: *?Key.Button, uses: *const ButtonUses, id: usize) bool {
     const column = dvui.box(@src(), .{ .dir = .horizontal }, .{ .id_extra = id, .min_size_content = .width(binding_column_width), .gravity_y = 0.5 });
     defer column.deinit();
     var name_buffer: [64]u8 = undefined;

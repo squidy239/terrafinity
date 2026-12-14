@@ -454,13 +454,13 @@ const Input = struct {
     }
 
     /// Records a press and starts a possible secondary click.
-    fn pressButton(self: *Input, keymap: *const Key.Keymap, button: wio.Button) void {
+    fn pressButton(self: *Input, keymap: *const Key.Keymap, button: Key.Button) void {
         self.buttons.press(button);
         if (bindingMatches(keymap.get(.use_item_secondary), button)) self.secondary = .{ .held = 0 };
     }
 
     /// Records a release. A secondary release with no drag leaves one item use for this frame.
-    fn releaseButton(self: *Input, keymap: *const Key.Keymap, button: wio.Button) void {
+    fn releaseButton(self: *Input, keymap: *const Key.Keymap, button: Key.Button) void {
         self.buttons.release(button);
         if (!bindingMatches(keymap.get(.use_item_secondary), button)) return;
         if (self.buttons.holds(keymap, .use_item_secondary)) return;
@@ -472,9 +472,20 @@ const Input = struct {
 };
 
 /// Reports whether `button` is one of `binding`'s two slots.
-fn bindingMatches(binding: Key.Binding, button: wio.Button) bool {
+fn bindingMatches(binding: Key.Binding, button: Key.Button) bool {
     for (binding.buttons()) |bound| if (bound) |value| if (value == button) return true;
     return false;
+}
+
+/// The button a press or release event concerns, null for other events and unnamed keys.
+fn buttonOf(event: wio.Event, comptime kind: enum { press, release }) ?Key.Button {
+    return switch (event) {
+        .key_press => |keys| if (kind == .press) Key.buttonFromKey(keys.physical) else null,
+        .key_release => |keys| if (kind == .release) Key.buttonFromKey(keys.physical) else null,
+        .mouse_press => |mouse| if (kind == .press) Key.buttonFromMouse(mouse) else null,
+        .mouse_release => |mouse| if (kind == .release) Key.buttonFromMouse(mouse) else null,
+        else => null,
+    };
 }
 
 fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, window: *wio.Window, events: *wio.EventQueue, ui: *Ui) !void {
@@ -483,12 +494,13 @@ fn handleEvents(io: std.Io, input: *Input, backend: *dvui.backend, window: *wio.
     if (!playing and input.secondary == .clicked) input.secondary = .idle;
 
     while (events.pop()) |event| {
+        const pressed = buttonOf(event, .press);
         // A press bound in the editor reaches neither dvui nor gameplay, so it cannot click or open a menu.
-        if (event == .button_press and ui.captureButton(io, event.button_press)) continue;
+        if (pressed) |button| if (ui.captureButton(io, button)) continue;
         _ = try backend.addEvent(ui.ui_window, event);
+        if (pressed) |button| input.pressButton(ui.keymap, button);
+        if (buttonOf(event, .release)) |button| input.releaseButton(ui.keymap, button);
         switch (event) {
-            .button_press => |button| input.pressButton(ui.keymap, button),
-            .button_release => |button| input.releaseButton(ui.keymap, button),
             .unfocused => {
                 input.buttons.releaseAll();
                 input.secondary = .idle;

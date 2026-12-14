@@ -124,7 +124,7 @@ fn grownTo(comptime Sizes: type, current: Sizes, need: Sizes, comptime headroom:
 /// A buffer slice with its Vulkan buffer and offset, taken once so transfers need no locked lookup.
 const Located = struct {
     words: Aligned = &.{},
-    buffer: vk.Buffer = .null_handle,
+    buffer: vk.Buffer = .null,
     offset: vk.DeviceSize = 0,
     address: u64 = 0,
 

@@ -5,7 +5,7 @@ const Io = std.Io;
 const dvui = @import("dvui");
 const tracy = @import("tracy");
 const wio = @import("wio");
-const zm = @import("zm");
+const zlg = @import("zlg");
 
 const Entity = @import("entity/Entity.zig");
 const EntityRegistry = @import("entity/EntityRegistry.zig");
@@ -855,10 +855,10 @@ fn wishDirection(camera_front: Vec3f, actions: *const Key.ActionSet) Vec3d {
     if (actions.contains(.backward)) vel -= front;
     if (actions.contains(.up)) vel += .{ 0, 1, 0 };
     if (actions.contains(.down)) vel -= .{ 0, 1, 0 };
-    const cross = zm.Vec3f.crossRH(.{ .data = camera_front }, .{ .data = Renderer.cameraUp });
+    const cross = zlg.Vec3f.cross(.{ .data = camera_front }, .{ .data = Renderer.cameraUp });
     // The cross product is zero exactly when front is parallel to up. Strafe then has no direction.
     if (cross.lenSq() > 0) {
-        const r: Vec3d = @floatCast(@as(Vec3f, cross.norm().data));
+        const r: Vec3d = @floatCast(@as(Vec3f, cross.normalize().data));
         if (actions.contains(.right)) vel += r;
         if (actions.contains(.left)) vel -= r;
     }

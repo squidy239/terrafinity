@@ -21,7 +21,7 @@ const FrameState = struct {
 /// Each in-flight frame owns a fixed query range, reset only after the graphics timeline reuses it.
 pub const GpuProfiler = struct {
     dev: DeviceProxy = undefined,
-    query_pool: vk.QueryPool = .null_handle,
+    query_pool: vk.QueryPool = .null,
     vkalloc: *const vk.AllocationCallbacks = undefined,
     queue: tracy.GpuQueue = undefined,
     frames: [VulkanContext.max_frames_in_flight]FrameState = @splat(.{}),
@@ -62,16 +62,16 @@ pub const GpuProfiler = struct {
     }
 
     pub fn deinit(self: *GpuProfiler) void {
-        if (self.query_pool != .null_handle) {
+        if (self.query_pool != .null) {
             self.dev.destroyQueryPool(self.query_pool, self.vkalloc);
-            self.query_pool = .null_handle;
+            self.query_pool = .null;
         }
     }
 
     /// Resolves the previous use of a frame slot and makes its query range available
     /// for the command buffer that will be recorded into that slot.
     pub fn prepareFrame(self: *GpuProfiler, frame_index: u32) void {
-        if (self.query_pool == .null_handle) return;
+        if (self.query_pool == .null) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];
@@ -83,14 +83,14 @@ pub const GpuProfiler = struct {
     /// Records the reset for a frame slot after its command buffer has begun. Host query
     /// reset is not enabled by the device, so every reused range is reset on the GPU.
     pub fn resetFrame(self: *GpuProfiler, cmd_buffer: vk.CommandBuffer, frame_index: u32) void {
-        if (self.query_pool == .null_handle) return;
+        if (self.query_pool == .null) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
         self.dev.cmdResetQueryPool(cmd_buffer, self.query_pool, queryOffset(frame_index), queries_per_frame);
     }
 
     /// Commits the query records for a frame only after its graphics submission succeeds.
     pub fn markSubmitted(self: *GpuProfiler, frame_index: u32) void {
-        if (self.query_pool == .null_handle) return;
+        if (self.query_pool == .null) return;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
         const state = &self.frames[frame_index];
         state.submitted = state.query_count > 0;
@@ -104,7 +104,7 @@ pub const GpuProfiler = struct {
     ) Zone {
         if (self.labels) self.dev.cmdBeginDebugUtilsLabelEXT(cmd_buffer, &.{ .p_label_name = location_options.name.?, .color = @splat(0) });
         const label_only: Zone = .{ .profiler = self, .cmd_buffer = cmd_buffer };
-        if (self.query_pool == .null_handle) return label_only;
+        if (self.query_pool == .null) return label_only;
         std.debug.assert(frame_index < VulkanContext.max_frames_in_flight);
 
         const state = &self.frames[frame_index];

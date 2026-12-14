@@ -9,49 +9,49 @@
 
     .dependencies = .{
         .zm = .{
-            .url = "git+https://codeberg.org/grius/zm#63eb333870ebf949e722c4a8803822b6d21dadd0",
-            .hash = "zm-0.5.1-cLX-WY_hAACaH6l57yntgfwAVbRcjdgTa0-9vHuKiMm5",
+            .url = "git+https://codeberg.org/grius/zm#05d637720c1eff22a32425f9327a95c10450940c",
+            .hash = "zm-0.6.0-cLX-WdJQAQBOqOgFv6As_OdVfw9b1ouUZ770FvZdkVeV",
         },
         .zigglgen = .{
-            .url = "git+https://github.com/castholm/zigglgen#38bfc858ce2182fcb9d5d1819210f97beb4a19d3",
-            .hash = "zigglgen-0.5.1-ziggliTOLwAZfmk4DG9VLmHGE2BexC4o_O5yZKW37vfl",
+            .url = "git+https://github.com/castholm/zigglgen#41963ef61c7bf7099123332ece8e0633ab50ee6d",
+            .hash = "zigglgen-0.6.0-ziggli7MLwAs8tDn3K7yI_GLDra1zd1tNoUidz2e2IMd",
         },
         .rocksdb = .{
             .url = "git+https://github.com/squidy239/rocksdb-zig#10bb4c5cad49af3d8c44abd813db8186171e7d51",
             .hash = "rocksdb-11.1.1-z_CUTil7AQCub-eZcyKYBsVDkvYMryBsjCsVSjrdO8u5",
         },
         .dvui = .{
-            .url = "git+https://github.com/david-vanderson/dvui#51a4c8c40e90a01dde68c811475c94dc0f09da9a",
-            .hash = "dvui-0.6.0-dev-AQFJmUYMBAEH-1VIlNmvI6nz6zH6ZSU4WVZCKrZMnry0",
+            .url = "git+https://github.com/squidy239/dvui#c959d462fecedb523f85a8f466034c5a9707f1e8",
+            .hash = "dvui-0.6.0-dev-AQFJmR85BAGO2fOE_uN3PVCwCIQAL7UULn_Ldel2x7FG",
         },
         .tracy = .{
             .url = "git+https://codeberg.org/Games-by-Mason/tracy_zig#f8860592606ab60058b6d9c787a3e0bb1b6ffd4f",
             .hash = "tracy-1.1.1+0.13.1-R7l8BZlBAQDn7wMCS2DZk2s6YXXiBxqnFtWTS9gGwWk3",
         },
         .vulkan_headers = .{
-            .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#c46850864f4661461b0f6cb9922c058ffea4915e",
-            .hash = "N-V-__8AALu5iAL64sSFBjPrvXzTQ0ZMxT00hE0_7tezz3z4",
+            .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#27673755cc88467e5d201001df7152475275a97f",
+            .hash = "N-V-__8AAIpajwKWNn9KQcY_hOcToYp6D4P-x9Nf4V1uFC2u",
         },
         .vulkan = .{
-            .url = "git+https://github.com/Snektron/vulkan-zig#f9688c6f4ebcb930f67044698ddd1322442e714b",
-            .hash = "vulkan-0.0.0-r7Ytx4yGAwDZf0XsT6_L1ol_XUAkyOgOyBqamf8begA0",
+            .url = "git+https://github.com/Snektron/vulkan-zig#6727ebe2c764eb621a2b56c460b4acded72e76fd",
+            .hash = "vulkan-0.0.0-r7Ytx_KJAwA4dG8cx7pUBhfdqz80XWCV7xsCFHCA1upR",
         },
 
         .zignal = .{
-            .url = "git+https://github.com/arrufat/zignal#722f1a87729cd5379138cac3a9d91fd91a3bab3f",
-            .hash = "zignal-0.11.0-dev-OrZ3s2R2KgD3y_5_qilxbh5RYNI3qaSI20ZaSjOg7Gm0",
+            .url = "git+https://github.com/arrufat/zignal#79817b6b3da0913e8da0f6324274df1d92f04fe9",
+            .hash = "zignal-0.12.0-dev-OrZ3s6gUKwCZ4V9_3hX9DOtEFrxlX078DQDKqvrf1A4A",
         },
         .wio = .{
-            .url = "git+https://github.com/ypsvlq/wio#9a74a3a8e114162bc0fdb13b7664e4018b7e3168",
-            .hash = "wio-0.0.0-8xHrr3oTCAAXDVug4r82SZYOjCKJUdLU2JlUrwjCQee_",
+            .url = "git+https://github.com/ypsvlq/wio#a6e0cb5c4f44482e93e5a4961bcc6ec57520f492",
+            .hash = "wio-0.0.0-8xHrr-Q7CADaGEEsZItmNaKfFMG38Mi5iwHem-mDm6Uw",
         },
         .tracy_options = .{
-            .url = "git+https://codeberg.org/Games-by-Mason/tracy_options#9cdddf9e6ff175f3975307b6a834a3697316bf1d",
-            .hash = "tracy_options-1.0.0+0.13.1-dtgOxE0eAACGuEeQfCFv0wTQZWTUVH5V1AUWWrA55qqg",
+            .url = "git+https://codeberg.org/Games-by-Mason/tracy_options#78792d39fa25e5c20bae696c0c9f4e75bbf632ad",
+            .hash = "tracy_options-1.0.1+0.13.1-dtgOxJodAABQZRCA_EC21AdDZq9dUX-bU7WgWaw_xj1v",
         },
         .zgltf = .{
-            .url = "git+https://github.com/Deins/zgltf?ref=zig-0.17#9662f4bc3f0fa82036a435938e283678f1e6d2b4",
-            .hash = "zgltf-0.1.0-sX6QAlASAgBAS1CcLgBpcdUrkfNK3jBte3_o6Bc02KnF",
+            .url = "git+https://github.com/Deins/zgltf?ref=zig-0.17#ec52d477db346af99d4cdced4e35e67e1670023f",
+            .hash = "zgltf-0.1.0-sX6QAt0SAgDzMQCCG-N181hVbx8JnwFYZ3luQigQpVBM",
         },
     },
 

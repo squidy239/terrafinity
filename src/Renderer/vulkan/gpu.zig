@@ -139,7 +139,7 @@ pub const GpuRegionAllocator = struct {
     pub const AllocResult = struct {
         offset: vk.DeviceSize,
         /// The face buffer and its offset, which `MeshUploader.reserveUpload` fills from one `binding` so a grow cannot split them.
-        buffer: vk.Buffer = .null_handle,
+        buffer: vk.Buffer = .null,
         buffer_offset: vk.DeviceSize = 0,
         /// 0 for a fresh (never-read) region. The free-time graphics value for a reused one.
         safe_graphics: u64,
@@ -553,7 +553,7 @@ pub const MeshUploader = struct {
 
     staging_ring: StagingRing,
     /// The staging ring's single backing VkBuffer and the offset of `mapping[0]` in it. Slices derive arithmetically.
-    staging_buffer: vk.Buffer = .null_handle,
+    staging_buffer: vk.Buffer = .null,
     staging_buffer_offset: vk.DeviceSize = 0,
     region_allocator: GpuRegionAllocator,
     pool_reservoir: CommandPoolReservoir = .{},
@@ -869,7 +869,7 @@ pub const MeshUploader = struct {
             })[0..1],
         };
 
-        try self.dev.queueSubmit2(self.vk_ctx.transfer_queue, (&submit_info)[0..1], .null_handle);
+        try self.dev.queueSubmit2(self.vk_ctx.transfer_queue, (&submit_info)[0..1], .null);
         self.vk_ctx.transfer_semaphore_value.store(next_val, .monotonic);
 
         return next_val;
@@ -1474,7 +1474,7 @@ comptime {
 fn DeviceSlice(comptime T: type) type {
     return struct {
         items: []align(cull_buffer_alignment.toByteUnits()) T = &.{},
-        buffer: vk.Buffer = .null_handle,
+        buffer: vk.Buffer = .null,
         offset: vk.DeviceSize = 0,
 
         fn init(memory: *GpuMemory, comptime kind: anytype, items: []align(cull_buffer_alignment.toByteUnits()) T) @This() {

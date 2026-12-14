@@ -149,12 +149,12 @@ memory: *gpu.GpuMemory,
 single_time: *core.SingleTime,
 pyramid: *DepthPyramid,
 
-image: vk.Image = .null_handle,
-image_memory: vk.DeviceMemory = .null_handle,
+image: vk.Image = .null,
+image_memory: vk.DeviceMemory = .null,
 /// Per-layer views. The first `cascade count + 1` are live.
-layer_views: [Csm.max_cascades + 1]vk.ImageView = @splat(.null_handle),
+layer_views: [Csm.max_cascades + 1]vk.ImageView = @splat(.null),
 /// 2D-array view of every layer. The fragment shaders sample this as sampler2DArrayShadow.
-array_view: vk.ImageView = .null_handle,
+array_view: vk.ImageView = .null,
 format: vk.Format = .undefined,
 tile_pyramid: DepthPyramid.Mips = .{},
 /// Bumped on depth format or bias change, so the chunk renderer rebuilds its shadow pipeline.
@@ -162,13 +162,13 @@ pipeline_version: u32 = 0,
 /// Disabled until the first `recreate`, so an enabled first config is never mistaken for a failed one.
 config_applied: Csm.ShadowConfig = .{ .enabled = false },
 
-compare_sampler: vk.Sampler = .null_handle,
+compare_sampler: vk.Sampler = .null,
 /// Per-frame `ShadowParams`. Every lit fragment reads them, so shaders bind the device copy.
 params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
 /// The descriptor of each device copy. The allocations never move, so `init` resolves this once instead of walking
 /// the backing allocator's block map on every push.
 param_infos: [VulkanContext.max_frames_in_flight]vk.DescriptorBufferInfo = undefined,
-query_pool: vk.QueryPool = .null_handle,
+query_pool: vk.QueryPool = .null,
 timings: [VulkanContext.max_frames_in_flight]FrameTimings = @splat(.{}),
 tile_cost_ms: [Csm.max_cascades]f32 = @splat(initial_tile_cost_ms),
 
@@ -232,7 +232,7 @@ pub fn recreate(self: *ShadowRenderer, config: Csm.ShadowConfig) !void {
     // Commit first, so `markValidTilesDirty` sees the last recording's tiles and a reset cannot get them.
     self.commitDrawnTiles();
     // An enabled config already applied with no image failed to allocate; retry only once the config changes.
-    if (self.image == .null_handle and config.enabled and std.meta.eql(self.config_applied, config)) return;
+    if (self.image == .null and config.enabled and std.meta.eql(self.config_applied, config)) return;
     const grid = config.tileGrid();
     const applied = self.config_applied;
 
@@ -242,7 +242,7 @@ pub fn recreate(self: *ShadowRenderer, config: Csm.ShadowConfig) !void {
     const pipeline_same = applied.depth_format == config.depth_format and !bias_changed;
     // `recreate` destroys a partly built image, so a live image always has `applied`'s grid.
     const same_shape = std.meta.eql(applied.tileGrid(), grid) and applied.cascade_count == config.cascade_count and applied.depth_format == config.depth_format;
-    const image_same = if (self.image != .null_handle) config.enabled and same_shape else !config.enabled;
+    const image_same = if (self.image != .null) config.enabled and same_shape else !config.enabled;
     // Bias and caster-size settings change what a redraw rasterizes but keep the image, so
     // cached tiles pick them up only when dirtied here.
     const raster_changed = bias_changed or
@@ -356,7 +356,7 @@ pub fn prepareFrame(self: *ShadowRenderer, frame_idx: u32, eye: gpu.Eye, light: 
 
     const view_pos = eye.position;
     const config = self.config_applied;
-    const active = config.enabled and self.image != .null_handle and light != null;
+    const active = config.enabled and self.image != .null and light != null;
     defer self.writeParams(frame_idx, view_pos);
     if (!active) {
         self.grid = null;
@@ -383,7 +383,7 @@ fn latchLight(self: *ShadowRenderer, light_dir: Csm.Vec3f) bool {
 
 /// The angle of one near-cascade texel: texel/radius = 2/map_size, independent of radius.
 fn lightStepCos(self: *const ShadowRenderer) f32 {
-    if (self.image == .null_handle) return light_change_cos_threshold;
+    if (self.image == .null) return light_change_cos_threshold;
     const map_texels = self.config_applied.tileGrid().mapTexels();
     return @cos(self.config_applied.light_step_texels * (2.0 / @as(f32, @floatFromInt(map_texels))));
 }
@@ -812,7 +812,7 @@ pub fn shadowImageInfo(self: *const ShadowRenderer) vk.DescriptorImageInfo {
 pub fn nullImageInfo(self: *const ShadowRenderer) vk.DescriptorImageInfo {
     return .{
         .image_layout = .shader_read_only_optimal,
-        .image_view = .null_handle,
+        .image_view = .null,
         .sampler = self.compare_sampler,
     };
 }

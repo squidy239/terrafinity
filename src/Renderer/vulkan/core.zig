@@ -1,5 +1,5 @@
 const std = @import("std");
-const zm = @import("zm");
+const zlg = @import("zlg");
 const tracy = @import("tracy");
 const vk = @import("vulkan");
 
@@ -14,35 +14,33 @@ pub const fullscreen_triangle_vertices: u32 = 3;
 /// `front` must not be vertical: the camera's right axis is front × world up, which the sky shares.
 pub fn computeViewProjection(front: @Vector(3, f32), aspect: f32, fov_radians: f32) @Vector(16, f32) {
     std.debug.assert(front[0] != 0 or front[2] != 0);
-    const view = zm.matrix.Mat4f.lookAtRH(
+    const view = zlg.Mat4f.lookAtRH(
         .{ .data = @splat(0) },
         .{ .data = front },
         .{ .data = .{ 0, 1, 0 } },
     );
     const projection = makeInfReversedZProjRh(fov_radians, aspect, near_plane);
-    return @bitCast(projection.multiply(view).data);
+    return @bitCast(projection.mul(view).transpose().data);
 }
 
-fn makeInfReversedZProjRh(fov_y_radians: f32, aspect_w_by_h: f32, z_near: f32) zm.Mat4f {
+fn makeInfReversedZProjRh(fov_y_radians: f32, aspect_w_by_h: f32, z_near: f32) zlg.Mat4f {
     const f: f32 = 1.0 / @tan(fov_y_radians / 2.0);
-    return .{
-        .data = .{
-            .{ f / aspect_w_by_h, 0.0, 0.0, 0.0 },
-            .{ 0.0, -f, 0.0, 0.0 },
-            .{ 0.0, 0.0, 0.0, z_near },
-            .{ 0.0, 0.0, -1.0, 0.0 },
-        },
-    };
+    return .fromRows(.{
+        .{ f / aspect_w_by_h, 0.0, 0.0, 0.0 },
+        .{ 0.0, -f, 0.0, 0.0 },
+        .{ 0.0, 0.0, 0.0, z_near },
+        .{ 0.0, 0.0, -1.0, 0.0 },
+    });
 }
 
 pub const RenderTarget = struct {
-    image: vk.Image = .null_handle,
-    memory: vk.DeviceMemory = .null_handle,
-    view: vk.ImageView = .null_handle,
+    image: vk.Image = .null,
+    memory: vk.DeviceMemory = .null,
+    view: vk.ImageView = .null,
 };
 
 pub fn destroyIfValid(dev: DeviceProxy, handle: anytype, vkalloc: *const vk.AllocationCallbacks) void {
-    if (handle.* == .null_handle) return;
+    if (handle.* == .null) return;
     switch (@TypeOf(handle.*)) {
         vk.ImageView => dev.destroyImageView(handle.*, vkalloc),
         vk.Pipeline => dev.destroyPipeline(handle.*, vkalloc),
@@ -53,17 +51,17 @@ pub fn destroyIfValid(dev: DeviceProxy, handle: anytype, vkalloc: *const vk.Allo
         vk.QueryPool => dev.destroyQueryPool(handle.*, vkalloc),
         else => @compileError("destroyIfValid: unsupported type " ++ @typeName(@TypeOf(handle.*))),
     }
-    handle.* = .null_handle;
+    handle.* = .null;
 }
 
 pub fn destroyImageWithMemory(vk_ctx: *const VulkanContext, image: *vk.Image, memory: *vk.DeviceMemory) void {
-    if (image.* != .null_handle) {
+    if (image.* != .null) {
         vk_ctx.dev.destroyImage(image.*, &vk_ctx.vkalloc);
-        image.* = .null_handle;
+        image.* = .null;
     }
-    if (memory.* != .null_handle) {
+    if (memory.* != .null) {
         vk_ctx.dev.freeMemory(memory.*, &vk_ctx.vkalloc);
-        memory.* = .null_handle;
+        memory.* = .null;
     }
 }
 
@@ -77,7 +75,7 @@ pub const SceneTargets = struct {
     color: RenderTarget = .{},
     depth: RenderTarget = .{},
     /// The depth aspect alone, which the transparent pass and Hi-Z sample.
-    depth_sampled_view: vk.ImageView = .null_handle,
+    depth_sampled_view: vk.ImageView = .null,
     depth_format: vk.Format = .undefined,
     /// Multisampled targets drawn into and resolved to `color` and `depth`, or null while MSAA is off.
     msaa: ?Msaa = null,
@@ -460,9 +458,9 @@ pub fn pipelineBarrier(cmd: vk.CommandBuffer, dev: DeviceProxy, comptime barrier
     dev.cmdPipelineBarrier2(cmd, &info);
 }
 
-const null_image_info: vk.DescriptorImageInfo = .{ .sampler = .null_handle, .image_view = .null_handle, .image_layout = .undefined };
-pub const null_buffer_info: vk.DescriptorBufferInfo = .{ .buffer = .null_handle, .offset = 0, .range = 0 };
-pub const null_buffer_view: vk.BufferView = .null_handle;
+const null_image_info: vk.DescriptorImageInfo = .{ .sampler = .null, .image_view = .null, .image_layout = .undefined };
+pub const null_buffer_info: vk.DescriptorBufferInfo = .{ .buffer = .null, .offset = 0, .range = 0 };
+pub const null_buffer_view: vk.BufferView = .null;
 
 /// Common WriteDescriptorSet builder over a single image or buffer info pointer.
 fn writeDescriptorSet(
@@ -861,7 +859,7 @@ pub fn buildGraphicsPipeline(vk_ctx: *const VulkanContext, desc: GraphicsPipelin
         .base_pipeline_index = -1,
     };
     var pipeline: vk.Pipeline = undefined;
-    const result = try vk_ctx.dev.createGraphicsPipelines(.null_handle, (&pipeline_info)[0..1], &vk_ctx.vkalloc, (&pipeline)[0..1]);
+    const result = try vk_ctx.dev.createGraphicsPipelines(.null, (&pipeline_info)[0..1], &vk_ctx.vkalloc, (&pipeline)[0..1]);
     if (result != .success) return error.PipelineCreationFailed;
 
     if (vk_ctx.pipeline_creation_feedback and pipeline_feedback.flags.valid) {
@@ -920,13 +918,13 @@ test "VulkanBackingAllocator alloc and free both pools" {
     const gpu_slice = try gpu_alloc.alloc(u8, 1024);
     defer gpu_alloc.free(gpu_slice);
     const gpu_info = backing.getBufferAndOffset(.gpu_only, gpu_slice.ptr);
-    try std.testing.expect(gpu_info.buffer != .null_handle);
+    try std.testing.expect(gpu_info.buffer != .null);
     try std.testing.expect(gpu_info.offset < 1024);
 
     const cpu_slice = try cpu_alloc.alloc(u64, 256);
     defer cpu_alloc.free(cpu_slice);
     const cpu_info = backing.getBufferAndOffset(.cpu_to_gpu, cpu_slice.ptr);
-    try std.testing.expect(cpu_info.buffer != .null_handle);
+    try std.testing.expect(cpu_info.buffer != .null);
     try std.testing.expect(cpu_info.offset < 256 * @sizeOf(u64));
     cpu_slice[0] = 42;
 }

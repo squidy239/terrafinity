@@ -1,7 +1,7 @@
 const std = @import("std");
 
 const tracy = @import("tracy");
-const zm = @import("zm");
+const zlg = @import("zlg");
 
 const VoxelObject = @import("../Renderer/VoxelObject.zig");
 const Sphere = @import("../world/structures/Sphere.zig").Sphere;
@@ -386,7 +386,7 @@ pub const Explosive = struct {
         const unit = if (std.meta.eql(dir, Vec3f{ 0, 0, 0 }))
             dir
         else
-            zm.Vec3f.norm(.{ .data = dir }).data;
+            zlg.Vec3f.normalize(.{ .data = dir }).data;
         return .{ .pos = pos, .dir = unit, .timestamp_ns = timestamp_ns };
     }
 

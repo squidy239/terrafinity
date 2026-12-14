@@ -60,11 +60,11 @@ pub const VulkanContext = @This();
 pub const max_frames_in_flight: u32 = 2;
 
 allocator: std.mem.Allocator,
-surface: vk.SurfaceKHR = .null_handle,
+surface: vk.SurfaceKHR = .null,
 
 instance: vk.InstanceProxy = undefined,
 
-debug_callback: vk.DebugUtilsMessengerEXT = .null_handle,
+debug_callback: vk.DebugUtilsMessengerEXT = .null,
 
 pdev: vk.PhysicalDevice = undefined,
 props: vk.PhysicalDeviceProperties = undefined,
@@ -82,12 +82,12 @@ queue_family_index: u32 = undefined,
 present_queue_family_index: u32 = undefined,
 
 command_pool: vk.CommandPool = undefined,
-upload_command_pool: vk.CommandPool = .null_handle,
+upload_command_pool: vk.CommandPool = .null,
 cmd_buffers: [max_frames_in_flight]vk.CommandBuffer = undefined,
 
-image_acquired_semaphores: [max_frames_in_flight]vk.Semaphore = @splat(.null_handle),
+image_acquired_semaphores: [max_frames_in_flight]vk.Semaphore = @splat(.null),
 
-swapchain: vk.SwapchainKHR = .null_handle,
+swapchain: vk.SwapchainKHR = .null,
 swapchain_format: vk.Format = .b8g8r8a8_unorm,
 swapchain_images: []SwapchainImage = &.{},
 swapchain_extent: vk.Extent2D = .{ .width = 800, .height = 600 },
@@ -98,10 +98,10 @@ suboptimal_recreate_requested: bool = false,
 transfer_queue: vk.Queue = undefined,
 transfer_queue_family_index: u32 = undefined,
 // Separate from `command_pool`: opening a game recreates the swapchain, which resets that pool while the UI buffer records.
-ui_command_pool: vk.CommandPool = .null_handle,
-transfer_semaphore: vk.Semaphore = .null_handle,
+ui_command_pool: vk.CommandPool = .null,
+transfer_semaphore: vk.Semaphore = .null,
 transfer_semaphore_value: std.atomic.Value(u64) = .init(0),
-graphics_timeline_semaphore: vk.Semaphore = .null_handle,
+graphics_timeline_semaphore: vk.Semaphore = .null,
 gpu_profiler: GpuProfiler = .{},
 // Cross-thread frame counter. Readers load it with .acquire. `submitFrameWithExtra`
 // advances it after a successful submit with .release.
@@ -251,7 +251,7 @@ const min_device_local_bytes: vk.DeviceSize = 256 * 1024 * 1024 + (1 << 30);
 /// Bytes the device can still allocate in its device-local heaps. Falls back to their total size when
 /// the driver reports no budget.
 fn freeDeviceLocalBytes(self: *VulkanContext, pdev: vk.PhysicalDevice, ext_props: []const vk.ExtensionProperties) vk.DeviceSize {
-    const has_budget = hasExtension(ext_props, vk.extensions.ext_memory_budget.name);
+    const has_budget = hasExtension(ext_props, vk.device_extensions.ext_memory_budget.name);
     var budget: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = .{ .heap_budget = @splat(0), .heap_usage = @splat(0) };
     var props: vk.PhysicalDeviceMemoryProperties2 = .{ .memory_properties = undefined, .p_next = if (has_budget) @ptrCast(&budget) else null };
     self.instance.getPhysicalDeviceMemoryProperties2(pdev, &props);
@@ -280,10 +280,10 @@ const min_mesh_workgroup_size: u32 = 32;
 const max_mesh_workgroup_size: u32 = meshlet.max_vertices;
 
 const required_device_extensions = [_][*:0]const u8{
-    vk.extensions.khr_swapchain.name,
-    vk.extensions.ext_robustness_2.name,
-    vk.extensions.khr_push_descriptor.name,
-    vk.extensions.ext_mesh_shader.name,
+    vk.device_extensions.khr_swapchain.name,
+    vk.device_extensions.ext_robustness_2.name,
+    vk.device_extensions.khr_push_descriptor.name,
+    vk.device_extensions.ext_mesh_shader.name,
 };
 
 fn hasExtension(ext_props: []const vk.ExtensionProperties, name: [*:0]const u8) bool {
@@ -350,10 +350,10 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 
     const extensions = try vkb.enumerateInstanceExtensionPropertiesAlloc(null, allocator);
     defer allocator.free(extensions);
-    const has_portability = hasExtension(extensions, vk.extensions.khr_portability_enumeration.name);
-    const has_debug_utils = hasExtension(extensions, vk.extensions.ext_debug_utils.name);
-    if (has_portability) try extension_names.append(allocator, vk.extensions.khr_portability_enumeration.name);
-    if (has_debug_utils) try extension_names.append(allocator, vk.extensions.ext_debug_utils.name);
+    const has_portability = hasExtension(extensions, vk.instance_extensions.khr_portability_enumeration.name);
+    const has_debug_utils = hasExtension(extensions, vk.instance_extensions.ext_debug_utils.name);
+    if (has_portability) try extension_names.append(allocator, vk.instance_extensions.khr_portability_enumeration.name);
+    if (has_debug_utils) try extension_names.append(allocator, vk.instance_extensions.ext_debug_utils.name);
 
     const validation_layer: [*:0]const u8 = "VK_LAYER_KHRONOS_validation";
     var enable_validation = false;
@@ -390,7 +390,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
             .pfn_user_callback = &debugCallback,
         }, &self.vkalloc);
     }
-    errdefer if (self.debug_callback != .null_handle) self.instance.destroyDebugUtilsMessengerEXT(self.debug_callback, &self.vkalloc);
+    errdefer if (self.debug_callback != .null) self.instance.destroyDebugUtilsMessengerEXT(self.debug_callback, &self.vkalloc);
 
     try window.vkCreateSurface(@intFromPtr(self.instance.handle), &self.vkalloc, @ptrCast(&self.surface));
     errdefer self.instance.destroySurfaceKHR(self.surface, &self.vkalloc);
@@ -400,7 +400,7 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
 
     const ext_props = try self.instance.enumerateDeviceExtensionPropertiesAlloc(self.pdev, null, allocator);
     defer allocator.free(ext_props);
-    self.pipeline_creation_feedback = hasExtension(ext_props, vk.extensions.ext_pipeline_creation_feedback.name);
+    self.pipeline_creation_feedback = hasExtension(ext_props, vk.device_extensions.ext_pipeline_creation_feedback.name);
     std.log.info("Physical device supports VK_EXT_pipeline_creation_feedback: {}", .{self.pipeline_creation_feedback});
 
     var device_extension_buf: [required_device_extensions.len + 2][*:0]const u8 = undefined;
@@ -408,11 +408,11 @@ pub fn init(allocator: std.mem.Allocator, window: *wio.Window) !*VulkanContext {
     // selectPhysicalDevice rejects devices missing any of these.
     device_extensions.appendSliceAssumeCapacity(&required_device_extensions);
     if (self.pipeline_creation_feedback) {
-        device_extensions.appendAssumeCapacity(vk.extensions.ext_pipeline_creation_feedback.name);
+        device_extensions.appendAssumeCapacity(vk.device_extensions.ext_pipeline_creation_feedback.name);
     }
     // Mandatory to enable when exposed by portability implementations (e.g. MoltenVK).
-    if (hasExtension(ext_props, vk.extensions.khr_portability_subset.name)) {
-        device_extensions.appendAssumeCapacity(vk.extensions.khr_portability_subset.name);
+    if (hasExtension(ext_props, "VK_KHR_portability_subset")) {
+        device_extensions.appendAssumeCapacity("VK_KHR_portability_subset");
     }
 
     const queue_priority: f32 = 1.0;
@@ -555,7 +555,7 @@ pub fn deinit(self: *VulkanContext, io: std.Io) void {
 
     self.destroySwapchainImages(self.swapchain_images);
     self.allocator.free(self.swapchain_images);
-    if (self.swapchain != .null_handle) self.dev.destroySwapchainKHR(self.swapchain, &self.vkalloc);
+    if (self.swapchain != .null) self.dev.destroySwapchainKHR(self.swapchain, &self.vkalloc);
 
     self.dev.freeCommandBuffers(self.command_pool, &self.cmd_buffers);
     self.destroyImageAcquiredSemaphores();
@@ -573,7 +573,7 @@ pub fn deinit(self: *VulkanContext, io: std.Io) void {
     self.dev.destroyDevice(&self.vkalloc);
     self.instance.destroySurfaceKHR(self.surface, &self.vkalloc);
 
-    if (self.debug_callback != .null_handle) self.instance.destroyDebugUtilsMessengerEXT(self.debug_callback, &self.vkalloc);
+    if (self.debug_callback != .null) self.instance.destroyDebugUtilsMessengerEXT(self.debug_callback, &self.vkalloc);
     self.instance.destroyInstance(&self.vkalloc);
     self.allocator.destroy(self.instance.wrapper);
     self.allocator.destroy(self.dev.wrapper);
@@ -584,7 +584,7 @@ pub fn deinit(self: *VulkanContext, io: std.Io) void {
 }
 
 fn destroyImageAcquiredSemaphores(self: *VulkanContext) void {
-    for (self.image_acquired_semaphores) |semaphore| if (semaphore != .null_handle) self.dev.destroySemaphore(semaphore, &self.vkalloc);
+    for (self.image_acquired_semaphores) |semaphore| if (semaphore != .null) self.dev.destroySemaphore(semaphore, &self.vkalloc);
 }
 
 /// Destroys the view and the semaphore of each entry. The caller frees the slice.
@@ -601,7 +601,7 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: Pre
     if (self.swapchain_extent.width == 0 or self.swapchain_extent.height == 0) {
         return error.InvalidWindowSize;
     }
-    if (self.swapchain != .null_handle and !self.swapchain_needs_recreate) return;
+    if (self.swapchain != .null and !self.swapchain_needs_recreate) return;
 
     std.log.info("VulkanContext.createSwapchain: Starting swapchain creation...", .{});
 
@@ -619,7 +619,7 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: Pre
     // A 0x0 surface extent means a minimized window, so keep the existing swapchain instead of
     // treating it as a failed recreate, which would spin the retry loop. On first creation
     // there is none to keep, so fall through and fail loudly.
-    if (self.swapchain != .null_handle and (actual_extent.width == 0 or actual_extent.height == 0)) {
+    if (self.swapchain != .null and (actual_extent.width == 0 or actual_extent.height == 0)) {
         std.log.info("Swapchain: surface reports a 0x0 extent (window minimized), keeping existing swapchain", .{});
         return;
     }
@@ -679,7 +679,7 @@ pub fn createSwapchainLocked(self: *VulkanContext, io: std.Io, present_mode: Pre
 
     self.destroySwapchainImages(self.swapchain_images);
     self.allocator.free(self.swapchain_images);
-    if (old_swapchain != .null_handle) self.dev.destroySwapchainKHR(old_swapchain, &self.vkalloc);
+    if (old_swapchain != .null) self.dev.destroySwapchainKHR(old_swapchain, &self.vkalloc);
     self.swapchain = new_swapchain;
     self.swapchain_images = new_images;
     self.swapchain_extent = actual_extent;
@@ -838,7 +838,7 @@ pub fn beginFrame(self: *VulkanContext) !FrameContext {
             self.swapchain,
             std.math.maxInt(u64),
             self.image_acquired_semaphores[current_frame],
-            .null_handle,
+            .null,
         ) catch |err| try self.swapchainError(err);
     };
     self.noteSuboptimal(acquired.result);
@@ -922,7 +922,7 @@ pub fn submitFrameWithExtra(self: *VulkanContext, io: std.Io, ctx: FrameContext,
 
     const zone_submit = tracy.Zone.begin(.{ .src = @src(), .name = "queueSubmit2" });
     defer zone_submit.end();
-    try self.dev.queueSubmit2(self.graphics_queue, (&submit_info)[0..1], .null_handle);
+    try self.dev.queueSubmit2(self.graphics_queue, (&submit_info)[0..1], .null);
     self.gpu_profiler.markSubmitted(ctx.frame_index);
     self.frame_number.store(current_graphics_val, .release);
 }

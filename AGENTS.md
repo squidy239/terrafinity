@@ -263,7 +263,7 @@ The frame thread only records the swapchain copy; `startPendingScreenshotSave` h
 
 ## vulkan-zig handles and flags
 
-Dispatchable handles (`Instance`, `PhysicalDevice`, `Device`, `Queue`, `CommandBuffer`) are non-null pointers, so "no handle" is `?vk.CommandBuffer = null`; non-dispatchable handles keep `.null_handle`. Flag fields have no `_bit` suffix (`.transfer_dst`, `.@"1"`).
+Dispatchable handles (`Instance`, `PhysicalDevice`, `Device`, `Queue`, `CommandBuffer`) are non-null pointers, so "no handle" is `?vk.CommandBuffer = null`; non-dispatchable handles use `.null`. Flag fields have no `_bit` suffix (`.transfer_dst`, `.@"1"`).
 
 ## Frame sync and presentation
 

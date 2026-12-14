@@ -16,6 +16,9 @@ window: wio.Window,
 size_natural: dvui.Size.Natural,
 size_physical: dvui.Size.Physical,
 arena: std.mem.Allocator = undefined,
+gpa: std.mem.Allocator,
+/// Pasted text the window reported since the last frame, owned by `gpa`.
+paste_ready: ?[]const u8 = null,
 mod: dvui.enums.Mod = .none,
 touch: [10]dvui.Point = @splat(touch_away),
 
@@ -47,6 +50,7 @@ pub fn init(options: InitOptions) !@This() {
     dvui.io = options.io;
     return .{
         .io = options.io,
+        .gpa = options.gpa,
         .window = options.window,
         .size_natural = convertSize(dvui.Size.Natural, options.size),
         .size_physical = convertSize(dvui.Size.Physical, options.framebuffer),
@@ -86,6 +90,11 @@ pub fn sleep(self: *@This(), ns: u64) void {
 
 pub fn begin(self: *@This(), arena: std.mem.Allocator) !void {
     self.arena = arena;
+    if (self.paste_ready) |text| {
+        defer self.paste_ready = null;
+        defer self.gpa.free(text);
+        _ = try dvui.currentWindow().addEventText(.{ .text = arena.dupe(u8, text) catch "Paste Error" });
+    }
     if (self.target) |target| {
         try self.renderer.beginWithSize(arena, .{ .w = @floatFromInt(target.extent.width), .h = @floatFromInt(target.extent.height) });
     }
@@ -123,22 +132,15 @@ pub fn contentScale(_: *@This()) f32 {
     return 1;
 }
 
-const ClipboardResult = struct {
-    allocator: std.mem.Allocator,
-    text: ?[]const u8 = null,
-};
-
-fn clipboardTextCallback(data: ?*anyopaque, text: []const u8) void {
-    const result: *ClipboardResult = @ptrCast(@alignCast(data.?));
-    result.text = result.allocator.dupe(u8, text) catch null;
+fn pasteCallback(data: ?*anyopaque, text: []const u8) void {
+    const self: *@This() = @ptrCast(@alignCast(data.?));
+    if (self.paste_ready) |previous| self.gpa.free(previous);
+    self.paste_ready = self.gpa.dupe(u8, text) catch null;
 }
 
-pub fn clipboardText(self: *@This()) ![]const u8 {
-    var result = ClipboardResult{ .allocator = self.arena };
-    self.window.getClipboardText(clipboardTextCallback, &result);
-    return result.text orelse "";
+pub fn clipboardPasteRequest(self: *@This()) !void {
+    self.window.getClipboardText(.{ .function = &pasteCallback, .data = self });
 }
-
 pub fn clipboardTextSet(self: *@This(), text: []const u8) !void {
     self.window.setClipboardText(text);
 }
@@ -205,9 +207,10 @@ pub fn addEvent(self: *@This(), win: *dvui.Window, event: wio.Event) !bool {
             const len = try std.unicode.utf8Encode(char, &utf8);
             return win.addEventText(.{ .text = utf8[0..len] });
         },
-        .button_press, .button_release => |button| return self.addButtonEvent(win, button, event == .button_press),
-        .button_repeat => |button| return win.addEventKey(.{
-            .code = buttonToDvuiKey(button),
+        .key_press, .key_release => |keys| return self.addKeyEvent(win, keys.physical, event == .key_press),
+        .mouse_press, .mouse_release => |mouse| return win.addEventMouseButton(mouseToDvui(mouse), if (event == .mouse_press) .press else .release),
+        .key_repeat => |keys| return win.addEventKey(.{
+            .code = keyToDvui(keys.physical),
             .action = .repeat,
             .mod = self.mod,
         }),
@@ -238,17 +241,8 @@ pub fn addEvent(self: *@This(), win: *dvui.Window, event: wio.Event) !bool {
     return false;
 }
 
-fn addButtonEvent(self: *@This(), win: *dvui.Window, button: wio.Button, press: bool) !bool {
-    const maybe_mouse: ?dvui.enums.Button = switch (button) {
-        .mouse_left => .left,
-        .mouse_right => .right,
-        .mouse_middle => .middle,
-        .mouse_back => .four,
-        .mouse_forward => .five,
-        else => null,
-    };
-    if (maybe_mouse) |mouse| return win.addEventMouseButton(mouse, if (press) .press else .release);
-    const mod: dvui.enums.Mod = switch (button) {
+fn addKeyEvent(self: *@This(), win: *dvui.Window, key: wio.Key, press: bool) !bool {
+    const mod: dvui.enums.Mod = switch (key) {
         .left_control, .right_control => .lcontrol,
         .left_shift, .right_shift => .lshift,
         .left_alt, .right_alt => .lalt,
@@ -258,7 +252,7 @@ fn addButtonEvent(self: *@This(), win: *dvui.Window, button: wio.Button, press: 
     };
     if (press) self.mod.combine(mod) else self.mod.unset(mod);
     return win.addEventKey(.{
-        .code = buttonToDvuiKey(button),
+        .code = keyToDvui(key),
         .action = if (press) .down else .up,
         .mod = self.mod,
     });
@@ -276,7 +270,7 @@ pub fn drawClippedTriangles(self: *@This(), texture: ?dvui.Texture, vtx: []const
     try self.renderer.drawClippedTriangles(self.size_physical, texture, vtx, idx, clipr);
 }
 
-pub fn textureCreate(self: *@This(), pixels: [*]const u8, options: dvui.Texture.CreateOptions) !dvui.Texture {
+pub fn textureCreate(self: *@This(), pixels: ?[*]const u8, options: dvui.Texture.CreateOptions) !dvui.Texture {
     return self.renderer.textureCreate(pixels, options);
 }
 
@@ -308,6 +302,7 @@ pub fn textureFromTarget(_: *@This(), target: dvui.TextureTarget) dvui.Texture {
         .width = target.width,
         .height = target.height,
         .format = target.format,
+        .color_space = target.color_space,
         .interpolation = target.interpolation,
         .wrap_u = target.wrap_u,
         .wrap_v = target.wrap_v,
@@ -332,9 +327,18 @@ fn touchIdToDvuiButton(id: u8) ?dvui.enums.Button {
     return @fromBackingInt(@intCast(@backingInt(dvui.enums.Button.touch0) + id));
 }
 
-fn buttonToDvuiKey(button: wio.Button) dvui.enums.Key {
-    return switch (button) {
-        .mouse_left, .mouse_right, .mouse_middle, .mouse_back, .mouse_forward => unreachable,
+fn mouseToDvui(mouse: wio.MouseButton) dvui.enums.Button {
+    return switch (mouse) {
+        .left => .left,
+        .right => .right,
+        .middle => .middle,
+        .back => .four,
+        .forward => .five,
+    };
+}
+
+fn keyToDvui(key: wio.Key) dvui.enums.Key {
+    return switch (key) {
         .@"1" => .one,
         .@"2" => .two,
         .@"3" => .three,
@@ -359,7 +363,8 @@ fn buttonToDvuiKey(button: wio.Button) dvui.enums.Key {
         .left_gui => .left_command,
         .right_gui => .right_command,
         .kp_comma, .international1, .international2, .international3, .international4, .international5, .lang1, .lang2 => .unknown,
-        // Every other button has a dvui key with the same name.
+        _ => .unknown,
+        // Every other key has a dvui key with the same name.
         inline else => |same_name| @field(dvui.enums.Key, @tagName(same_name)),
     };
 }

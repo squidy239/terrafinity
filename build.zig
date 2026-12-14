@@ -220,7 +220,8 @@ const Deps = struct {
     dvui_vulkan_renderer: *std.Build.Module,
     vk: *std.Build.Module,
     zignal: *std.Build.Module,
-    zm: *std.Build.Module,
+    zlg: *std.Build.Module,
+    zgm: *std.Build.Module,
     zgltf: *std.Build.Module,
     fastnoise: *std.Build.Module,
 };
@@ -276,7 +277,6 @@ fn createDependencies(
         .libc = true,
         .@"stb-image" = true,
         .@"tree-sitter" = false,
-        .tvg = true,
         .backend = .custom,
     });
     const dvui_mod = dvui_dep.module("dvui");
@@ -293,6 +293,7 @@ fn createDependencies(
     });
     dvui_vulkan_renderer_mod.addImport("vk", vulkan_zig_mod);
     dvui_vulkan_renderer_mod.addImport("dvui", dvui_mod);
+    addVulkanShaders(b, dvui_dep, dvui_vulkan_renderer_mod);
 
     const our_backend_mod = b.addModule("dvui_backend", .{
         .root_source_file = b.path("src/dvui_backend_wio.zig"),
@@ -311,10 +312,10 @@ fn createDependencies(
         .optimize = optimize,
     }).module("zignal");
 
-    const zm_mod = b.dependency("zm", .{
+    const zm_dep = b.dependency("zm", .{
         .target = target,
         .optimize = optimize,
-    }).module("zm");
+    });
 
     const fastnoise_mod = b.addModule("fastnoise", .{
         .root_source_file = b.path("src/libs/fastnoise.zig"),
@@ -332,9 +333,28 @@ fn createDependencies(
         .dvui_vulkan_renderer = dvui_vulkan_renderer_mod,
         .vk = vulkan_zig_mod,
         .zignal = zignal_mod,
-        .zm = zm_mod,
+        .zlg = zm_dep.module("zlg"),
+        .zgm = zm_dep.module("zgm"),
         .fastnoise = fastnoise_mod,
     };
+}
+
+/// Compiles dvui's Zig shaders to SPIR-V for the renderer's `@embedFile("dvui.vert.spv")` and `@embedFile("dvui.frag.spv")`.
+fn addVulkanShaders(b: *std.Build, dvui_dep: *std.Build.Dependency, renderer_mod: *std.Build.Module) void {
+    // spirv32: spirv64 would require PhysicalStorageBufferAddresses and Int64.
+    const shader_target = b.resolveTargetQuery(.{ .cpu_arch = .spirv32, .os_tag = .vulkan, .cpu_model = .{ .explicit = &std.Target.spirv.cpu.generic }, .ofmt = .spirv });
+    for ([_][]const u8{ "vert", "frag" }) |stage| {
+        const obj = b.addObject(.{
+            .name = b.fmt("dvui.{s}", .{stage}),
+            .root_module = b.createModule(.{
+                .root_source_file = dvui_dep.path(b.fmt("src/backends/render/vulkan/dvui.{s}.zig", .{stage})),
+                .target = shader_target,
+                .optimize = .ReleaseSmall,
+            }),
+            .use_llvm = false,
+        });
+        renderer_mod.addAnonymousImport(b.fmt("dvui.{s}.spv", .{stage}), .{ .root_source_file = obj.getEmittedBin() });
+    }
 }
 
 fn configureModule(deps: *const Deps, mod: *std.Build.Module) void {
@@ -347,7 +367,8 @@ fn configureModule(deps: *const Deps, mod: *std.Build.Module) void {
     mod.addImport("dvui_vulkan_renderer", deps.dvui_vulkan_renderer);
     mod.addImport("vk", deps.vk);
     mod.addImport("zignal", deps.zignal);
-    mod.addImport("zm", deps.zm);
+    mod.addImport("zlg", deps.zlg);
+    mod.addImport("zgm", deps.zgm);
     mod.addImport("fastnoise", deps.fastnoise);
     mod.addImport("vulkan", deps.vk);
 }

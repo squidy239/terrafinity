@@ -187,8 +187,8 @@ vk_ctx: *VulkanContext,
 dev: DeviceProxy,
 memory: *gpu.GpuMemory,
 
-pipeline: vk.Pipeline = .null_handle,
-pipeline_layout: vk.PipelineLayout = .null_handle,
+pipeline: vk.Pipeline = .null,
+pipeline_layout: vk.PipelineLayout = .null,
 /// Per-frame `SkyParams`. Every sky pixel reads them, so shaders reach the device copy (`paramsAddress`).
 params: [VulkanContext.max_frames_in_flight]gpu.HostMirror = @splat(.{}),
 /// The moon image, uploaded once at init.
@@ -305,7 +305,7 @@ test {
 }
 
 test "assembleParams ray matches the inverse view-projection" {
-    const zm = @import("zm");
+    const zlg = @import("zlg");
 
     const fov = std.math.degreesToRadians(70.0);
     const aspect: f32 = 1.6;
@@ -334,23 +334,22 @@ test "assembleParams ray matches the inverse view-projection" {
             fov,
         );
 
-        const proj: zm.Mat4f = .{ .data = .{
+        const proj: zlg.Mat4f = .fromRows(.{
             .{ inv_tan / aspect, 0.0, 0.0, 0.0 },
             .{ 0.0, -inv_tan, 0.0, 0.0 },
             .{ 0.0, 0.0, 0.0, near },
             .{ 0.0, 0.0, -1.0, 0.0 },
-        } };
-        const view = zm.Mat4f.lookAtRH(
+        });
+        const view = zlg.Mat4f.lookAtRH(
             .{ .data = .{ 0.0, 0.0, 0.0 } },
             .{ .data = front_n },
             .{ .data = .{ 0.0, 1.0, 0.0 } },
         );
-        const inv = try proj.multiply(view).inverse();
+        const inv = try proj.mul(view).inverse();
 
         for (ndcs) |ndc| {
             const clip: @Vector(4, f32) = .{ ndc[0], ndc[1], 1.0, 1.0 };
-            var world: [4]f32 = undefined;
-            for (inv.data, 0..) |row_values, row| world[row] = @reduce(.Add, @as(@Vector(4, f32), row_values) * clip);
+            const world = inv.mulVec(.{ .data = clip }).data;
             const ref: Vec3f = .{ world[0] / world[3], world[1] / world[3], world[2] / world[3] };
             const ref_dir = normalize3(ref);
 
